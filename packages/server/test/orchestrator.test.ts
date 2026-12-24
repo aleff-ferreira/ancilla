@@ -490,6 +490,7 @@ describe("AncillaServer Orchestrator HTTP + SSE end-to-end", () => {
 
       // 6. Start real multi-wave orchestrated run
       const runConfig = {
+        executionRegime: "coordinated-team",
         orchestrator: { providerId: "api", accountId, modelId: "gpt-6.2-astra" },
         executors: [
           { providerId: "api", accountId, modelId: "qwen4", executionMode: "read-only" },
@@ -1923,6 +1924,7 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
       const sessionId = sessResp.json.session.sessionId as string;
 
       const sharedConfig = {
+        executionRegime: "coordinated-team",
         orchestrator: { providerId: "api", accountId, modelId: "gpt-6.2-astra" },
         executors: [
           { providerId: "api", accountId, modelId: "cellgemma", executionMode: "pure-inference" },

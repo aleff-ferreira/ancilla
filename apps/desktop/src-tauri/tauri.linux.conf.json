@@ -6,7 +6,7 @@
     "shortDescription": "Provider-agnostic AI companion, Deep Research, and agent workspace",
     "homepage": "https://github.com/aleff-ferreira/ancilla",
     "externalBin": [],
-    "resources": ["resources/server.cjs", "resources/asr-worker.cjs", "resources/frontend", "resources/legal", "resources/node"],
+    "resources": ["resources/server.cjs", "resources/asr-worker.cjs", "resources/compute-worker.cjs", "resources/frontend", "resources/legal", "resources/node"],
     "linux": {
       "deb": {
         "section": "devel",

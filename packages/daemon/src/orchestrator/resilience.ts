@@ -817,6 +817,8 @@ export class OrchestratorTruthMaintenanceGraph {
       actionFingerprint: string;
       justificationKind?: ArtifactJustification["kind"];
       costCategory?: OrchestratorCostCategory;
+      /** The agent worked in a copy of its own, so its changes do not concern what others have read. */
+      ownCopy?: boolean;
       timestamp: string;
     },
   ): OrchestratorChangeEvent[] {
@@ -887,7 +889,7 @@ export class OrchestratorTruthMaintenanceGraph {
     // Automatic read/write conflict detection (enabled when dependencyAudit is active):
     // if this artifact modified files that earlier active artifacts read, emit synthetic workspace evidence updates.
     const emittedEvents: OrchestratorChangeEvent[] = [];
-    for (const modFile of artifact.filesModified) {
+    for (const modFile of opts.ownCopy ? [] : artifact.filesModified) {
       const normMod = normalizeWorkspacePath(modFile);
       if (!normMod) continue;
       this.fileLastModified.set(normMod, {

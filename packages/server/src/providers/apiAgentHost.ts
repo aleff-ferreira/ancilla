@@ -1492,7 +1492,6 @@ function scrubbedWorkspaceEnv(policy?: SessionExecutionPolicy): NodeJS.ProcessEn
   clean["CI"] = "1";
   if (policy?.preserveSymlinks) {
     clean["NODE_PRESERVE_SYMLINKS"] = "1";
-    clean["NODE_PRESERVE_SYMLINKS_MAIN"] = "1";
   }
   if (policy?.worktreeTmpDir) {
     clean["TMPDIR"] = policy.worktreeTmpDir;

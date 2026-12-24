@@ -6,6 +6,7 @@ import {
   copyFile,
   lstat,
   mkdir,
+  open,
   readdir,
   readFile,
   readlink,
@@ -16,10 +17,11 @@ import {
   stat,
   symlink,
   unlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import {
   buildBwrapArgs,
@@ -27,13 +29,16 @@ import {
   probeBwrapAvailability,
   type AncillaStore,
   type CandidatePatchBundle,
+  type ChangedFiles,
   type HarborCheckOutcome,
   type HarborCheckSpec,
   type HarborStatus,
   type HostIntegrityCheckResult,
+  type EndedServer,
   type HostIntegritySnapshot,
   type MergeCompatibilityResult,
   type OrchestratorTxnLeaseRecord,
+  type PromotionOptions,
   type PromotionResult,
   type ProviderIsolationTier,
   type TxnRunHandle,
@@ -41,33 +46,76 @@ import {
   type WorkspaceTxnManager,
   type WorkspaceTxnMode,
 } from "@ancilla/daemon";
+import { APPLY_FOLDER_PREFIX, applyChanges, forAll, isOfGit, stateOf, undoUnfinished, type FileChange } from "./applyChanges.js";
+import { compareFiles, copyWithLineEnding, lineEndingOf } from "./diskContent.js";
+import { execGit, GIT_TXN_FLAGS, storeForPath } from "./git.js";
+import { mergeLines, mergeNotebook } from "./hiddenContent.js";
+import { endServersIn } from "./leftBehind.js";
+import { createCopyRepository, createRunRepository, hasOwnHistory, objectsOf, standAt } from "./privateRepository.js";
+
+export { GIT_TXN_FLAGS };
 
 const execFileAsync = promisify(execFile);
-
-/** Common git config flags passed on every transactional git command to guarantee cross-platform safety. */
-export const GIT_TXN_FLAGS: readonly string[] = [
-  "-c",
-  "user.name=Ancilla",
-  "-c",
-  "user.email=ancilla@local",
-  "-c",
-  "commit.gpgsign=false",
-  "-c",
-  "core.fsmonitor=false",
-  "-c",
-  "core.untrackedCache=false",
-  "-c",
-  "core.autocrlf=false",
-  "-c",
-  "core.longpaths=true",
-  "-c",
-  "gc.auto=0",
-];
 
 const MAX_NONGIT_FILES = 10_000;
 const MAX_NONGIT_BYTES = 256 * 1024 * 1024;
 const DEFAULT_HARBOR_TIMEOUT_MS = 180_000;
 const EBUSY_RETRY_DELAYS_MS = [50, 150, 400, 1000] as const;
+const PYTEST_FOUND_NO_TESTS = 5;
+
+/** Caches that running or testing code leaves behind: never part of what an agent changed. */
+const TOOL_CACHE_DIRS = ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"];
+const NOBODYS_DIRS: ReadonlySet<string> = new Set(["node_modules", ...TOOL_CACHE_DIRS]);
+
+/**
+ * What git leaves out, both of the project as a run finds it and of what an agent changes. Each pattern starts with a
+ * wildcard on purpose: git refuses to add anything when a plain path to leave out is also in .gitignore, as node_modules
+ * nearly always is.
+ */
+const NOT_PART_OF_PROJECT = [
+  ":(glob,exclude)[.]ancilla-tmp/**",
+  ":(glob,exclude)[.]ancilla-txn-links.json",
+  `:(glob,exclude)[.]${APPLY_FOLDER_PREFIX.slice(1)}*/**`,
+  ":(glob,exclude)**/node_modules",
+  ":(glob,exclude)**/node_modules/**",
+  ...TOOL_CACHE_DIRS.map((dir) => `:(glob,exclude)**/${dir}/**`),
+];
+
+/** A patch in git's standard form, whatever the user's own settings for diffs are. */
+const PATCH_FORMAT = ["--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/"];
+
+/** Longest patch kept as text. Patches are read by people and by checks; the files themselves are what is applied. */
+const MAX_PATCH_BYTES = 8 * 1024 * 1024;
+
+/** Most names of left-out files that a result carries along. */
+const MAX_LEFT_OUT = 200;
+
+/** Paths per git command, for the length limit of a command line. */
+const PATHS_PER_COMMAND = 100;
+
+/** Longest that git may take with an agent's copy, where a pipe that never ends may lie in place of a file. */
+const COPY_TIMEOUT_MS = 15 * 60_000;
+/** The same once the user has stopped the run. What the agent has done is still collected if that is quick. */
+const COPY_TIMEOUT_AFTER_STOP_MS = 5_000;
+
+/** In the folder of a copy that is Ancilla's own: where an agent lists ignored files that are to go to the user. */
+const HAND_OVER_LIST = "hand-over.txt";
+
+/** How git runs on a copy that an agent has had: see `onCopy`. */
+interface OnCopyOptions {
+  env: NodeJS.ProcessEnv;
+  timeout: number;
+  signal: AbortSignal;
+}
+
+/** Largest file whose hidden parts are put together with an agent's version of it. */
+const MAX_MERGED_BYTES = 256 * 1024 * 1024;
+
+/** Lets git treat files outside a sparse checkout like all others. Otherwise it refuses to add them. */
+const NOT_SPARSE = ["-c", "core.sparseCheckout=false"];
+
+/** Git's mode for a submodule, whose contents are not part of the project. */
+const SUBMODULE_MODE = "160000";
 
 const NONGIT_SKIP_DIRS = new Set([
   ".git",
@@ -81,7 +129,7 @@ const NONGIT_SKIP_DIRS = new Set([
   ".next",
   ".turbo",
   ".cache",
-  "__pycache__",
+  ...TOOL_CACHE_DIRS,
 ]);
 
 const NODE_MODULES_SKIP_CACHES = new Set([
@@ -136,6 +184,16 @@ function isBaselineTestOrConfigPath(relPath: string): boolean {
   return TEST_FILE_RE.test(norm) || TEST_CONFIG_RE.test(norm);
 }
 
+/**
+ * Copies a git index along with its timestamp. An edit made within a second of the checkout, at the same file size,
+ * shows only because the index is no newer than the file; a copy with a fresh timestamp would hide it.
+ */
+async function copyGitIndex(from: string, to: string): Promise<void> {
+  const { atime, mtime } = await stat(from);
+  await copyFile(from, to);
+  await utimes(to, atime, mtime);
+}
+
 function sanitizeSlot(slot: string): string {
   const clean = slot.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24);
   return clean || "slot";
@@ -159,42 +217,93 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function execGit(
-  cwd: string,
-  args: readonly string[],
-  options: { env?: NodeJS.ProcessEnv; maxBuffer?: number; signal?: AbortSignal; allowFailure?: boolean } = {},
-): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  const fullArgs = [...GIT_TXN_FLAGS, ...args];
-  try {
-    const res = await execFileAsync("git", fullArgs, {
-      cwd,
-      env: options.env ?? process.env,
-      maxBuffer: options.maxBuffer ?? 32 * 1024 * 1024,
-      windowsHide: true,
-      signal: options.signal,
-    });
-    return {
-      stdout: String(res.stdout ?? ""),
-      stderr: String(res.stderr ?? ""),
-      exitCode: 0,
-    };
-  } catch (err) {
-    const e = err as { code?: number | string; stdout?: string | Buffer; stderr?: string | Buffer; message?: string };
-    const exitCode = typeof e.code === "number" ? e.code : 1;
-    if (options.allowFailure) {
-      return {
-        stdout: String(e.stdout ?? ""),
-        stderr: String(e.stderr ?? e.message ?? ""),
-        exitCode,
-      };
-    }
-    throw new Error(`git ${args.join(" ")} failed (exit ${exitCode}): ${String(e.stderr ?? e.message ?? "").trim()}`);
-  }
-}
-
 async function hashFileSha256(absPath: string): Promise<string> {
   const bytes = await readFile(absPath);
   return sha256Hex(bytes);
+}
+
+/** A file's content and whether it can be run, in one comparable text. */
+async function fingerprint(absPath: string): Promise<string> {
+  const [hash, st] = await Promise.all([hashFileSha256(absPath), stat(absPath)]);
+  return `${hash}${isExecutable(st.mode) ? "+x" : ""}`;
+}
+
+/** Windows has no such permission, so there nothing counts as executable. */
+function isExecutable(mode: number): boolean {
+  return process.platform !== "win32" && (mode & 0o111) !== 0;
+}
+
+/** Lets git find and keep the objects of a run, which never get into the user's repository. */
+function withObjects(run: Pick<TxnRunHandle, "baseDir">, env: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  return { ...process.env, ...env, ...(run.baseDir ? { GIT_OBJECT_DIRECTORY: objectsOf(run.baseDir) } : {}) };
+}
+
+/**
+ * For git on the files of an agent's copy. It goes by the run's repository, not by the one in the copy, which the
+ * agent may have changed: settings of a repository can start programs, and Ancilla is not in the agent's sandbox.
+ */
+function onCopy(run: Pick<TxnRunHandle, "baseDir">, copy: string, index: string): NodeJS.ProcessEnv {
+  return withObjects(run, { GIT_DIR: join(run.baseDir!, ".git"), GIT_WORK_TREE: copy, GIT_INDEX_FILE: index });
+}
+
+function* portions<T>(items: readonly T[], size = PATHS_PER_COMMAND): Generator<T[]> {
+  for (let i = 0; i < items.length; i += size) yield items.slice(i, i + size);
+}
+
+/** Whether Ancilla, a package manager or a tool put a file into a copy. */
+function isOwnOrTools(path: string): boolean {
+  return path.split("/").some((part) => part === "node_modules" || part.startsWith(".ancilla-") || TOOL_CACHE_DIRS.includes(part));
+}
+
+/** The folders that a relative path lies in. */
+function foldersOf(path: string): string[] {
+  const parts = path.split("/");
+  return parts.slice(1).map((_, i) => parts.slice(0, i + 1).join("/"));
+}
+
+/** Whether a path leads to a file in this folder itself: a link may lead to one that an agent cannot read. */
+async function isFileIn(root: string, path: string): Promise<boolean> {
+  for (const folder of foldersOf(path)) {
+    if (!(await lstat(join(root, folder)).catch(() => null))?.isDirectory()) return false;
+  }
+  return (await lstat(join(root, path)).catch(() => null))?.isFile() === true;
+}
+
+/** Whether a new file can go to a path: nothing has its name, and no file or link stands where it needs a folder. */
+async function hasRoomFor(root: string, path: string): Promise<boolean> {
+  for (const folder of foldersOf(path)) {
+    const there = await lstat(join(root, folder)).catch(() => null);
+    if (!there?.isDirectory()) return !there;
+  }
+  return (await lstat(join(root, path)).catch(() => null)) === null;
+}
+
+/** The names in a folder, by how they compare on a disk that ignores case. */
+type Listings = Map<string, Promise<Map<string, string[]>>>;
+
+/**
+ * A path below `root` as the disk spells it. On a disk that ignores case, a file answers to other spellings too, and
+ * may only be there under the name that it had or is to get. Null if nothing of that name is there. With `listings`,
+ * folders are read only once for many paths.
+ */
+async function spelledOnDisk(root: string, path: string, listings: Listings = new Map()): Promise<string | null> {
+  const plain = (name: string): string => name.normalize("NFC");
+  const fold = (name: string): string => plain(name).toLowerCase();
+  let folder = "";
+  for (const name of path.split("/").filter((part) => part && part !== ".")) {
+    if (!listings.has(folder)) {
+      const names = readdir(join(root, folder)).catch(() => [] as string[]);
+      listings.set(folder, names.then((all) => {
+        const byFold = new Map<string, string[]>();
+        for (const each of all) byFold.set(fold(each), [...(byFold.get(fold(each)) ?? []), each]);
+        return byFold;
+      }));
+    }
+    const alike = (await listings.get(folder)!).get(fold(name));
+    if (!alike) return null;
+    folder = `${folder ? `${folder}/` : ""}${alike.some((other) => plain(other) === plain(name)) ? name : alike[0]!}`;
+  }
+  return folder;
 }
 
 async function copyFileCloneOrCopy(src: string, dst: string): Promise<void> {
@@ -221,6 +330,24 @@ async function copyDirRecursive(srcDir: string, dstDir: string, skipNames: Reado
   }
 }
 
+/** Tells whether anything in a folder was written or removed since, without reading the files. */
+async function folderState(folder: string): Promise<string> {
+  // A link that somebody has put there may lead anywhere.
+  if (!(await lstat(folder).catch(() => null))?.isDirectory()) return "not a folder";
+  const lines: string[] = [];
+  for (const entry of await readdir(folder, { withFileTypes: true, recursive: true }).catch(() => [])) {
+    const path = join(entry.parentPath, entry.name);
+    lines.push(`${relative(folder, path)} ${entry.isDirectory() ? "" : await stateOf(path)}`);
+  }
+  return sha256Hex(lines.sort().join("\n"));
+}
+
+/** Reads differently once a file has been touched in any way, even if its time and size were put back. */
+async function untouchedState(path: string): Promise<string> {
+  const st = await lstat(path, { bigint: true }).catch(() => null);
+  return st ? `${st.mode} ${st.size} ${st.ino} ${st.mtimeNs} ${st.ctimeNs}` : "gone";
+}
+
 async function walkEligibleFiles(
   rootDir: string,
   options: {
@@ -228,6 +355,8 @@ async function walkEligibleFiles(
     maxFiles?: number;
     maxBytes?: number;
     skipSecrets?: boolean;
+    /** Told about secrets and folders that are passed over; folders end in a slash. */
+    onSkip?: (rel: string) => void;
   },
 ): Promise<{ files: Array<{ rel: string; abs: string; size: number }>; truncated: boolean; totalBytes: number }> {
   const files: Array<{ rel: string; abs: string; size: number }> = [];
@@ -241,14 +370,21 @@ async function walkEligibleFiles(
       const abs = join(current, entry.name);
       const rel = relative(rootDir, abs).split(sep).join("/");
       if (entry.isSymbolicLink()) continue;
+      // Be it a folder or a file: it would make git, and editors, follow settings of its own.
+      if (isOfGit(entry.name)) continue;
       if (entry.isDirectory()) {
-        if (!options.skipDirs.has(entry.name)) {
+        if (!options.skipDirs.has(entry.name) && !entry.name.startsWith(APPLY_FOLDER_PREFIX)) {
           queue.push(abs);
+        } else if (entry.name !== "node_modules" && !entry.name.startsWith(".ancilla") && !TOOL_CACHE_DIRS.includes(entry.name)) {
+          options.onSkip?.(`${rel}/`);
         }
         continue;
       }
       if (!entry.isFile()) continue;
-      if (options.skipSecrets && isSecretRelPath(rel)) continue;
+      if (options.skipSecrets && isSecretRelPath(rel)) {
+        options.onSkip?.(rel);
+        continue;
+      }
       const st = await stat(abs).catch(() => null);
       if (!st) continue;
       totalBytes += st.size;
@@ -364,7 +500,14 @@ export function parseTestCountsFromOutput(output: string): {
     };
   }
 
-  // 6. Raw TAP lines `ok 1 - ...` / `not ok 2 - ...` (parsed from ANSI-stripped output)
+  // 6. Mocha: `12 passing (30ms)`, `1 failing`, `2 pending`, each on a line of its own
+  const mocha = (word: string): number => Number(new RegExp(`^\\s*(\\d+) ${word}\\b`, "m").exec(clean)?.[1] ?? 0);
+  const [passing, failing, pending] = [mocha("passing"), mocha("failing"), mocha("pending")];
+  if (passing + failing + pending > 0) {
+    return { executedTests: passing + failing + pending, passedTests: passing, failedTests: failing, skippedTests: pending };
+  }
+
+  // 7. Raw TAP lines `ok 1 - ...` / `not ok 2 - ...` (parsed from ANSI-stripped output)
   const okLines = [...clean.matchAll(/^ok\s+\d+\b/gm)].length;
   const notOkLines = [...clean.matchAll(/^not ok\s+\d+\b/gm)].length;
   if (okLines + notOkLines > 0) {
@@ -404,8 +547,8 @@ function scrubbedHarborEnv(options: {
   clean[`GIT_CONFIG_KEY_${idx}`] = "core.fsmonitor";
   clean[`GIT_CONFIG_VALUE_${idx}`] = "false";
   if (options.preserveSymlinks) {
+    // Not for the main script as well: npm itself and most commands in node_modules/.bin are links and would not start.
     clean["NODE_PRESERVE_SYMLINKS"] = "1";
-    clean["NODE_PRESERVE_SYMLINKS_MAIN"] = "1";
   }
   return clean;
 }
@@ -669,6 +812,15 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
   private readonly activeLeases = new Map<string, TxnWorktreeLease>();
   private readonly runRepos = new Map<string, string>();
   private readonly reflinkSupportByDevPair = new Map<string, boolean>();
+  /** What is going on in a project or a run's repository that must not go on there twice at the same time. */
+  private readonly turns = new Map<string, Promise<unknown>>();
+  /** Build output that a copy was given, and its state then, by lease. */
+  private readonly givenOutput = new Map<string, Map<string, string>>();
+  /** The files of a copy that a filter of the user's applies to, and their state when it was made, by lease. */
+  private readonly filteredAtStart = new Map<string, Map<string, string>>();
+  /** Where it is noted that changes to a project are being made. */
+  private readonly pendingDir: string;
+  private tidying: Promise<void> | null = null;
 
   constructor(options: NodeWorkspaceTxnManagerOptions) {
     this.dataDir = resolve(options.dataDir);
@@ -676,6 +828,21 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     this.stageBaseDir = resolve(options.stageBaseDir ?? defaultStageBaseDir());
     this.log = options.log;
     this.bwrapAvailableOverride = options.bwrapAvailableOverride;
+    this.pendingDir = join(this.dataDir, "txn-applying");
+  }
+
+  private async inTurn<T>(place: string, work: () => Promise<T>): Promise<T> {
+    const before = this.turns.get(place);
+    const mine = (async () => {
+      await before?.catch(() => undefined);
+      return work();
+    })();
+    this.turns.set(place, mine);
+    try {
+      return await mine;
+    } finally {
+      if (this.turns.get(place) === mine) this.turns.delete(place);
+    }
   }
 
   isBwrapAvailable(): boolean {
@@ -731,11 +898,72 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     return supported;
   }
 
+  /**
+   * Brings an index up to date with the files of a working copy. Edits count that the user has told git to overlook:
+   * agents must build on them, not undo them. If `tolerant`, a file that git cannot take in is passed over, and what
+   * git says about it is returned as `passedOver`. Also returns the submodules, whose content is not looked at.
+   */
+  private async indexWorkingCopy(
+    cwd: string,
+    options: { env: NodeJS.ProcessEnv; signal?: AbortSignal; timeout?: number },
+    tolerant = false,
+  ): Promise<{ passedOver: string; submodules: string[] }> {
+    // Lines of "<flag> <mode> <id> <stage>", a tab and the path.
+    const listed = (await execGit(cwd, [...NOT_SPARSE, "ls-files", "-v", "--stage", "-z"], options)).stdout.split("\0").flatMap((line) => {
+      const [, flag, mode, path] = /^(\S) (\d+) [^\t]*\t([\s\S]+)$/.exec(line) ?? [];
+      return path === undefined ? [] : [{ flag: flag!, mode: mode!, path }];
+    });
+    const assumed = listed.filter(({ flag }) => /[a-z]/.test(flag)).map(({ path }) => path);
+    // A sparse checkout marks the files that it leaves out in the same way as "skip worktree".
+    const skipped: string[] = [];
+    for (const { flag, path } of listed) if (/s/i.test(flag) && (await lstat(join(cwd, path)).catch(() => null))) skipped.push(path);
+    for (const [flag, paths] of [["--no-assume-unchanged", assumed], ["--no-skip-worktree", skipped]] as const) {
+      if (paths.length > 0) await execGit(cwd, [...NOT_SPARSE, "update-index", flag], { ...options, paths });
+    }
+    // Submodules are repositories of their own, which git would look into.
+    const submodules = listed.filter(({ mode }) => mode === SUBMODULE_MODE).map(({ path }) => path);
+    const leftAside = [...NOT_PART_OF_PROJECT, ...submodules.map((path) => `:(literal,exclude)${path}`)];
+    const added = await execGit(cwd, [...NOT_SPARSE, "add", "-A", ...(tolerant ? ["--ignore-errors"] : []), "--", ".", ...leftAside], {
+      ...options,
+      allowFailure: tolerant,
+    });
+    if (added.exitCode > 1) throw new Error(`git add failed (exit ${added.exitCode}): ${added.stderr.trim()}`);
+    await this.noticeCase(cwd, listed.map(({ path }) => path), options);
+    return { passedOver: added.exitCode === 0 ? "" : added.stderr.trim().slice(0, 500), submodules };
+  }
+
+  /** On a disk that ignores case, git keeps a file's old name when only its case changes. This gives it the new one. */
+  private async noticeCase(cwd: string, tracked: readonly string[], options: { env: NodeJS.ProcessEnv; signal?: AbortSignal; timeout?: number }): Promise<void> {
+    const ignores = await execGit(cwd, ["config", "--type=bool", "core.ignorecase"], { ...options, allowFailure: true });
+    if (ignores.stdout.trim() !== "true") return;
+    const known = new Set(tracked);
+    const listings: Listings = new Map();
+    const renamed: Array<[string, string]> = [];
+    for (const path of tracked) {
+      const now = await spelledOnDisk(cwd, path, listings);
+      // Two names that differ in case only, from another system, share one file here: that is no renaming.
+      if (now !== null && now !== path && !known.has(now)) renamed.push([path, now]);
+    }
+    if (renamed.length === 0) return;
+    await execGit(cwd, ["update-index", "--force-remove"], { ...options, paths: renamed.map(([old]) => old) });
+    await execGit(cwd, ["-c", "core.ignorecase=false", "update-index", "--add"], { ...options, paths: renamed.map(([, now]) => now) });
+  }
+
   private async snapshotGitWorkingTree(
     runId: string,
     repoRoot: string,
+    baseDir: string,
     signal?: AbortSignal,
-  ): Promise<{ baseTree: string; baseCommit: string; snapshotPaths: string[] }> {
+  ): Promise<{ baseTree: string; baseCommit: string; baseIndex: string; snapshotPaths: string[] }> {
+    return this.inTurn(repoRoot, () => this.recordGitWorkingTree(runId, repoRoot, baseDir, signal));
+  }
+
+  private async recordGitWorkingTree(
+    runId: string,
+    repoRoot: string,
+    baseDir: string,
+    signal?: AbortSignal,
+  ): Promise<{ baseTree: string; baseCommit: string; baseIndex: string; snapshotPaths: string[] }> {
     const idxPathRes = await execGit(repoRoot, ["rev-parse", "--path-format=absolute", "--git-path", "index"], {
       signal,
     });
@@ -746,10 +974,12 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
 
     try {
       if (existsSync(realIndexPath)) {
-        await copyFile(realIndexPath, tmpIdxPath);
+        await copyGitIndex(realIndexPath, tmpIdxPath);
       }
-      const envWithIdx: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: tmpIdxPath };
-      await execGit(repoRoot, ["add", "-A"], { env: envWithIdx, signal });
+      const env = withObjects({ baseDir });
+      const envWithIdx = { ...env, GIT_INDEX_FILE: tmpIdxPath };
+      const { passedOver } = await this.indexWorkingCopy(repoRoot, { env: envWithIdx, signal }, true);
+      if (passedOver) this.log?.(`orchestrator-txn: git could not take in every file of ${repoRoot}, so agents go without: ${passedOver}`);
       const treeRes = await execGit(repoRoot, ["write-tree"], { env: envWithIdx, signal });
       const baseTree = treeRes.stdout.trim();
 
@@ -761,37 +991,68 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       const commitArgs = headSha
         ? ["commit-tree", baseTree, "-p", headSha, "-m", "ancilla-txn-base"]
         : ["commit-tree", baseTree, "-m", "ancilla-txn-base"];
-      const commitRes = await execGit(repoRoot, commitArgs, { signal });
+      const commitRes = await execGit(repoRoot, commitArgs, { env, signal });
       const baseCommit = commitRes.stdout.trim();
+      await standAt(baseDir, baseCommit);
 
-      const lsRes = await execGit(repoRoot, ["ls-tree", "-r", "--name-only", "-z", baseTree], {
-        signal,
-      });
+      const lsRes = await execGit(repoRoot, ["ls-tree", "-r", "--name-only", "-z", baseTree], { env, signal });
       const snapshotPaths = lsRes.stdout.split("\0").filter(Boolean);
-      return { baseTree, baseCommit, snapshotPaths };
+      const baseIndex = join(this.dataDir, "txn-vault", runId, `index-${randomBytes(4).toString("hex")}`);
+      await mkdir(dirname(baseIndex), { recursive: true });
+      await copyGitIndex(tmpIdxPath, baseIndex);
+      return { baseTree, baseCommit, baseIndex, snapshotPaths };
     } finally {
       await unlink(tmpIdxPath).catch(() => undefined);
     }
   }
 
+  /** Keeps the project's own tests as the run found them. `copyOut` writes the listed files of that state to a folder. */
   private async buildBaselineVault(
     runId: string,
-    repoRoot: string,
     fileList: readonly string[],
+    copyOut: (files: string[], folder: string) => Promise<void>,
   ): Promise<{ vaultDir: string; manifest: Record<string, string> }> {
     const vaultDir = join(this.dataDir, "txn-vault", runId, "baseline");
     await mkdir(vaultDir, { recursive: true });
     const manifest: Record<string, string> = {};
-    for (const rel of fileList) {
-      if (!isBaselineTestOrConfigPath(rel) || isSecretRelPath(rel)) continue;
-      const srcAbs = join(repoRoot, rel);
-      const st = await lstat(srcAbs).catch(() => null);
-      if (!st || !st.isFile()) continue;
-      const dstAbs = join(vaultDir, rel);
-      await copyFileCloneOrCopy(srcAbs, dstAbs);
-      manifest[rel] = await hashFileSha256(dstAbs);
+    const files = fileList.filter((rel) => isBaselineTestOrConfigPath(rel) && !isSecretRelPath(rel));
+    await copyOut(files, vaultDir);
+    for (const rel of files) {
+      const kept = join(vaultDir, rel);
+      const st = await lstat(kept).catch(() => null);
+      if (st?.isFile()) manifest[rel] = await hashFileSha256(kept);
     }
     return { vaultDir, manifest };
+  }
+
+  /**
+   * Copies a plain folder's files aside, so that every agent starts from the same state and a file that the user moves
+   * or edits meanwhile is not taken for an agent's change. Its hashes are those of the copies.
+   */
+  private async snapshotPlainFolder(
+    runId: string,
+    repoRoot: string,
+  ): Promise<{ baseDir: string; hashes: Record<string, string>; tooLarge?: undefined } | { tooLarge: string }> {
+    return this.inTurn(repoRoot, async () => {
+      const walked = await walkEligibleFiles(repoRoot, {
+        skipDirs: NONGIT_SKIP_DIRS,
+        maxFiles: MAX_NONGIT_FILES,
+        maxBytes: MAX_NONGIT_BYTES,
+        skipSecrets: true,
+      });
+      if (walked.truncated) return { tooLarge: `${walked.files.length} files, ${Math.round(walked.totalBytes / (1024 * 1024))} MiB` };
+      const lease = await this.openLease({ runId, repoRoot, gitCommonDir: null, txnMode: "nongit-shadow", baseCommit: null }, "base");
+      const hashes: Record<string, string> = {};
+      await mkdir(lease.worktreePath, { recursive: true });
+      for (const { rel, abs } of walked.files) {
+        const kept = join(lease.worktreePath, rel);
+        // A file that is gone by now, or cannot be read, is not part of what the run found.
+        const copied = await copyFileCloneOrCopy(abs, kept).then(() => true, () => false);
+        if (copied) hashes[rel] = await fingerprint(kept);
+      }
+      this.activeLeases.set(lease.leaseId, lease);
+      return { baseDir: lease.worktreePath, hashes };
+    });
   }
 
   async beginRun(params: {
@@ -799,8 +1060,11 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     repoRoot: string;
     preferredMode?: "auto" | WorkspaceTxnMode;
     baselineTestCommand?: readonly string[];
+    /** The request is about what the user has in git's stash. */
+    showStash?: boolean;
     signal?: AbortSignal;
   }): Promise<TxnRunHandle> {
+    await this.tidying;
     const repoRoot = await realpath(resolve(params.repoRoot));
     this.runRepos.set(params.runId, repoRoot);
     const createdAt = new Date().toISOString();
@@ -855,42 +1119,43 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         signal: params.signal,
       });
       const gitCommonDir = await realpath(commonDirRes.stdout.trim()).catch(() => commonDirRes.stdout.trim());
-      const { baseTree, baseCommit, snapshotPaths } = await this.snapshotGitWorkingTree(
-        params.runId,
-        repoRoot,
-        params.signal,
-      );
-
-      const { vaultDir, manifest } = await this.buildBaselineVault(params.runId, repoRoot, snapshotPaths);
-      return {
-        runId: params.runId,
-        repoRoot,
-        txnMode: "git-worktree",
-        gitCommonDir,
-        baseCommit,
-        baseTree,
-        vaultDir,
-        baselineTestManifest: manifest,
-        baselineTestCount: null,
-        baselinePackageScriptsDigest: pkgMeta.digest,
-        baselinePackageScriptsMap,
-        baselineFileHashes: null,
-        isPnpm,
-        createdAt,
-      };
+      const base = await this.openLease({ runId: params.runId, repoRoot, gitCommonDir, txnMode: "git-worktree", baseCommit: null }, "base");
+      const baseDir = base.worktreePath;
+      this.activeLeases.set(base.leaseId, base);
+      try {
+        await createRunRepository(repoRoot, baseDir, params.showStash);
+        const { baseTree, baseCommit, baseIndex, snapshotPaths } = await this.snapshotGitWorkingTree(params.runId, repoRoot, baseDir, params.signal);
+        const { vaultDir, manifest } = await this.buildBaselineVault(params.runId, snapshotPaths, (files, folder) =>
+          this.checkOutFiles({ repoRoot, baseDir }, baseTree, files, folder),
+        );
+        return {
+          runId: params.runId,
+          repoRoot,
+          txnMode: "git-worktree",
+          gitCommonDir,
+          baseCommit,
+          baseTree,
+          vaultDir,
+          baselineTestManifest: manifest,
+          baselineTestCount: null,
+          baselinePackageScriptsDigest: pkgMeta.digest,
+          baselinePackageScriptsMap,
+          baselineFileHashes: null,
+          baseIndex,
+          baseDir,
+          isPnpm,
+          createdAt,
+        };
+      } catch (error) {
+        await this.removeCopy(base);
+        throw error;
+      }
     }
 
     // Non-git workspace: evaluate file/byte thresholds for nongit-shadow vs degraded-in-place.
-    const walked = await walkEligibleFiles(repoRoot, {
-      skipDirs: NONGIT_SKIP_DIRS,
-      maxFiles: MAX_NONGIT_FILES,
-      maxBytes: MAX_NONGIT_BYTES,
-      skipSecrets: true,
-    });
-    if (walked.truncated) {
-      this.log?.(
-        `orchestrator-txn: non-git workspace exceeds shadow threshold (${walked.files.length} files, ${Math.round(walked.totalBytes / (1024 * 1024))} MiB); degrading to serialized in-place mode.`,
-      );
+    const plain = await this.snapshotPlainFolder(params.runId, repoRoot);
+    if (plain.tooLarge !== undefined) {
+      this.log?.(`orchestrator-txn: non-git workspace exceeds shadow threshold (${plain.tooLarge}); degrading to serialized in-place mode.`);
       return {
         runId: params.runId,
         repoRoot,
@@ -909,15 +1174,10 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       };
     }
 
-    const baselineFileHashes: Record<string, string> = {};
-    for (const file of walked.files) {
-      baselineFileHashes[file.rel] = await hashFileSha256(file.abs);
-    }
-    const { vaultDir, manifest } = await this.buildBaselineVault(
-      params.runId,
-      repoRoot,
-      walked.files.map((f) => f.rel),
-    );
+    const { baseDir, hashes: baselineFileHashes } = plain;
+    const { vaultDir, manifest } = await this.buildBaselineVault(params.runId, Object.keys(baselineFileHashes), async (files, folder) => {
+      for (const rel of files) await copyFileCloneOrCopy(join(baseDir, rel), join(folder, rel));
+    });
     return {
       runId: params.runId,
       repoRoot,
@@ -931,6 +1191,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       baselinePackageScriptsDigest: pkgMeta.digest,
       baselinePackageScriptsMap,
       baselineFileHashes,
+      baseDir,
       isPnpm,
       createdAt,
     };
@@ -941,29 +1202,22 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
    * branch off Wave k's promoted edits while preserving the immutable Wave-0 baseline Test Vault.
    */
   async refreshBaseSnapshot(run: TxnRunHandle, signal?: AbortSignal): Promise<TxnRunHandle> {
-    if (run.txnMode === "git-worktree") {
-      const { baseTree, baseCommit } = await this.snapshotGitWorkingTree(run.runId, run.repoRoot, signal);
+    if (run.txnMode === "git-worktree" && run.baseDir) {
+      const { baseTree, baseCommit, baseIndex } = await this.snapshotGitWorkingTree(run.runId, run.repoRoot, run.baseDir, signal);
       return {
         ...run,
         baseTree,
         baseCommit,
+        baseIndex,
       };
     }
     if (run.txnMode === "nongit-shadow") {
-      const walked = await walkEligibleFiles(run.repoRoot, {
-        skipDirs: NONGIT_SKIP_DIRS,
-        maxFiles: MAX_NONGIT_FILES,
-        maxBytes: MAX_NONGIT_BYTES,
-        skipSecrets: true,
-      });
-      if (!walked.truncated) {
-        const nextHashes: Record<string, string> = {};
-        for (const file of walked.files) {
-          nextHashes[file.rel] = await hashFileSha256(file.abs);
-        }
+      const plain = await this.snapshotPlainFolder(run.runId, run.repoRoot);
+      if (plain.tooLarge === undefined) {
         return {
           ...run,
-          baselineFileHashes: nextHashes,
+          baselineFileHashes: plain.hashes,
+          baseDir: plain.baseDir,
         };
       }
     }
@@ -994,6 +1248,8 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     } = params;
 
     const createDirLink = async (targetAbs: string, linkAbs: string): Promise<void> => {
+      // Some projects commit packages: what the copy already has stays.
+      if (await lstat(linkAbs).catch(() => null)) return;
       await mkdir(dirname(linkAbs), { recursive: true });
       await symlink(targetAbs, linkAbs, linkType);
       linksManifest.push(linkAbs);
@@ -1135,7 +1391,6 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     }
 
     if (!hasRootNm && nestedWorkspaceNms.length === 0) {
-      await this.copyWorkspaceDistArtifacts(repoRoot, worktreePath);
       return { linksManifest: [], allowedReadOnlyLinkRoots: [], preserveSymlinks: false };
     }
 
@@ -1162,7 +1417,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     };
 
     // Tier 0: CoW Reflink Fast Path on POSIX filesystems supporting cross-dir --reflink=always (btrfs/XFS/APFS)
-    if (hasRootNm && nestedWorkspaceNms.length === 0 && process.platform !== "win32") {
+    if (hasRootNm && nestedWorkspaceNms.length === 0 && process.platform !== "win32" && !existsSync(wtNodeModules)) {
       const canReflink = await this.probeReflinkSupported(mainNodeModules, worktreePath);
       if (canReflink) {
         try {
@@ -1189,7 +1444,6 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
             }
           };
           await rewriteWorkspaceLinks(wtNodeModules, 0);
-          await this.copyWorkspaceDistArtifacts(repoRoot, worktreePath);
           return { linksManifest, allowedReadOnlyLinkRoots: [], preserveSymlinks: false };
         } catch {
           await rm(wtNodeModules, { recursive: true, force: true }).catch(() => undefined);
@@ -1233,7 +1487,6 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       }
     }
 
-    await this.copyWorkspaceDistArtifacts(repoRoot, worktreePath);
     return {
       linksManifest,
       allowedReadOnlyLinkRoots,
@@ -1241,7 +1494,9 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     };
   }
 
-  private async copyWorkspaceDistArtifacts(repoRoot: string, worktreePath: string): Promise<void> {
+  /** Gives a copy what the project's packages were built into, and returns the state of each such folder. */
+  private async copyWorkspaceDistArtifacts(repoRoot: string, worktreePath: string): Promise<Map<string, string>> {
+    const given = new Map<string, string>();
     for (const group of ["packages", "apps"]) {
       const groupDir = join(repoRoot, group);
       if (!existsSync(groupDir)) continue;
@@ -1252,23 +1507,24 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         const wtSub = join(worktreePath, group, sub.name);
         if (existsSync(srcDist) && existsSync(wtSub)) {
           await copyDirRecursive(srcDist, join(wtSub, "dist"), NONGIT_SKIP_DIRS).catch(() => undefined);
+          given.set(`${group}/${sub.name}/dist/`, await folderState(join(wtSub, "dist")));
         }
       }
     }
+    return given;
   }
 
-  async acquireWorktree(run: TxnRunHandle, slot: string): Promise<TxnWorktreeLease> {
-    if (run.txnMode === "degraded-in-place") {
-      throw new Error("Cannot acquire isolated worktree when txnMode is degraded-in-place.");
-    }
+  /** Names a folder for a copy of the project and records it, so that it is cleaned up even after a crash. */
+  private async openLease(
+    run: Pick<TxnRunHandle, "runId" | "repoRoot" | "gitCommonDir" | "txnMode" | "baseCommit">,
+    slot: string,
+  ): Promise<TxnWorktreeLease> {
     const safeSlot = sanitizeSlot(slot);
     const leaseId = `lease_${shortRunTag(run.runId)}_${safeSlot}_${randomBytes(3).toString("hex")}`;
     const runDir = join(this.stageBaseDir, shortRunTag(run.runId));
     await mkdir(runDir, { recursive: true, mode: 0o700 });
     const worktreePath = join(runDir, `${safeSlot}-${randomBytes(2).toString("hex")}`);
-    const tmpDir = join(worktreePath, ".ancilla-tmp");
     const createdAt = new Date().toISOString();
-
     const leaseRecord: OrchestratorTxnLeaseRecord = {
       leaseId,
       runId: run.runId,
@@ -1287,23 +1543,60 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     } catch {
       /* foreign key absent in isolated unit tests without orchestrator_runs row */
     }
+    return {
+      leaseId,
+      runId: run.runId,
+      slot: safeSlot,
+      worktreePath,
+      tmpDir: join(worktreePath, ".ancilla-tmp"),
+      txnMode: run.txnMode,
+      linksManifest: [],
+      preserveSymlinks: false,
+      allowedReadOnlyLinkRoots: [],
+      createdAt,
+    };
+  }
+
+  /** Where the index of a copy is kept as it was before an agent had it: what changed since counts, not what git was told. */
+  private indexAtStart(run: Pick<TxnRunHandle, "baseDir">, leaseId: string): string {
+    return join(run.baseDir!, `index-${leaseId}`);
+  }
+
+  async acquireWorktree(run: TxnRunHandle, slot: string): Promise<TxnWorktreeLease> {
+    if (run.txnMode === "degraded-in-place") {
+      throw new Error("Cannot acquire isolated worktree when txnMode is degraded-in-place.");
+    }
+    const opened = await this.openLease(run, slot);
+    const { leaseId, worktreePath, tmpDir } = opened;
 
     try {
       if (run.txnMode === "git-worktree") {
-        if (!run.baseCommit) throw new Error("Missing baseCommit for git-worktree run.");
-        await execGit(run.repoRoot, ["worktree", "add", "--detach", "--no-checkout", worktreePath, run.baseCommit]);
-        await execGit(worktreePath, ["checkout", "--force", run.baseCommit]);
+        if (!run.baseCommit || !run.baseDir) throw new Error("Missing baseCommit for git-worktree run.");
+        await createCopyRepository(run.baseDir, worktreePath, run.baseCommit);
+        const index = join(worktreePath, ".git", "index");
+        // By the user's repository, not the copy's: a filter may need what lies in there, such as a key.
+        const gitDir = (await execGit(run.repoRoot, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
+        const env = withObjects(run, { GIT_DIR: gitDir, GIT_WORK_TREE: worktreePath, GIT_INDEX_FILE: index });
+        await execGit(worktreePath, ["read-tree", "--reset", "-u", "--no-recurse-submodules", run.baseCommit], { env });
+        await copyGitIndex(index, this.indexAtStart(run, leaseId));
+        const files = (await execGit(worktreePath, ["ls-files", "-z"])).stdout.split("\0").filter(Boolean);
+        const filtered = new Map<string, string>();
+        await forAll([...(await this.filteredPaths(run, files))], async (path) => void filtered.set(path, await untouchedState(join(worktreePath, path))));
+        this.filteredAtStart.set(leaseId, filtered);
       } else {
         await mkdir(worktreePath, { recursive: true });
         for (const rel of Object.keys(run.baselineFileHashes ?? {})) {
-          const src = join(run.repoRoot, rel);
-          if (!existsSync(src)) continue;
-          await copyFileCloneOrCopy(src, join(worktreePath, rel));
+          const copy = join(worktreePath, rel);
+          await copyFileCloneOrCopy(join(run.baseDir ?? run.repoRoot, rel), copy);
+          // What the user protects against writing, agents may still change in their copies.
+          const { mode } = await stat(copy);
+          if ((mode & 0o200) === 0) await chmod(copy, mode | 0o200);
         }
       }
 
       await mkdir(tmpDir, { recursive: true });
       const hydration = await this.hydrateMonorepoNodeModules(run.repoRoot, worktreePath, run.isPnpm);
+      this.givenOutput.set(leaseId, await this.copyWorkspaceDistArtifacts(run.repoRoot, worktreePath));
       const manifestPath = join(worktreePath, ".ancilla-txn-links.json");
       await writeFile(manifestPath, JSON.stringify(hydration.linksManifest, null, 2), "utf8");
       try {
@@ -1313,20 +1606,17 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       }
 
       const lease: TxnWorktreeLease = {
-        leaseId,
-        runId: run.runId,
-        slot: safeSlot,
-        worktreePath,
-        tmpDir,
-        txnMode: run.txnMode,
+        ...opened,
         linksManifest: hydration.linksManifest,
         preserveSymlinks: hydration.preserveSymlinks,
-        allowedReadOnlyLinkRoots: hydration.allowedReadOnlyLinkRoots,
-        createdAt,
+        // A sandboxed agent must be able to read the history, too.
+        allowedReadOnlyLinkRoots: [...hydration.allowedReadOnlyLinkRoots, ...(run.txnMode === "git-worktree" ? [run.baseDir!] : [])],
       };
       this.activeLeases.set(leaseId, lease);
       return lease;
     } catch (err) {
+      this.givenOutput.delete(leaseId);
+      this.filteredAtStart.delete(leaseId);
       await this.forceRemoveLeasePath(run.repoRoot, run.txnMode, worktreePath, []);
       try {
         this.store?.updateOrchestratorTxnLeaseStatus(leaseId, "cleaned");
@@ -1337,221 +1627,536 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     }
   }
 
-  async extractCandidatePatch(run: TxnRunHandle, lease: TxnWorktreeLease): Promise<CandidatePatchBundle> {
-    if (run.txnMode === "git-worktree") {
-      if (!run.baseCommit) throw new Error("Missing baseCommit for git-worktree extraction.");
-      const wtIdxRes = await execGit(lease.worktreePath, ["rev-parse", "--path-format=absolute", "--git-path", "index"]);
-      const wtIdxPath = wtIdxRes.stdout.trim();
-      const tmpIdxDir = join(this.dataDir, "txn-tmp");
-      await mkdir(tmpIdxDir, { recursive: true });
-      const tmpIdx2 = join(tmpIdxDir, `cand-${shortRunTag(run.runId)}-${randomBytes(4).toString("hex")}`);
+  /** What an agent left in its copy, measured against the project as the run found it. */
+  async extractCandidatePatch(run: TxnRunHandle, lease: TxnWorktreeLease, signal?: AbortSignal): Promise<CandidatePatchBundle> {
+    if (run.txnMode !== "git-worktree") return this.extractFromFolder(run, lease);
+    const giveUp = new AbortController();
+    let waiting: NodeJS.Timeout | undefined;
+    const stopped = (): void => {
+      waiting ??= setTimeout(() => giveUp.abort(), COPY_TIMEOUT_AFTER_STOP_MS);
+    };
+    if (signal?.aborted) stopped();
+    else signal?.addEventListener("abort", stopped, { once: true });
+    try {
+      // One at a time: agents with the same result make git write the same objects, which on Windows it cannot at once.
+      return await this.inTurn(run.baseDir ?? run.repoRoot, () => this.extractFromGit(run, lease, giveUp.signal));
+    } finally {
+      signal?.removeEventListener("abort", stopped);
+      clearTimeout(waiting);
+    }
+  }
 
+  /** The files that an agent has put on the list of what is to go to the user although git ignores it. */
+  private async handOverList(lease: TxnWorktreeLease): Promise<string[]> {
+    const list = join(lease.tmpDir, HAND_OVER_LIST);
+    const there = await lstat(list).catch(() => null);
+    if (!there?.isFile() || there.size > 1_000_000) return [];
+    const bytes = await readFile(list);
+    // PowerShell writes UTF-16 by default.
+    const text = bytes.toString(bytes[0] === 0xff && bytes[1] === 0xfe ? "utf16le" : "utf8").replace(/^\ufeff/, "");
+    // Full paths will do, too. Where a link leads to the copy, as /tmp does on macOS, agents see the other name.
+    const copy = lease.worktreePath;
+    const names = [copy, await realpath(copy).catch(() => copy)].map((name) => `${name.replaceAll("\\", "/")}/`);
+    return text
+      .split(/\r?\n/)
+      .map((line) => {
+        const path = line.trim().replace(/^[-*] +/, "").replace(/^(["'`])(.+)\1$/, "$2").replaceAll("\\", "/");
+        return path.slice(names.find((name) => path.startsWith(name))?.length ?? 0).replace(/^(?:\.\/)+/, "");
+      })
+      .filter(Boolean);
+  }
+
+  /**
+   * Of these paths, the files that can go to the user. If the project has something of that name, agents have not seen
+   * it, so it stays, and nothing else is put into the same ignored folder: that would mix an old build with a new one.
+   */
+  private async handedOver(run: TxnRunHandle, lease: TxnWorktreeLease, paths: readonly string[], ignored: readonly string[]): Promise<string[]> {
+    const folderOf = (path: string): string => ignored.find((name) => name.endsWith("/") && path.startsWith(name)) ?? path;
+    const found: string[] = [];
+    const taken = new Set<string>();
+    const listings: Listings = new Map();
+    for (const path of new Set(paths)) {
+      if (isAbsolute(path) || path.split("/").some((part) => part === ".." || isOfGit(part)) || isOwnOrTools(path)) continue;
+      if (!(await isFileIn(lease.worktreePath, path)) || (await spelledOnDisk(lease.worktreePath, path, listings)) !== path) continue;
+      if (await hasRoomFor(run.repoRoot, path)) found.push(path);
+      else taken.add(folderOf(path));
+    }
+    return found.filter((path) => !taken.has(folderOf(path)));
+  }
+
+  /** Of what git ignores, what stays in a copy. If some files of a folder are handed over, the others are named one by one. */
+  private async notHandedOver(copy: string, ignored: readonly string[], handedOver: readonly string[]): Promise<string[]> {
+    const taken = new Set(handedOver);
+    const left: string[] = [];
+    for (const name of ignored) {
+      if (!name.endsWith("/") || !handedOver.some((path) => path.startsWith(name))) left.push(name);
+      else {
+        const { files } = await walkEligibleFiles(join(copy, name), { skipDirs: NOBODYS_DIRS, maxFiles: MAX_LEFT_OUT + taken.size });
+        left.push(...files.map(({ rel }) => `${name}${rel}`));
+      }
+    }
+    return left.filter((name) => !taken.has(name)).slice(0, MAX_LEFT_OUT);
+  }
+
+  private async extractFromGit(run: TxnRunHandle, lease: TxnWorktreeLease, signal: AbortSignal): Promise<CandidatePatchBundle> {
+    if (!run.baseTree) throw new Error("Missing baseTree for git-worktree extraction.");
+    const copy = lease.worktreePath;
+    const index = await this.tempPath(run.runId, "cand");
+    const indexWithoutTests = await this.tempPath(run.runId, "nt");
+    const options: OnCopyOptions = { env: onCopy(run, copy, index), timeout: COPY_TIMEOUT_MS, signal };
+    try {
+      await copyGitIndex(this.indexAtStart(run, lease.leaseId), index);
+      await this.unpackNestedRepositories(lease, options);
+      const { submodules } = await this.indexWorkingCopy(copy, options);
+      const ignored = await this.ignoredWork(lease, options);
+      const known = new Set(await this.filesInIndex(copy, options));
+      const forced = await this.takenInByForce(run, copy, options);
+      const listed = await this.handedOver(run, lease, [...forced, ...(await this.handOverList(lease))].filter((path) => !known.has(path)), ignored);
+      const handedOver = await this.addToIndex(copy, listed, options);
+      await this.passThroughFilters(run, lease, options);
+      const candidateTree = (await execGit(copy, ["write-tree"], options)).stdout.trim();
+      const changes = await this.treeChanges(run, run.baseTree, candidateTree);
+      const filesModified = changes.map((c) => c.path);
+      const touchedBaselineTests = filesModified.filter((p) => Object.hasOwn(run.baselineTestManifest, p));
+
+      let nonTestCandidateTree = candidateTree;
+      if (touchedBaselineTests.length > 0) {
+        // The same result, with the project's own tests as they were.
+        await copyGitIndex(index, indexWithoutTests);
+        const withoutTests = { ...options, env: onCopy(run, copy, indexWithoutTests) };
+        for (const paths of portions(touchedBaselineTests)) {
+          await execGit(copy, ["--literal-pathspecs", "reset", "--quiet", run.baseTree, "--", ...paths], { ...withoutTests, allowFailure: true });
+        }
+        nonTestCandidateTree = (await execGit(copy, ["write-tree"], withoutTests)).stdout.trim();
+      }
+      const patchTo = async (tree: string): Promise<string> =>
+        (await this.patchText(run, run.repoRoot, [...PATCH_FORMAT, run.baseTree!, tree])) ?? "[These changes are too large to be shown as a patch.]\n";
+      const patchBytes = await patchTo(candidateTree);
+      const nonTestPatchBytes = nonTestCandidateTree === candidateTree ? patchBytes : await patchTo(nonTestCandidateTree);
+
+      return {
+        leaseId: lease.leaseId,
+        slot: lease.slot,
+        filesModified,
+        filesAdded: changes.filter((c) => c.status === "A").map((c) => c.path),
+        filesDeleted: changes.filter((c) => c.status === "D").map((c) => c.path),
+        patchBytes,
+        nonTestPatchBytes,
+        candidateTree,
+        nonTestCandidateTree,
+        touchedBaselineTests,
+        suspiciousTestPatterns: detectSuspiciousTestPatterns(patchBytes, touchedBaselineTests),
+        diffHash: sha256Hex(candidateTree === run.baseTree ? "EMPTY_DIFF" : candidateTree),
+        leftOut: await this.notHandedOver(copy, ignored, handedOver),
+        handedOver,
+        notCarried: [...(await this.workInSubmodules(run, copy, submodules, options)), ...(await this.changedPackages(copy, options))],
+        installed: await this.newPackages(run, copy),
+        ...((await hasOwnHistory(copy, run.baseCommit)) ? { usedGit: true } : {}),
+      };
+    } finally {
+      await unlink(index).catch(() => undefined);
+      await unlink(indexWithoutTests).catch(() => undefined);
+    }
+  }
+
+  /**
+   * A repository that an agent created inside its copy, as project generators do, would count as a mere pointer to a
+   * commit. Its files are what the user is meant to get, so its own history is moved out of the way.
+   */
+  private async unpackNestedRepositories(lease: TxnWorktreeLease, options: OnCopyOptions): Promise<void> {
+    // An agent may have put a link to somewhere else in its place.
+    const st = await lstat(lease.tmpDir).catch(() => null);
+    if (st && !st.isDirectory()) await unlink(lease.tmpDir);
+    await mkdir(lease.tmpDir, { recursive: true });
+    for (let round = 0; round < 5; round += 1) {
+      const untracked = await execGit(lease.worktreePath, ["ls-files", "--others", "--exclude-standard", "-z", "--", ".", ...NOT_PART_OF_PROJECT], options);
+      let found = false;
+      for (const folder of untracked.stdout.split("\0").filter((name) => name.endsWith("/"))) {
+        const history = join(lease.worktreePath, folder, ".git");
+        if (!(await lstat(history).catch(() => null))?.isDirectory()) continue;
+        await rename(history, join(lease.tmpDir, `history-${randomBytes(4).toString("hex")}`));
+        found = true;
+      }
+      if (!found) return;
+    }
+  }
+
+  /**
+   * Changed files whose content the user has a filter for, such as large files or notebooks without their output, go
+   * into the index as that filter hands them over. Until here they are in it as they are, because nothing of the
+   * user's runs in an agent's copy.
+   */
+  private async passThroughFilters(run: TxnRunHandle, lease: TxnWorktreeLease, options: OnCopyOptions): Promise<void> {
+    const copy = lease.worktreePath;
+    const tree = (await execGit(copy, ["write-tree"], options)).stdout.trim();
+    const changed = (await this.treeChanges(run, run.baseTree!, tree)).filter((c) => c.status !== "D" && /^100/.test(c.mode));
+    const names = await this.filteredPaths(run, changed.map((c) => c.path));
+    const filtered = changed.filter((c) => names.has(c.path));
+    if (filtered.length === 0) return;
+    const atStart = this.filteredAtStart.get(lease.leaseId);
+    const entries = new Map<string, string>();
+    const store = async ({ path, mode, old }: (typeof filtered)[number]): Promise<void> => {
+      options.signal.throwIfAborted();
+      // Without its filter, git takes a file that nobody has touched for a changed one, too.
+      const untouched = atStart?.has(path) && atStart.get(path) === (await untouchedState(join(copy, path)));
+      entries.set(path, untouched ? old : `${mode} ${await storeForPath(run.repoRoot, path, join(copy, path), { ...options, env: withObjects(run) })}`);
+    };
+    // Two at once with the same content can get in each other's way on Windows.
+    await forAll(filtered, (file) => store(file).catch(() => undefined), 8);
+    for (const file of filtered) if (!entries.has(file.path)) await store(file);
+    await execGit(copy, ["update-index", "--index-info"], { ...options, records: [...entries].map(([path, entry]) => `${entry}\t${path}`) });
+  }
+
+  /** Which of these paths the project has a filter for. */
+  private async filteredPaths(run: Pick<TxnRunHandle, "repoRoot">, paths: readonly string[]): Promise<Set<string>> {
+    if (paths.length === 0) return new Set();
+    const drivers = await execGit(run.repoRoot, ["config", "--name-only", "-z", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"], { allowFailure: true });
+    const names = new Set(drivers.stdout.split("\0").flatMap((key) => /^filter\.([\s\S]+)\.\w+$/.exec(key)?.[1] ?? []));
+    if (names.size === 0) return new Set();
+    const found = new Set<string>();
+    const answers = (await execGit(run.repoRoot, ["check-attr", "filter"], { paths })).stdout.split("\0");
+    for (let i = 0; i + 2 < answers.length; i += 3) if (names.has(answers[i + 2]!)) found.add(answers[i]!);
+    return found;
+  }
+
+  /** Submodules that an agent has worked in. Copies begin with theirs empty, and to fetch one changes nothing. */
+  private async workInSubmodules(run: TxnRunHandle, copy: string, submodules: readonly string[], options: OnCopyOptions): Promise<string[]> {
+    const used: string[] = [];
+    for (const path of submodules) {
+      if ((await readdir(join(copy, path)).catch(() => [])).length === 0) continue;
+      if (!(await this.isAsFetched(run, copy, path, options).catch(() => false))) used.push(`${path}/`);
+    }
+    return used;
+  }
+
+  /** Whether a submodule holds what its commit does. Git goes by the run's repository, and only reads objects from there. */
+  private async isAsFetched(run: TxnRunHandle, copy: string, path: string, options: OnCopyOptions): Promise<boolean> {
+    const folder = join(copy, path);
+    const link = join(folder, ".git");
+    const st = await lstat(link).catch(() => null);
+    const leadsTo = st?.isFile() ? /^gitdir: (.+)$/m.exec(await readFile(link, "utf8"))?.[1] : st?.isDirectory() ? ".git" : undefined;
+    if (leadsTo === undefined) return false;
+    const index = await this.tempPath(run.runId, "sub");
+    const env = { ...onCopy(run, folder, index), GIT_ALTERNATE_OBJECT_DIRECTORIES: join(resolve(folder, leadsTo), "objects") };
+    try {
+      const commit = (await execGit(run.repoRoot, ["rev-parse", "--verify", `${run.baseTree}:${path}`], { env: withObjects(run) })).stdout.trim();
+      const git = async (...args: string[]): Promise<string> => (await execGit(folder, args, { ...options, env })).stdout.trim();
+      await git("read-tree", commit);
+      // It has settings of its own, by which its files may have got other line endings.
+      await git("-c", "core.autocrlf=input", "add", "-A");
+      return (await git("write-tree")) === (await git("rev-parse", `${commit}^{tree}`));
+    } finally {
+      await unlink(index).catch(() => undefined);
+    }
+  }
+
+  /** Packages that the agent's version of the project asks for and that only its copy has, as it has installed them there. */
+  private async newPackages(run: TxnRunHandle, copy: string): Promise<string[]> {
+    const isThere = async (...way: string[]): Promise<boolean> => (await stat(join(...way)).catch(() => null))?.isDirectory() === true;
+    const list = join(copy, "package.json");
+    if (!(await isThere(run.repoRoot, "node_modules")) || !(await lstat(list).catch(() => null))?.isFile()) return [];
+    const asked = await readFile(list, "utf8").then((text) => JSON.parse(text) as Record<string, unknown> | null).catch(() => null);
+    const names = ["dependencies", "devDependencies", "optionalDependencies"].flatMap((kind) => Object.keys(Object(asked?.[kind]) as object));
+    const added: string[] = [];
+    for (const name of new Set(names)) {
+      if (!/^(?:@[\w.-]+\/)?[\w.-]+$/.test(name) || (await isThere(run.repoRoot, "node_modules", name))) continue;
+      if (await isThere(copy, "node_modules", name)) added.push(name);
+    }
+    return added;
+  }
+
+  /** Installed packages that are part of the repository, as in some GitHub Actions, and that an agent has changed. */
+  private async changedPackages(copy: string, options: OnCopyOptions): Promise<string[]> {
+    const tracked = await execGit(copy, ["ls-files", "-z", "--", ":(glob)**/node_modules/*/**"], options);
+    if (!tracked.stdout) return [];
+    await execGit(copy, ["update-index", "-q", "--refresh"], { ...options, allowFailure: true });
+    const changed = await execGit(copy, ["diff-files", "--name-only", "-z", "--", ":(glob)**/node_modules/*/**"], options);
+    // Names that start with a dot are not packages, but what tools keep there.
+    const packages = changed.stdout.split("\0").flatMap((path) => /^(?:.*\/)?node_modules\/(?!\.)(?:@[^/]+\/)?[^/]+\//.exec(path)?.[0] ?? []);
+    return [...new Set(packages)];
+  }
+
+  private async filesInIndex(copy: string, options: OnCopyOptions): Promise<string[]> {
+    return (await execGit(copy, ["ls-files", "-z"], { ...options, allowFailure: true })).stdout.split("\0").filter(Boolean);
+  }
+
+  /** Adds files that git ignores, and returns those that it took: some names it passes over, others stop it. */
+  private async addToIndex(copy: string, paths: readonly string[], options: OnCopyOptions): Promise<string[]> {
+    if (paths.length === 0) return [];
+    const add = async (some: readonly string[]): Promise<void> => {
+      const { exitCode } = await execGit(copy, ["update-index", "--add"], { ...options, paths: some, allowFailure: true });
+      const half = some.length >> 1;
+      if (exitCode === 0 || half === 0) return;
+      await add(some.slice(0, half));
+      await add(some.slice(half));
+    };
+    await add(paths);
+    const taken = new Set(await this.filesInIndex(copy, options));
+    return paths.filter((path) => taken.has(path));
+  }
+
+  /** What an agent has told git to take in: with `git add --force`, that may be files that it ignores. */
+  private async takenInByForce(run: TxnRunHandle, copy: string, options: OnCopyOptions): Promise<string[]> {
+    const index = join(copy, ".git", "index");
+    if (!(await lstat(index).catch(() => null))?.isFile()) return [];
+    return this.filesInIndex(copy, { ...options, env: onCopy(run, copy, index) });
+  }
+
+  /** Files that an agent wrote and git ignores, apart from what tools left behind. */
+  private async ignoredWork(lease: TxnWorktreeLease, options: OnCopyOptions): Promise<string[]> {
+    const res = await execGit(lease.worktreePath, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], { ...options, allowFailure: true });
+    const names = res.stdout
+      .split("\0")
+      .filter((name) => name && !isOwnOrTools(name));
+    return this.writtenByAgent(lease, names);
+  }
+
+  /** Leaves out the build output that the copy was given and that nobody has touched. */
+  private async writtenByAgent(lease: TxnWorktreeLease, names: readonly string[]): Promise<string[]> {
+    const given = this.givenOutput.get(lease.leaseId);
+    const written: string[] = [];
+    for (const name of names) {
+      const before = given?.get(name);
+      if (before === undefined || before !== (await folderState(join(lease.worktreePath, name)))) written.push(name);
+      if (written.length === MAX_LEFT_OUT) break;
+    }
+    return written;
+  }
+
+  /** The paths in which two trees differ. Submodules are left aside: their contents are not the project's. */
+  private async treeChanges(
+    run: Pick<TxnRunHandle, "repoRoot" | "baseDir">,
+    from: string,
+    to: string,
+  ): Promise<Array<{ path: string; status: string; mode: string; id: string; old: string }>> {
+    const res = await execGit(run.repoRoot, ["diff-tree", "-r", "-z", "--no-renames", "--full-index", from, to], { env: withObjects(run) });
+    const changes: Array<{ path: string; status: string; mode: string; id: string; old: string }> = [];
+    // Pairs of ":<old mode> <mode> <old id> <id> <status>" and the path.
+    const tokens = res.stdout.split("\0");
+    for (let i = 0; i + 1 < tokens.length; i += 2) {
+      const [oldMode, mode, oldId, id, status] = tokens[i]!.slice(1).split(" ");
+      if (oldMode === SUBMODULE_MODE || mode === SUBMODULE_MODE) continue;
+      changes.push({ path: tokens[i + 1]!, status: status!, mode: mode!, id: id!, old: `${oldMode} ${oldId}` });
+    }
+    return changes;
+  }
+
+  private async tempPath(runId: string, name: string): Promise<string> {
+    const dir = join(this.dataDir, "txn-tmp");
+    await mkdir(dir, { recursive: true });
+    return join(dir, `${name}-${shortRunTag(runId)}-${randomBytes(4).toString("hex")}`);
+  }
+
+  /** The output of `git diff`, cut if it is very long. Null when git gave none, as for files of more than 2 GB. */
+  private async patchText(run: TxnRunHandle, cwd: string, args: readonly string[]): Promise<string | null> {
+    const file = await this.tempPath(run.runId, "diff");
+    try {
+      const env = run.txnMode === "git-worktree" ? withObjects(run) : process.env;
+      // With --no-index, git ends with 1 when there are differences.
+      const { exitCode } = await execGit(cwd, ["diff", `--output=${file}`, ...args], { env, allowFailure: true });
+      const size = (await stat(file).catch(() => null))?.size;
+      if (size === undefined || exitCode > 1) return null;
+      if (size <= MAX_PATCH_BYTES) return await readFile(file, "utf8");
+      const handle = await open(file, "r");
       try {
-        if (existsSync(wtIdxPath)) {
-          await copyFile(wtIdxPath, tmpIdx2);
-        }
-        const envWithIdx: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: tmpIdx2 };
-        await execGit(
-          lease.worktreePath,
-          [
-            "add",
-            "-A",
-            "--",
-            ".",
-            ":(exclude).ancilla-tmp",
-            ":(exclude).ancilla-txn-links.json",
-            ":(exclude)node_modules",
-            ":(glob,exclude)**/node_modules",
-          ],
-          { env: envWithIdx },
-        );
-
-        const nsRes = await execGit(
-          lease.worktreePath,
-          ["diff", "--cached", "--name-status", "-z", run.baseCommit],
-          { env: envWithIdx },
-        );
-        const filesModified: string[] = [];
-        const filesAdded: string[] = [];
-        const filesDeleted: string[] = [];
-        const tokens = nsRes.stdout.split("\0");
-        for (let i = 0; i < tokens.length; i += 1) {
-          const code = tokens[i];
-          if (!code) continue;
-          if (code.startsWith("R") || code.startsWith("C")) {
-            const oldPath = tokens[++i];
-            const newPath = tokens[++i];
-            if (oldPath && code.startsWith("R")) {
-              filesDeleted.push(oldPath);
-              filesModified.push(oldPath);
-            }
-            if (newPath) {
-              filesAdded.push(newPath);
-              filesModified.push(newPath);
-            }
-          } else {
-            const filePath = tokens[++i];
-            if (!filePath) continue;
-            if (code === "A") {
-              filesAdded.push(filePath);
-              filesModified.push(filePath);
-            } else if (code === "D") {
-              filesDeleted.push(filePath);
-              filesModified.push(filePath);
-            } else {
-              filesModified.push(filePath);
-            }
-          }
-        }
-
-        const patchRes = await execGit(
-          lease.worktreePath,
-          ["diff", "--cached", "--binary", "--full-index", run.baseCommit],
-          { env: envWithIdx },
-        );
-        const patchBytes = patchRes.stdout;
-
-        const allTouchedPaths = [...new Set([...filesModified, ...filesDeleted])];
-        const touchedBaselineTests = allTouchedPaths.filter((p) =>
-          Object.prototype.hasOwnProperty.call(run.baselineTestManifest, p),
-        );
-        const treeRes = await execGit(lease.worktreePath, ["write-tree"], { env: envWithIdx });
-        const candidateTree = treeRes.stdout.trim();
-
-        let nonTestPatchBytes = patchBytes;
-        let nonTestCandidateTree: string | null = candidateTree;
-        if (touchedBaselineTests.length > 0 && run.baseTree) {
-          // Restore every touched baseline test path in the temp index back to baseTree so BOTH
-          // nonTestPatchBytes AND nonTestCandidateTree cleanly exclude baseline test edits/renames/deletes!
-          const tmpNonTestIdx = join(tmpIdxDir, `nt-${shortRunTag(run.runId)}-${randomBytes(4).toString("hex")}`);
-          try {
-            await copyFile(tmpIdx2, tmpNonTestIdx);
-            const envNonTest: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: tmpNonTestIdx };
-            // Reset touched baseline test paths in tmpNonTestIdx to run.baseTree (without touching working tree).
-            await execGit(
-              lease.worktreePath,
-              ["reset", run.baseTree, "--", ...touchedBaselineTests],
-              { env: envNonTest, allowFailure: true },
-            );
-            const nonTestPatchRes = await execGit(
-              lease.worktreePath,
-              ["diff", "--cached", "--binary", "--full-index", run.baseCommit],
-              { env: envNonTest },
-            );
-            nonTestPatchBytes = nonTestPatchRes.stdout;
-            const nonTestTreeRes = await execGit(lease.worktreePath, ["write-tree"], { env: envNonTest });
-            nonTestCandidateTree = nonTestTreeRes.stdout.trim();
-          } finally {
-            await unlink(tmpNonTestIdx).catch(() => undefined);
-          }
-        }
-
-        const suspiciousTestPatterns = detectSuspiciousTestPatterns(patchBytes, touchedBaselineTests);
-        const diffHash = sha256Hex(patchBytes || "EMPTY_DIFF");
-
-        return {
-          leaseId: lease.leaseId,
-          slot: lease.slot,
-          filesModified: [...new Set(filesModified)],
-          filesAdded: [...new Set(filesAdded)],
-          filesDeleted: [...new Set(filesDeleted)],
-          patchBytes,
-          nonTestPatchBytes,
-          candidateTree,
-          nonTestCandidateTree,
-          touchedBaselineTests,
-          suspiciousTestPatterns,
-          diffHash,
-        };
+        const { buffer, bytesRead } = await handle.read(Buffer.alloc(MAX_PATCH_BYTES), 0, MAX_PATCH_BYTES, 0);
+        return `${buffer.toString("utf8", 0, bytesRead)}\n[The rest of this patch is left out: ${size} bytes in all.]\n`;
       } finally {
-        await unlink(tmpIdx2).catch(() => undefined);
+        await handle.close();
       }
+    } finally {
+      await unlink(file).catch(() => undefined);
     }
+  }
 
-    // Non-git shadow mode diff extraction against baselineFileHashes.
-    const baseHashes = run.baselineFileHashes ?? {};
-    const skipShadow = new Set([...NONGIT_SKIP_DIRS, ".ancilla-tmp"]);
-    const walked = await walkEligibleFiles(lease.worktreePath, {
-      skipDirs: skipShadow,
+  private async extractFromFolder(run: TxnRunHandle, lease: TxnWorktreeLease): Promise<CandidatePatchBundle> {
+    const base = run.baselineFileHashes ?? {};
+    const copy = lease.worktreePath;
+    const skipped: string[] = [];
+    const walked = await walkEligibleFiles(copy, {
+      skipDirs: new Set([...NONGIT_SKIP_DIRS, ".ancilla-tmp"]),
       skipSecrets: true,
+      onSkip: (rel) => skipped.push(rel),
     });
-    const currentMap = new Map<string, string>();
-    for (const f of walked.files) {
-      if (f.rel === ".ancilla-txn-links.json") continue;
-      currentMap.set(f.rel, f.abs);
+    const files = new Map(walked.files.filter((f) => f.rel !== ".ancilla-txn-links.json").map((f) => [f.rel, f.abs]));
+    const handedOver = await this.handedOver(run, lease, (await this.handOverList(lease)).filter((path) => !files.has(path)), skipped);
+    for (const path of handedOver) files.set(path, join(copy, path));
+    const changes: NonNullable<CandidatePatchBundle["shadowChanges"]> = [];
+    for (const [relPath, abs] of files) {
+      const print = await fingerprint(abs);
+      if (print === base[relPath]) continue;
+      const contentBase64 = (await readFile(abs)).toString("base64");
+      changes.push({ relPath, action: base[relPath] === undefined ? "add" : "modify", contentBase64, ...(print.endsWith("+x") ? { executable: true } : {}) });
     }
-
-    const filesModified: string[] = [];
-    const filesAdded: string[] = [];
-    const filesDeleted: string[] = [];
-    const shadowChanges: NonNullable<CandidatePatchBundle["shadowChanges"]> = [];
-    const diffChunks: string[] = [];
-
-    for (const [rel, abs] of currentMap.entries()) {
-      const h = await hashFileSha256(abs);
-      const prev = baseHashes[rel];
-      if (prev === undefined) {
-        filesAdded.push(rel);
-        filesModified.push(rel);
-        const bytes = await readFile(abs);
-        shadowChanges.push({ relPath: rel, action: "add", contentBase64: bytes.toString("base64") });
-        diffChunks.push(`diff --git a/${rel} b/${rel}\n+++ b/${rel}\n${bytes.toString("utf8").split("\n").map((l) => `+${l}`).join("\n")}\n`);
-      } else if (prev !== h) {
-        filesModified.push(rel);
-        const bytes = await readFile(abs);
-        shadowChanges.push({ relPath: rel, action: "modify", contentBase64: bytes.toString("base64") });
-        diffChunks.push(`diff --git a/${rel} b/${rel}\n+++ b/${rel}\n${bytes.toString("utf8").split("\n").map((l) => `+${l}`).join("\n")}\n`);
-      }
+    const listings: Listings = new Map();
+    for (const relPath of Object.keys(base)) {
+      if (files.has(relPath)) continue;
+      // Symlinks are not carried over from a plain folder, so a file that became one stays as it is.
+      if ((await lstat(join(copy, relPath)).catch(() => null))?.isSymbolicLink()) continue;
+      const folder = foldersOf(relPath).at(-1);
+      const folderGone = folder !== undefined && (await spelledOnDisk(copy, folder, listings)) !== folder;
+      changes.push({ relPath, action: "delete", contentBase64: null, ...(folderGone ? { folderGone } : {}) });
     }
-    for (const rel of Object.keys(baseHashes)) {
-      if (!currentMap.has(rel)) {
-        filesDeleted.push(rel);
-        filesModified.push(rel);
-        shadowChanges.push({ relPath: rel, action: "delete", contentBase64: null });
-        diffChunks.push(`diff --git a/${rel} b/${rel}\n--- a/${rel}\n`);
-      }
-    }
+    // Whatever goes makes room first: on a disk that ignores case, a renamed file has its old name's place.
+    changes.sort((a, b) => Number(b.action === "delete") - Number(a.action === "delete"));
 
-    const patchBytes = diffChunks.join("\n");
-    const touchedBaselineTests = [...new Set([...filesModified, ...filesDeleted])].filter((p) =>
-      Object.prototype.hasOwnProperty.call(run.baselineTestManifest, p),
-    );
-    const touchedSet = new Set(touchedBaselineTests);
-    const nonTestPatchBytes =
-      touchedBaselineTests.length > 0
-        ? diffChunks
-            .filter((chunk) => {
-              const nl = chunk.indexOf("\n");
-              const header = (nl >= 0 ? chunk.slice(0, nl) : chunk).replace(/^diff --git /, "");
-              const { oldPath, newPath } = parseDiffHeaderPaths(header);
-              return !touchedSet.has(oldPath) && !touchedSet.has(newPath);
-            })
-            .join("\n")
-        : patchBytes;
-    const suspiciousTestPatterns = detectSuspiciousTestPatterns(patchBytes, touchedBaselineTests);
-    const diffHash = sha256Hex(
-      JSON.stringify(
-        shadowChanges
-          .map((c) => [c.relPath, c.action, c.contentBase64 ? sha256Hex(c.contentBase64) : "DEL"])
-          .sort((a, b) => a[0]!.localeCompare(b[0]!)),
-      ),
-    );
-
+    const paths = (actions: string[]): string[] => changes.filter((c) => actions.includes(c.action)).map((c) => c.relPath);
+    const patchBytes = await this.folderPatch(run, lease, changes);
+    const touchedBaselineTests = paths(["modify", "delete"]).filter((p) => Object.hasOwn(run.baselineTestManifest, p));
+    const touched = new Set(touchedBaselineTests);
+    const nonTestPatchBytes = patchBytes
+      .split(/^(?=diff --git )/m)
+      .filter((section) => {
+        const { oldPath, newPath } = parseDiffHeaderPaths(section.split("\n", 1)[0]!.replace(/^diff --git /, ""));
+        return !touched.has(oldPath) && !touched.has(newPath);
+      })
+      .join("");
     return {
       leaseId: lease.leaseId,
       slot: lease.slot,
-      filesModified: [...new Set(filesModified)],
-      filesAdded: [...new Set(filesAdded)],
-      filesDeleted: [...new Set(filesDeleted)],
+      filesModified: paths(["add", "modify", "delete"]),
+      filesAdded: paths(["add"]),
+      filesDeleted: paths(["delete"]),
       patchBytes,
       nonTestPatchBytes,
       candidateTree: null,
       nonTestCandidateTree: null,
       touchedBaselineTests,
-      suspiciousTestPatterns,
-      diffHash,
-      shadowChanges,
+      suspiciousTestPatterns: detectSuspiciousTestPatterns(patchBytes, touchedBaselineTests),
+      diffHash: sha256Hex(JSON.stringify(Object.entries(await this.changedFiles(run, { shadowChanges: changes })).sort(([a], [b]) => (a < b ? -1 : 1)))),
+      leftOut: await this.notHandedOver(copy, await this.writtenByAgent(lease, skipped), handedOver),
+      handedOver,
+      installed: await this.newPackages(run, copy),
+      ...((await hasOwnHistory(copy, null)) ? { usedGit: true } : {}),
+      shadowChanges: changes,
     };
+  }
+
+  /** The changes to a plain folder as a patch that git can apply too; without git, a rough one for reading. */
+  private async folderPatch(run: TxnRunHandle, lease: TxnWorktreeLease, changes: NonNullable<CandidatePatchBundle["shadowChanges"]>): Promise<string> {
+    if (changes.length === 0) return "";
+    const sides = await this.tempPath(run.runId, "sides");
+    try {
+      await mkdir(join(sides, "a"), { recursive: true });
+      await mkdir(join(sides, "b"), { recursive: true });
+      for (const { relPath, action } of changes) {
+        if (action !== "add" && run.baseDir) await copyFileCloneOrCopy(join(run.baseDir, relPath), join(sides, "a", relPath));
+        if (action !== "delete") await copyFileCloneOrCopy(join(lease.worktreePath, relPath), join(sides, "b", relPath));
+      }
+      // Named after the two folders, the sides get the a/ and b/ that patches have.
+      const patch = await this.patchText(run, sides, ["--no-index", ...PATCH_FORMAT.slice(0, -2), "--src-prefix=", "--dst-prefix=", "--", "a", "b"]);
+      if (patch !== null) return patch;
+    } finally {
+      await rm(sides, { recursive: true, force: true }).catch(() => undefined);
+    }
+    return changes
+      .map(({ relPath, contentBase64 }) => {
+        const lines = contentBase64 === null ? "" : Buffer.from(contentBase64, "base64").toString("utf8").replace(/^/gm, "+");
+        return `diff --git a/${relPath} b/${relPath}\n--- ${contentBase64 === null ? `a/${relPath}` : "/dev/null"}\n+++ ${contentBase64 === null ? "/dev/null" : `b/${relPath}`}\n${lines}\n`;
+      })
+      .join("");
+  }
+
+  async changedFiles(
+    run: TxnRunHandle,
+    candidate: Pick<CandidatePatchBundle, "shadowChanges"> & { candidateTree?: string | null },
+  ): Promise<ChangedFiles> {
+    if (run.txnMode !== "git-worktree") {
+      return Object.fromEntries(
+        (candidate.shadowChanges ?? []).map((c) => [c.relPath, c.contentBase64 === null ? null : `${sha256Hex(c.contentBase64)}${c.executable ? "+x" : ""}`]),
+      );
+    }
+    if (!run.baseTree || !candidate.candidateTree) return {};
+    const changes = await this.treeChanges(run, run.baseTree, candidate.candidateTree);
+    return Object.fromEntries(changes.map((c) => [c.path, c.status === "D" ? null : `${c.mode} ${c.id}`]));
+  }
+
+  async layOutVersions(
+    run: TxnRunHandle,
+    lease: TxnWorktreeLease,
+    start: CandidatePatchBundle | null,
+    others: ReadonlyArray<{ name: string; candidate: CandidatePatchBundle | null; files: readonly string[] }>,
+  ): Promise<string[]> {
+    if (start) await this.applyToWorktree(run, lease, start);
+    const folders: string[] = [];
+    for (const { name, candidate, files } of others) {
+      const folder = join(lease.tmpDir, "versions", sanitizeSlot(name));
+      await mkdir(folder, { recursive: true });
+      if (run.txnMode === "git-worktree") {
+        await this.checkOutFiles(run, candidate?.candidateTree ?? run.baseTree!, files, folder);
+      } else {
+        const changes = new Map((candidate?.shadowChanges ?? []).map((c) => [c.relPath, c]));
+        for (const rel of files) {
+          const change = changes.get(rel);
+          if (change) await this.writeChange(folder, change);
+          else if (Object.hasOwn(run.baselineFileHashes ?? {}, rel)) await copyFileCloneOrCopy(join(run.baseDir ?? run.repoRoot, rel), join(folder, rel));
+        }
+      }
+      if (candidate) await writeFile(`${folder}.patch`, candidate.patchBytes, "utf8");
+      folders.push(relative(lease.worktreePath, folder).split(sep).join("/"));
+    }
+    return folders;
+  }
+
+  /** Applies a candidate to a fresh copy as uncommitted edits, with or without its edits to the project's own tests. */
+  private async applyToWorktree(run: TxnRunHandle, lease: TxnWorktreeLease, candidate: CandidatePatchBundle, withoutTests = false): Promise<void> {
+    // Whoever goes on from here hands them over, too, unless it deletes them.
+    if (candidate.handedOver?.length) await writeFile(join(lease.tmpDir, HAND_OVER_LIST), `${candidate.handedOver.join("\n")}\n`);
+    if (run.txnMode === "git-worktree") {
+      const tree = withoutTests ? (candidate.nonTestCandidateTree ?? candidate.candidateTree) : candidate.candidateTree;
+      if (!tree) return;
+      const copy = lease.worktreePath;
+      const changes = await this.treeChanges(run, run.baseTree!, tree);
+      // What goes makes room first: a file may become a folder, or on a disk that ignores case only change its name.
+      for (const { path } of changes.filter((c) => c.status === "D")) {
+        await rm(join(copy, path), { force: true });
+        for (let folder = dirname(path); folder !== "."; folder = dirname(folder)) {
+          if (!(await rmdir(join(copy, folder)).then(() => true, () => false))) break;
+        }
+      }
+      await this.checkOutFiles(run, tree, changes.filter((c) => c.status !== "D").map((c) => c.path), copy);
+      return;
+    }
+    for (const change of candidate.shadowChanges ?? []) {
+      if (withoutTests && Object.hasOwn(run.baselineTestManifest, change.relPath)) continue;
+      await this.writeChange(lease.worktreePath, change);
+    }
+  }
+
+  /** Makes one change of a plain folder below `root`, which is never the user's project itself. */
+  private async writeChange(root: string, change: NonNullable<CandidatePatchBundle["shadowChanges"]>[number]): Promise<void> {
+    const target = join(root, change.relPath);
+    if (change.contentBase64 === null) {
+      // Something new may stand there by now: a folder in place of the file, or a file in place of its folder.
+      const gone = change.folderGone ? dirname(target) : target;
+      const st = await lstat(gone).catch(() => null);
+      if (st && st.isDirectory() === Boolean(change.folderGone)) await rm(gone, { recursive: true, force: true });
+      return;
+    }
+    // A file may stand where the change needs a folder, or the other way round.
+    for (let above = dirname(target); above.length > root.length; above = dirname(above)) {
+      if ((await lstat(above).catch(() => null))?.isFile()) await unlink(above);
+    }
+    if ((await lstat(target).catch(() => null))?.isDirectory()) await rm(target, { recursive: true, force: true });
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, Buffer.from(change.contentBase64, "base64"));
+    if (process.platform !== "win32") {
+      const readable = (await stat(target)).mode & 0o666;
+      await chmod(target, change.executable ? readable | ((readable & 0o444) >> 2) : readable);
+    }
+  }
+
+  /** Writes files of a git tree under `folder`, through an index of its own. A tree that lacks a file simply gives none. */
+  private async checkOutFiles(run: Pick<TxnRunHandle, "repoRoot" | "baseDir">, tree: string, files: readonly string[], folder: string): Promise<void> {
+    if (files.length === 0) return;
+    const index = await this.tempPath(folder, "files");
+    const env = withObjects(run, { GIT_INDEX_FILE: index });
+    try {
+      await execGit(run.repoRoot, ["read-tree", tree], { env });
+      await execGit(run.repoRoot, ["checkout-index", "--quiet", "--force", `--prefix=${folder.split(sep).join("/")}/`], { env, allowFailure: true, paths: files });
+    } finally {
+      await unlink(index).catch(() => undefined);
+    }
   }
 
   private async snapshotNodeModulesIntegrity(repoRoot: string): Promise<{
@@ -1726,48 +2331,28 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     try {
       // 1. Materialize candidate changes into clean Harbor H.
       // For E_strict, apply ONLY non-test production changes (never letting candidate overwrite baseline tests).
-      if (spec.run.txnMode === "git-worktree") {
-        const patchToApply = spec.stage === "E_strict" ? spec.candidate.nonTestPatchBytes : spec.candidate.patchBytes;
-        if (patchToApply.trim().length > 0) {
-          const patchFile = join(harborLease.tmpDir, "candidate.patch");
-          await writeFile(patchFile, patchToApply, "utf8");
-          const applyRes = await execGit(harborLease.worktreePath, ["apply", "--binary", patchFile], {
-            allowFailure: true,
-            signal: spec.signal,
-          });
-          await unlink(patchFile).catch(() => undefined);
-          if (applyRes.exitCode !== 0) {
-            return {
-              id: harborId,
-              stage: spec.stage,
-              status: "error",
-              isolationTier,
-              exitCode: applyRes.exitCode,
-              executedTests: null,
-              passedTests: null,
-              baselineTests: spec.run.baselineTestCount,
-              tamperedPaths: [],
-              suspiciousTestPatterns: spec.candidate.suspiciousTestPatterns,
-              hostEscapeDetected: false,
-              durationMs: Date.now() - startedAt,
-              command: cmd,
-              outputExcerpt: `Failed to materialize candidate patch into Harbor: ${applyRes.stderr.slice(0, 600)}`,
-              digest: sha256Hex(`error:${spec.candidate.diffHash}`),
-            };
-          }
-        }
-      } else if (spec.candidate.shadowChanges) {
-        const baselineSet = new Set(baselinePaths);
-        for (const change of spec.candidate.shadowChanges) {
-          if (spec.stage === "E_strict" && baselineSet.has(change.relPath)) continue;
-          const target = join(harborLease.worktreePath, change.relPath);
-          if (change.action === "delete") {
-            await unlink(target).catch(() => undefined);
-          } else if (change.contentBase64 !== null) {
-            await mkdir(dirname(target), { recursive: true });
-            await writeFile(target, Buffer.from(change.contentBase64, "base64"));
-          }
-        }
+      const unprepared = await this.applyToWorktree(spec.run, harborLease, spec.candidate, spec.stage === "E_strict").then(
+        () => null,
+        (error: unknown) => (error instanceof Error ? error.message : String(error)),
+      );
+      if (unprepared !== null) {
+        return {
+          id: harborId,
+          stage: spec.stage,
+          status: "error",
+          isolationTier,
+          exitCode: null,
+          executedTests: null,
+          passedTests: null,
+          baselineTests: spec.run.baselineTestCount,
+          tamperedPaths: [],
+          suspiciousTestPatterns: spec.candidate.suspiciousTestPatterns,
+          hostEscapeDetected: false,
+          durationMs: Date.now() - startedAt,
+          command: cmd,
+          outputExcerpt: `The candidate could not be prepared for its tests: ${unprepared.slice(0, 600)}`,
+          digest: sha256Hex(`error:${spec.candidate.diffHash}`),
+        };
       }
 
       // 2. Pin ALL baseline package.json `"scripts"` (root + workspace subpackages) under E_strict so candidate cannot weaken `"test": "true"`.
@@ -1876,7 +2461,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
 
       const timeoutMs = Math.max(5_000, spec.timeoutMs ?? DEFAULT_HARBOR_TIMEOUT_MS);
       const isPosix = process.platform !== "win32";
-      const execResult = await new Promise<{ exitCode: number | null; output: string; timedOut: boolean }>((resolveRun) => {
+      const execResult = await new Promise<{ exitCode: number | null; output: string; timedOut: boolean; started: boolean }>((resolveRun) => {
         const child = spawn(spawnBin, spawnArgs, {
           cwd: harborLease.worktreePath,
           env: scrubbedHarborEnv({
@@ -1889,6 +2474,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         });
         let output = "";
         let timedOut = false;
+        let started = true;
         let settled = false;
         const append = (chunk: Buffer): void => {
           if (output.length < 128_000) {
@@ -1903,7 +2489,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
           settled = true;
           clearTimeout(timer);
           spec.signal?.removeEventListener("abort", onAbort);
-          resolveRun({ exitCode, output, timedOut });
+          resolveRun({ exitCode, output, timedOut, started });
         };
         const onAbort = (): void => {
           void killProcessTree(child, { detached: isPosix, graceMs: 1_000 });
@@ -1915,8 +2501,9 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         timer.unref?.();
         spec.signal?.addEventListener("abort", onAbort, { once: true });
         child.on("error", (err) => {
-          output += `\n[spawn error] ${err.message}`;
-          finish(1);
+          output += `\nThe test command could not be started: ${err.message}`;
+          started = false;
+          finish(null);
         });
         child.on("close", (code) => {
           finish(code);
@@ -1957,10 +2544,13 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
           prematureNodeExit);
 
       let status: HarborStatus;
-      if (tamperedPaths.length > 0 || hostEscapeDetected) {
+      if (tamperedPaths.length > 0) {
         status = "tampered";
       } else if (execResult.timedOut) {
         status = "error";
+      } else if (!execResult.started || (execResult.exitCode === PYTEST_FOUND_NO_TESTS && cmd.some((part) => /\bpytest\b/.test(part)))) {
+        // No test ran, so nothing is known: the runner is not installed, or the project has no tests.
+        status = "skipped";
       } else if (execResult.exitCode !== 0) {
         status = "failed";
       } else if (
@@ -1974,6 +2564,8 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       } else {
         status = "passed";
       }
+      const testStatus = status;
+      if (hostEscapeDetected) status = "tampered";
 
       const excerptLines: string[] = [];
       if (tamperedPaths.length > 0) {
@@ -2026,12 +2618,13 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         command: cmd,
         outputExcerpt: excerptLines.join("\n"),
         digest,
+        testStatus,
       };
     } finally {
       for (const locked of chmodLockedFiles) {
         await chmod(locked, 0o644).catch(() => undefined);
       }
-      await this.releaseWorktree(harborLease).catch(() => undefined);
+      await this.removeCopy(harborLease).catch(() => undefined);
     }
   }
 
@@ -2056,7 +2649,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
           run.baseCommit,
           "-m",
           `ancilla-cand-${c.slot}`,
-        ]);
+        ], { env: withObjects(run) });
         commitShas.push({ slot: c.slot, sha: cRes.stdout.trim() });
       }
       for (let i = 0; i < commitShas.length; i += 1) {
@@ -2066,7 +2659,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
           const mtRes = await execGit(
             run.repoRoot,
             ["merge-tree", "--write-tree", `--merge-base=${run.baseCommit}`, a.sha, b.sha],
-            { allowFailure: true },
+            { env: withObjects(run), allowFailure: true },
           );
           if (mtRes.exitCode !== 0) {
             const detail = mtRes.stdout
@@ -2097,160 +2690,281 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     return { compatible: conflicts.length === 0, conflicts };
   }
 
-  private async checkGitConcurrentEdits(run: TxnRunHandle, touchedPaths: readonly string[]): Promise<string[]> {
-    if (!run.baseTree) return [];
-    const conflicts: string[] = [];
-    for (const rel of [...new Set(touchedPaths)]) {
-      const baseObjRes = await execGit(run.repoRoot, ["rev-parse", "--verify", `${run.baseTree}:${rel}`], {
-        allowFailure: true,
-      });
-      const baseBlobSha = baseObjRes.exitCode === 0 ? baseObjRes.stdout.trim() : null;
-      const absFile = join(run.repoRoot, rel);
-      const existsNow = existsSync(absFile);
-      if (baseBlobSha === null) {
-        if (existsNow) {
-          conflicts.push(`${rel} (created concurrently in main workspace)`);
+  /**
+   * Which of the paths a result touches are no longer as the run found them, and how: the user's version of those stays.
+   * `links` are symlinks that a result has files for, as agents do not get to see links in a folder without git. `seen`
+   * is what stands at each path now, so that whatever is written after this look is noticed.
+   */
+  private async changedMeanwhile(
+    run: TxnRunHandle,
+    changes: ReadonlyArray<{ path: string; status: string }>,
+  ): Promise<{ conflicts: string[]; links: string[]; seen: Array<string | null> }> {
+    const at = (path: string): string => join(run.repoRoot, path);
+    const seen: Array<string | null> = [];
+    await forAll(changes, async ({ path, status }, i) => {
+      seen[i] = status === "A" ? null : await stateOf(at(path));
+    });
+
+    const edited = new Set<string>();
+    /** Files that were not there at the start although they are part of the repository: a sparse checkout omits them. */
+    const absent = new Set<string>();
+    const known = changes.filter((c) => c.status !== "A").map((c) => c.path);
+    if (run.txnMode === "git-worktree") {
+      if (!run.baseIndex) return { conflicts: ["the state of the project at the start of the run is unknown"], links: [], seen };
+      // Git compares, so that line endings and filters count as they do for the user.
+      const index = await this.tempPath(run.runId, "now");
+      const env = withObjects(run, { GIT_INDEX_FILE: index });
+      try {
+        await copyGitIndex(run.baseIndex, index);
+        await execGit(run.repoRoot, ["update-index", "-q", "--refresh"], { env, allowFailure: true });
+        if (known.length > 0) {
+          const differing = await execGit(run.repoRoot, ["diff-files", "--name-only", "-z"], { env });
+          for (const path of differing.stdout.split("\0")) if (path) edited.add(path);
+          const flags = await execGit(run.repoRoot, [...NOT_SPARSE, "ls-files", "-v", "-z"], { env });
+          for (const line of flags.stdout.split("\0")) if (/^S /i.test(line)) absent.add(line.slice(2));
         }
-      } else if (!existsNow) {
-        conflicts.push(`${rel} (deleted concurrently in main workspace)`);
-      } else {
-        const curHashRes = await execGit(run.repoRoot, ["hash-object", absFile], { allowFailure: true });
-        const curBlobSha = curHashRes.exitCode === 0 ? curHashRes.stdout.trim() : null;
-        if (curBlobSha !== baseBlobSha) {
-          conflicts.push(`${rel} (edited concurrently in main workspace)`);
-        }
+      } finally {
+        await unlink(index).catch(() => undefined);
+      }
+    } else {
+      for (const path of known) {
+        const now = await fingerprint(at(path)).catch(() => null);
+        if (now !== run.baselineFileHashes?.[path]) edited.add(path);
       }
     }
-    return conflicts;
+    const gone = new Set(changes.filter((c) => c.status === "D").map((c) => c.path));
+    const conflicts: string[] = [];
+    const links: string[] = [];
+    for (const [i, { path, status }] of changes.entries()) {
+      const now = await lstat(at(path)).catch(() => null);
+      if (status === "A" || absent.has(path)) {
+        // What is behind a link that goes, or in a file's place, is not in the way.
+        if (!now || now.isDirectory() || foldersOf(path).some((folder) => gone.has(folder))) continue;
+        // On a disk that ignores case, a file to be renamed from Name to name already answers to its new name.
+        const spelled = await spelledOnDisk(run.repoRoot, path);
+        if (spelled !== null && spelled !== path && gone.has(spelled)) continue;
+        if (now.isSymbolicLink() && run.txnMode !== "git-worktree") links.push(path);
+        else conflicts.push(`${path} (created meanwhile)`);
+      } else if (!now) {
+        if (status !== "D") conflicts.push(`${path} (deleted meanwhile)`);
+      } else if (edited.has(path) || seen[i] === null) {
+        conflicts.push(`${path} (edited meanwhile)`);
+      }
+    }
+    return { conflicts, links, seen };
   }
 
-  private async applyGitPatchToMain(
+  /**
+   * Brings changes into the user's project, all or none, unless the user has changed one of those files meanwhile.
+   * `writeTo` writes the new files to a folder, says why if there is one that it cannot make fit, and which of the
+   * user's files hold something that is neither in git nor in the result: those are kept.
+   */
+  private async applyToProject(
     run: TxnRunHandle,
-    patchBytes: string,
-    filesPromoted: readonly string[],
+    changes: ReadonlyArray<{ path: string; status: string; prune: boolean }>,
+    writeTo: (folder: string, paths: string[]) => Promise<{ unfit: string | null; superseded: string[] }>,
+    whenApplied?: () => Promise<void>,
   ): Promise<PromotionResult> {
-    if (!patchBytes.trim()) {
-      return { promoted: true, filesPromoted: [], conflicts: [] };
-    }
-    const tmpPatchDir = join(this.dataDir, "txn-tmp");
-    await mkdir(tmpPatchDir, { recursive: true });
-    const patchFile = join(tmpPatchDir, `promote-${shortRunTag(run.runId)}-${randomBytes(4).toString("hex")}.patch`);
-    await writeFile(patchFile, patchBytes, "utf8");
-    try {
-      const checkRes = await execGit(run.repoRoot, ["apply", "--binary", "--check", patchFile], {
-        allowFailure: true,
-      });
-      if (checkRes.exitCode !== 0) {
-        return {
-          promoted: false,
-          filesPromoted: [],
-          conflicts: [...filesPromoted],
-          reason: `git apply --check failed: ${checkRes.stderr.trim().slice(0, 400)}`,
-        };
+    const refused = (reason: string, conflicts: string[] = []): PromotionResult => ({ promoted: false, filesPromoted: [], conflicts, reason });
+    const changed = (conflicts: string[]): PromotionResult => refused(`these files changed while the agents worked: ${conflicts.join(", ")}`, conflicts);
+    if (changes.length === 0) return { promoted: true, filesPromoted: [], conflicts: [] };
+    return this.inTurn(run.repoRoot, async () => {
+      const folder = await this.tempPath(run.runId, "result");
+      try {
+        const { conflicts, links, seen } = await this.changedMeanwhile(run, changes);
+        if (conflicts.length > 0) return changed(conflicts);
+        if (links.length > 0) {
+          return refused(`${links.join(", ")} ${links.length === 1 ? "is a link" : "are links"}, and agents do not get to see links in a folder without git`, links);
+        }
+        await mkdir(folder, { recursive: true });
+        const { unfit, superseded } = await writeTo(folder, changes.filter((c) => c.status !== "D").map((c) => c.path));
+        if (unfit !== null) {
+          // Rather than any filter, an edit of the user's in the last moment may be what does not go together.
+          const now = await Promise.all(changes.map(({ path }) => stateOf(join(run.repoRoot, path))));
+          const edited = changes.filter((c, i) => c.status !== "A" && now[i] !== seen[i]).map((c) => `${c.path} (edited a moment ago)`);
+          return edited.length > 0 ? changed(edited) : refused(unfit);
+        }
+        const files: FileChange[] = [];
+        for (const [i, { path, status, prune }] of changes.entries()) {
+          const source = status === "D" ? null : join(folder, path);
+          if (source !== null && !(await lstat(source).catch(() => null))) return refused(`${path} could not be prepared`, [path]);
+          files.push({ path, source, seen: seen[i]!, prune });
+        }
+        const before = superseded.length > 0 ? await this.keepAsTheyWere(run, superseded) : null;
+        const result = await applyChanges(run.repoRoot, files, this.pendingDir, whenApplied && { run: run.runId, record: whenApplied });
+        if (result.applied) return { promoted: true, filesPromoted: changes.map((c) => c.path), conflicts: [], ...(before ? { before } : {}) };
+        if (before) await rm(before.folder, { recursive: true, force: true }).catch(() => undefined);
+        if (result.path === null) return refused(`the state of the run could not be saved (${result.reason})`);
+        if (result.changedMeanwhile) return changed([`${result.path} (${result.reason})`]);
+        return refused(`${result.path} could not be written, as ${result.reason}`, [result.path]);
+      } catch (error) {
+        // Whatever went wrong here happened before the project was touched, and the result is worth keeping.
+        return refused(`its files could not be prepared (${error instanceof Error ? error.message : String(error)})`);
+      } finally {
+        await rm(folder, { recursive: true, force: true }).catch(() => undefined);
       }
-      await execGit(run.repoRoot, ["apply", "--binary", patchFile]);
-      return {
-        promoted: true,
-        filesPromoted: [...filesPromoted],
-        conflicts: [],
-      };
+    });
+  }
+
+  private async promoteTree(run: TxnRunHandle, tree: string, whenApplied?: () => Promise<void>): Promise<PromotionResult> {
+    const changes = await this.treeChanges(run, run.baseTree!, tree);
+    return this.applyToProject(
+      run,
+      changes.map(({ path, status }) => ({ path, status, prune: true })),
+      async (folder, paths) => {
+        await this.checkOutFiles(run, tree, paths, folder);
+        return this.fitToDisk(run, tree, changes, folder);
+      },
+      whenApplied,
+    );
+  }
+
+  /**
+   * The user may have a file otherwise on the disk than git shows it to the agents: with other line endings, or with
+   * content that a filter hides, such as the output in notebooks. The files in `folder` get that back.
+   */
+  private async fitToDisk(
+    run: TxnRunHandle,
+    tree: string,
+    changes: ReadonlyArray<{ path: string; status: string }>,
+    folder: string,
+  ): Promise<{ unfit: string | null; superseded: string[] }> {
+    const before = await this.tempPath(run.runId, "before");
+    const isFile = async (path: string): Promise<boolean> => (await lstat(path).catch(() => null))?.isFile() === true;
+    const [unfit, superseded]: [string[], string[]] = [[], []];
+    const statusOf = new Map(changes.map((c) => [c.path, c.status]));
+    // Of what goes, only files that move, or that a filter may hide something of, have anything to give back or to keep.
+    const gone = [...statusOf].filter(([, status]) => status === "D").map(([path]) => path);
+    const movedTo = gone.length > 0 ? await this.renames(run, tree) : new Map<string, string>();
+    const filtered = await this.filteredPaths(run, gone);
+    const known = [...statusOf].filter(([path, status]) => status === "M" || movedTo.has(path) || filtered.has(path)).map(([path]) => path);
+    try {
+      await mkdir(before, { recursive: true });
+      await this.checkOutFiles(run, run.baseTree!, known, before);
+      const compared = new Map<string, "same" | "line endings" | "different">();
+      await forAll(known, async (path) => {
+        const [users, shown] = [join(run.repoRoot, path), join(before, path)];
+        if ((await isFile(users)) && (await isFile(shown))) compared.set(path, await compareFiles(users, shown));
+      }, 4);
+      await forAll([...compared], async ([path, kind]) => {
+        // A file that moves takes along what it holds beyond what git knows.
+        const target = statusOf.get(path) === "M" ? path : movedTo.get(path);
+        const [users, shown] = [join(run.repoRoot, path), join(before, path)];
+        const result = target === undefined ? null : join(folder, target);
+        if (kind === "same") return;
+        if (result === null || !(await isFile(result))) {
+          if (kind === "different") superseded.push(path);
+          return;
+        }
+        if (kind === "line endings") {
+          const ending = await lineEndingOf(users);
+          if (ending) await this.rewrite(result, (from, to) => copyWithLineEnding(from, to, ending));
+          return;
+        }
+        if ((await compareFiles(shown, result)) !== "different") {
+          await this.rewrite(result, (_from, to) => copyFile(users, to));
+          return;
+        }
+        const fits = await this.putHiddenBack(users, shown, result);
+        if (fits === null) unfit.push(path);
+        else if (!fits) superseded.push(path);
+      }, 4);
     } finally {
-      await unlink(patchFile).catch(() => undefined);
+      await rm(before, { recursive: true, force: true }).catch(() => undefined);
     }
+    return {
+      unfit: unfit.length > 0 ? `a filter of this repository hides a part of ${unfit.sort().join(", ")} from the agents, which would be lost` : null,
+      superseded: superseded.sort(),
+    };
+  }
+
+  /** Replaces a prepared file by what `write` makes of it. Whether it can be run stays as it is. */
+  private async rewrite(file: string, write: (from: string, to: string) => Promise<void>): Promise<void> {
+    const { mode } = await stat(file);
+    const next = `${file}.${randomBytes(4).toString("hex")}`;
+    await write(file, next);
+    await chmod(next, mode);
+    await rename(next, file);
+  }
+
+  /**
+   * A file that agents have changed gets back what was hidden from them. Tells whether all of that has a place in it:
+   * output of notebook cells whose code has changed has none. Null if nobody can tell where it belongs.
+   */
+  private async putHiddenBack(users: string, shown: string, result: string): Promise<boolean | null> {
+    const files = [users, shown, result];
+    for (const file of files) if ((await stat(file)).size > MAX_MERGED_BYTES) return null;
+    const ending = await lineEndingOf(users);
+    // Files may have any encoding, so lines are taken byte by byte.
+    const merge = async (encoding: "utf8" | "latin1", by: typeof mergeNotebook): Promise<boolean | null> => {
+      const read = async (file: string): Promise<string> => (await readFile(file, encoding)).replaceAll("\r\n", "\n");
+      const merged = by(...((await Promise.all(files.map(read))) as [string, string, string]));
+      if (!merged) return null;
+      await this.rewrite(result, (_from, to) => writeFile(to, ending === "\r\n" ? merged.text.replaceAll("\n", "\r\n") : merged.text, encoding));
+      return merged.complete;
+    };
+    return users.endsWith(".ipynb") ? merge("utf8", mergeNotebook) : merge("latin1", mergeLines);
+  }
+
+  /** Files that a tree has under another name than the run found them, by their old names. */
+  private async renames(run: TxnRunHandle, tree: string): Promise<Map<string, string>> {
+    const res = await execGit(run.repoRoot, ["diff-tree", "-r", "-z", "-M", "--diff-filter=R", run.baseTree!, tree], { env: withObjects(run) });
+    const tokens = res.stdout.split("\0");
+    const found = new Map<string, string>();
+    for (let i = 0; i + 2 < tokens.length; i += 3) found.set(tokens[i + 1]!, tokens[i + 2]!);
+    return found;
+  }
+
+  /** Keeps files of the user's as they are now, before a result takes their place. */
+  private async keepAsTheyWere(run: TxnRunHandle, files: string[]): Promise<{ folder: string; files: string[] }> {
+    const folder = this.keptFolder(run, "before");
+    for (const path of files) await copyFileCloneOrCopy(join(run.repoRoot, path), join(folder, path));
+    return { folder, files };
+  }
+
+  private keptFolder(run: TxnRunHandle, kind = ""): string {
+    const when = new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-");
+    return join(this.dataDir, "kept-results", `${when}-${shortRunTag(run.runId)}${kind ? `-${kind}` : ""}`);
   }
 
   async promoteCandidate(
     run: TxnRunHandle,
     candidate: CandidatePatchBundle,
-    options: { stripBaselineTests?: boolean } = {},
+    options: PromotionOptions = {},
   ): Promise<PromotionResult> {
-    const stripBaselineTests = options.stripBaselineTests !== false;
-    const effectivePatch =
-      stripBaselineTests && candidate.touchedBaselineTests.length > 0
-        ? candidate.nonTestPatchBytes
-        : candidate.patchBytes;
-    const baselineSet = new Set(Object.keys(run.baselineTestManifest));
-    const allCandidatePaths = [...new Set([...candidate.filesModified, ...candidate.filesDeleted])];
-    const effectiveFiles = stripBaselineTests
-      ? allCandidatePaths.filter((p) => !baselineSet.has(p))
-      : allCandidatePaths;
-
-    if (effectiveFiles.length === 0 && !effectivePatch.trim()) {
-      return { promoted: true, filesPromoted: [], conflicts: [] };
-    }
-
+    const withoutTests = options.stripBaselineTests !== false;
     if (run.txnMode === "git-worktree") {
-      if (!run.baseTree) {
-        return { promoted: false, filesPromoted: [], conflicts: [], reason: "Missing baseTree for promotion." };
-      }
+      const tree = withoutTests ? (candidate.nonTestCandidateTree ?? candidate.candidateTree) : candidate.candidateTree;
+      if (!run.baseTree || !tree) return { promoted: false, filesPromoted: [], conflicts: [], reason: "its files are gone" };
+      return this.promoteTree(run, tree, options.whenApplied);
+    }
+    const changes = (candidate.shadowChanges ?? []).filter((c) => !withoutTests || !Object.hasOwn(run.baselineTestManifest, c.relPath));
+    const byPath = new Map(changes.map((c) => [c.relPath, c]));
+    return this.applyToProject(
+      run,
+      changes.map((c) => ({ path: c.relPath, status: c.action === "add" ? "A" : c.action === "delete" ? "D" : "M", prune: c.folderGone === true })),
+      async (folder, paths) => {
+        for (const path of paths) await this.writeChange(folder, byPath.get(path)!);
+        return { unfit: null, superseded: [] };
+      },
+      options.whenApplied,
+    );
+  }
 
-      // Concurrent-edit guard: verify every touched file in M (including deleted/renamed-away paths) still matches baseTree!
-      const conflicts = await this.checkGitConcurrentEdits(run, effectiveFiles);
-      if (conflicts.length > 0) {
-        return {
-          promoted: false,
-          filesPromoted: [],
-          conflicts,
-          reason: `Aborted promotion due to concurrent main-workspace edits: ${conflicts.join(", ")}`,
-        };
-      }
-      return this.applyGitPatchToMain(run, effectivePatch, effectiveFiles);
+  async keepResult(run: TxnRunHandle, candidate: CandidatePatchBundle): Promise<string> {
+    const folder = this.keptFolder(run);
+    const files = join(folder, "files");
+    await mkdir(files, { recursive: true });
+    if (run.txnMode === "git-worktree" && run.baseTree && candidate.candidateTree) {
+      const changes = await this.treeChanges(run, run.baseTree, candidate.candidateTree);
+      await this.checkOutFiles(run, candidate.candidateTree, changes.filter((c) => c.status !== "D").map((c) => c.path), files);
+      const patch = ["diff", ...PATCH_FORMAT, `--output=${join(folder, "changes.patch")}`, run.baseTree, candidate.candidateTree];
+      await execGit(run.repoRoot, patch, { env: withObjects(run), allowFailure: true });
+    } else {
+      for (const change of candidate.shadowChanges ?? []) if (change.contentBase64 !== null) await this.writeChange(files, change);
+      await writeFile(join(folder, "changes.patch"), candidate.patchBytes, "utf8");
     }
-
-    // Non-git shadow atomic promotion with concurrent-edit SHA-256 verification.
-    const rawChanges = candidate.shadowChanges ?? [];
-    const changes = stripBaselineTests ? rawChanges.filter((ch) => !baselineSet.has(ch.relPath)) : rawChanges;
-    const baseHashes = run.baselineFileHashes ?? {};
-    const conflicts: string[] = [];
-    for (const ch of changes) {
-      const target = join(run.repoRoot, ch.relPath);
-      const baseHash = baseHashes[ch.relPath];
-      const existsNow = existsSync(target);
-      if (baseHash === undefined) {
-        if (existsNow) conflicts.push(`${ch.relPath} (created concurrently)`);
-      } else if (!existsNow) {
-        conflicts.push(`${ch.relPath} (deleted concurrently)`);
-      } else {
-        const curHash = await hashFileSha256(target).catch(() => null);
-        if (curHash !== baseHash) conflicts.push(`${ch.relPath} (edited concurrently)`);
-      }
-    }
-    if (conflicts.length > 0) {
-      return {
-        promoted: false,
-        filesPromoted: [],
-        conflicts,
-        reason: `Aborted promotion due to concurrent workspace edits: ${conflicts.join(", ")}`,
-      };
-    }
-
-    const promoted: string[] = [];
-    for (const ch of changes) {
-      const target = join(run.repoRoot, ch.relPath);
-      if (ch.action === "delete") {
-        await unlink(target).catch(() => undefined);
-        promoted.push(ch.relPath);
-      } else if (ch.contentBase64 !== null) {
-        const bytes = Buffer.from(ch.contentBase64, "base64");
-        await mkdir(dirname(target), { recursive: true });
-        const tmpPath = join(dirname(target), `.${basename(target)}.ancilla-${process.pid}-${randomBytes(3).toString("hex")}.tmp`);
-        await writeFile(tmpPath, bytes);
-        try {
-          await rename(tmpPath, target);
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException).code;
-          if (code === "EXDEV") {
-            await writeFile(target, bytes);
-            await unlink(tmpPath).catch(() => undefined);
-          } else {
-            await unlink(tmpPath).catch(() => undefined);
-            throw err;
-          }
-        }
-        promoted.push(ch.relPath);
-      }
-    }
-    return { promoted: true, filesPromoted: promoted, conflicts: [] };
+    return folder;
   }
 
   /**
@@ -2260,7 +2974,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
   async promoteBatch(
     run: TxnRunHandle,
     candidates: readonly CandidatePatchBundle[],
-    options: { stripBaselineTests?: boolean } = {},
+    options: PromotionOptions = {},
   ): Promise<PromotionResult> {
     if (candidates.length === 0) {
       return { promoted: true, filesPromoted: [], conflicts: [] };
@@ -2299,7 +3013,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         run.baseCommit,
         "-m",
         `ancilla-batch-0-${validTrees[0]!.slot}`,
-      ]);
+      ], { env: withObjects(run) });
       let accCommit = accCommitRes.stdout.trim();
 
       for (let i = 1; i < validTrees.length; i += 1) {
@@ -2311,12 +3025,12 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
           run.baseCommit,
           "-m",
           `ancilla-batch-${i}-${next.slot}`,
-        ]);
+        ], { env: withObjects(run) });
         const candCommit = candCommitRes.stdout.trim();
         const mtRes = await execGit(
           run.repoRoot,
           ["merge-tree", "--write-tree", `--merge-base=${run.baseCommit}`, accCommit, candCommit],
-          { allowFailure: true },
+          { env: withObjects(run), allowFailure: true },
         );
         if (mtRes.exitCode !== 0) {
           const detail = mtRes.stdout
@@ -2339,38 +3053,11 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
           run.baseCommit,
           "-m",
           `ancilla-batch-merged-${i}`,
-        ]);
+        ], { env: withObjects(run) });
         accCommit = accCommitRes.stdout.trim();
       }
 
-      const nsRes = await execGit(run.repoRoot, ["diff", "--name-status", "-z", run.baseTree, accTree]);
-      const touchedPaths: string[] = [];
-      const tokens = nsRes.stdout.split("\0");
-      for (let i = 0; i < tokens.length; i += 1) {
-        const code = tokens[i];
-        if (!code) continue;
-        if (code.startsWith("R") || code.startsWith("C")) {
-          const oldPath = tokens[++i];
-          const newPath = tokens[++i];
-          if (oldPath) touchedPaths.push(oldPath);
-          if (newPath) touchedPaths.push(newPath);
-        } else {
-          const p = tokens[++i];
-          if (p) touchedPaths.push(p);
-        }
-      }
-      const uniqueTouched = [...new Set(touchedPaths)];
-      const conflicts = await this.checkGitConcurrentEdits(run, uniqueTouched);
-      if (conflicts.length > 0) {
-        return {
-          promoted: false,
-          filesPromoted: [],
-          conflicts,
-          reason: `Aborted batch promotion due to concurrent main-workspace edits: ${conflicts.join(", ")}`,
-        };
-      }
-      const diffRes = await execGit(run.repoRoot, ["diff", "--binary", "--full-index", run.baseTree, accTree]);
-      return this.applyGitPatchToMain(run, diffRes.stdout, uniqueTouched);
+      return this.promoteTree(run, accTree, options.whenApplied);
     }
 
     // Non-git shadow batch promotion: verify all touched files have no concurrent edits first, then apply sequentially.
@@ -2398,7 +3085,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     // Load disk ledger as fallback in case process crashed before DB update.
     const manifestPath = join(worktreePath, ".ancilla-txn-links.json");
     let diskLinks: string[] = [];
-    if (existsSync(manifestPath)) {
+    if ((await lstat(manifestPath).catch(() => null))?.isFile()) {
       try {
         const parsed = JSON.parse(await readFile(manifestPath, "utf8")) as unknown;
         if (Array.isArray(parsed)) diskLinks = parsed.filter((x): x is string => typeof x === "string");
@@ -2409,15 +3096,22 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
 
     // Step 2: Unlink deepest links first so junctions/symlinks are NEVER traversed by fs.rm or git worktree remove.
     const allLinks = [...new Set([...knownLinks, ...diskLinks])].sort((a, b) => b.length - a.length);
+    const realCopy = await realpath(worktreePath).catch(() => null);
     for (const linkPath of allLinks) {
+      // An agent can write to the list, and can put a link in place of a folder: into the user's own packages, say.
+      const way = relative(worktreePath, dirname(linkPath));
+      const folder = await realpath(dirname(linkPath)).catch(() => null);
+      if (!realCopy || way.startsWith("..") || isAbsolute(way) || folder !== join(realCopy, way)) continue;
       const st = await lstat(linkPath).catch(() => null);
       if (st?.isSymbolicLink()) {
         await unlink(linkPath).catch(() => rmdir(linkPath)).catch(() => undefined);
       }
     }
 
-    // Step 3: Remove git worktree registration and directory with EBUSY retry envelope.
-    if (txnMode === "git-worktree" && existsSync(repoRoot)) {
+    // Step 3: Remove the directory with an EBUSY retry envelope, and its registration if an earlier version left a
+    // worktree that is linked to the user's repository.
+    const linked = txnMode === "git-worktree" && existsSync(repoRoot) && (await lstat(join(worktreePath, ".git")).catch(() => null))?.isFile() === true;
+    if (linked) {
       await execGit(repoRoot, ["worktree", "remove", "--force", worktreePath], { allowFailure: true });
     }
 
@@ -2440,7 +3134,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       }
     }
 
-    if (txnMode === "git-worktree" && existsSync(repoRoot)) {
+    if (linked) {
       await execGit(repoRoot, ["worktree", "prune"], { allowFailure: true });
     }
     if (lastErr && existsSync(worktreePath)) {
@@ -2448,8 +3142,17 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     }
   }
 
-  async releaseWorktree(lease: TxnWorktreeLease): Promise<void> {
+  /** Removes an agent's copy, and ends the servers that the agent has left running: the next one may need the same port. */
+  async releaseWorktree(lease: TxnWorktreeLease): Promise<EndedServer[]> {
+    const ended = await this.endLeftBehind(lease.worktreePath);
+    await this.removeCopy(lease);
+    return ended;
+  }
+
+  private async removeCopy(lease: TxnWorktreeLease): Promise<void> {
     this.activeLeases.delete(lease.leaseId);
+    this.givenOutput.delete(lease.leaseId);
+    this.filteredAtStart.delete(lease.leaseId);
     try {
       this.store?.updateOrchestratorTxnLeaseStatus(lease.leaseId, "releasing");
     } catch {
@@ -2479,26 +3182,39 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     // Release any still-tracked leases for this run.
     for (const lease of [...this.activeLeases.values()]) {
       if (lease.runId === run.runId) {
-        await this.releaseWorktree(lease);
+        await this.removeCopy(lease);
       }
     }
     if (run.vaultDir && existsSync(run.vaultDir)) {
       await rm(dirname(run.vaultDir), { recursive: true, force: true }).catch(() => undefined);
     }
     const runStageDir = join(this.stageBaseDir, shortRunTag(run.runId));
+    await this.endLeftBehind(runStageDir);
     if (existsSync(runStageDir)) {
       await rm(runStageDir, { recursive: true, force: true }).catch(() => undefined);
     }
     this.runRepos.delete(run.runId);
   }
 
-  async reapOrphanedLeases(): Promise<{ reaped: number; failed: number }> {
+  /** Ends servers that agents have left running in one of a run's copies, or in all. A record must not name any other folder. */
+  private async endLeftBehind(folder: string): Promise<EndedServer[]> {
+    const [run, ...copy] = relative(this.stageBaseDir, folder).split(sep);
+    if (!/^[0-9a-f]{10}$/.test(run!) || copy.length > 1) return [];
+    const ended = await endServersIn(folder);
+    for (const { command, ports } of ended) this.log?.(`orchestrator-txn: ended a server that an agent had left running on port ${ports.join(", ")}: ${command.slice(0, 200)}`);
+    return ended;
+  }
+
+  async reapOrphanedLeases(wasApplied: (runId: string) => boolean = () => false): Promise<{ reaped: number; failed: number }> {
+    this.tidying = undoUnfinished(this.pendingDir, this.log, wasApplied).catch(() => undefined);
+    await this.tidying;
     if (!this.store) return { reaped: 0, failed: 0 };
-    const stale = this.store.listActiveOrchestratorTxnLeases();
+    const stale = this.store.listActiveOrchestratorTxnLeases().filter((lease) => !this.activeLeases.has(lease.leaseId));
     let reaped = 0;
     let failed = 0;
+    // The agents themselves may still be at work, if Ancilla has crashed.
+    for (const folder of new Set(stale.map((lease) => dirname(lease.worktreePath)))) await this.endLeftBehind(folder);
     for (const lease of stale) {
-      if (this.activeLeases.has(lease.leaseId)) continue;
       try {
         this.store.updateOrchestratorTxnLeaseStatus(lease.leaseId, "releasing");
         await this.forceRemoveLeasePath(lease.repoRoot, lease.txnMode, lease.worktreePath, lease.linksManifest);

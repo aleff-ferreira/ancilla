@@ -98,7 +98,7 @@ export const ORCHESTRATOR_STRATEGIES: ReadonlyArray<{
     value: "adaptive",
     label: "Adaptive DAG",
     short: "Adaptive",
-    description: "Each model answers in full and the answers are reconciled into one; with a workspace, the Lead plans waves.",
+    description: "Each model does the whole request on its own; then what they differ on is settled into one answer or one set of project changes.",
   },
   {
     value: "repair-aware",
@@ -110,7 +110,7 @@ export const ORCHESTRATOR_STRATEGIES: ReadonlyArray<{
     value: "emergent-convergence",
     label: "Emergent Convergence",
     short: "Emergent",
-    description: "Independent answers and one reconciliation; with a workspace, verify and debate until contradictions reach zero.",
+    description: "Works like Adaptive; under Team DAG it verifies and debates until contradictions reach zero.",
   },
   {
     value: "parallel-consensus",
@@ -160,7 +160,7 @@ export const ORCHESTRATOR_REGIME_OPTIONS: ReadonlyArray<{
   {
     value: "auto",
     label: "Auto",
-    description: "Ancilla picks: without a workspace, models answer independently and are reconciled into one answer.",
+    description: "Ancilla picks: models work independently, and one of them settles their differences into one result.",
   },
   {
     value: "direct-single",

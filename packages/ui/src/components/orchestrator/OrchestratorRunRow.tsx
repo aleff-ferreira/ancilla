@@ -2000,9 +2000,13 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
                 ? "bg-warn-soft/80 text-warn-text"
                 : "bg-sunken text-muted",
             )}
-            title={`Transactional workspace mode: ${run.txnMode}`}
+            title={
+              run.txnMode === "degraded-in-place"
+                ? "Agents work in the project itself, one after the other."
+                : "Agents work in copies of the project, not in the project itself."
+            }
           >
-            {run.txnMode === "git-worktree" ? "Worktree" : run.txnMode === "nongit-shadow" ? "Shadow" : "In-Place"}
+            {run.txnMode === "degraded-in-place" ? "In the project" : "In copies"}
           </span>
         ) : null}
 
