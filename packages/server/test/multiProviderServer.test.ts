@@ -275,7 +275,7 @@ describe("multi-provider catalog, account CRUD, and AGPL source offer", () => {
 });
 
 describe("end-to-end built-in API agent host (ApiAgentHost)", () => {
-  it("streams turns, gates write_file behind interactive approval, journals events, forks, compacts, and rejects unsupported capabilities", async () => {
+  it("streams turns, gates write_file behind interactive approval, journals events, forks, compacts, and rejects unsupported capabilities", async (t) => {
     const dataDir = await mkdtemp(join(tmpdir(), "ancilla-mp-api-data-"));
     const workDir = await mkdtemp(join(tmpdir(), "ancilla-mp-api-work-"));
     const mockLlm = await startMockOpenAiServer((body) => {
@@ -333,7 +333,7 @@ describe("end-to-end built-in API agent host (ApiAgentHost)", () => {
     try {
       const { base, server } = await start(connection, { dataDir });
       srvRef = server;
-      events = await followEvents(base);
+      events = await followEvents(base, {}, t.signal);
 
       const acctRes = await send(base, "/api/providers/accounts", {
         providerId: "api",

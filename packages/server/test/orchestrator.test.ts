@@ -172,11 +172,12 @@ async function sendOnce(base: string, path: string, body?: unknown): Promise<{ s
   return { status: reply.status, json: reply.json };
 }
 
-/** The event that says a run has reached a terminal status. */
+/** The event that says a run has stopped, whatever its terminal status. */
 const settledRun = (runId: string) => (event: { type: string; run?: OrchestratorRunView }) =>
   event.type === "orchestrator-run" &&
   event.run?.runId === runId &&
-  (event.run.status === "completed" || event.run.status === "partial" || event.run.status === "failed");
+  event.run.status !== "queued" &&
+  event.run.status !== "running";
 
 describe("decideExecutorApproval security boundaries", () => {
   it("denies every tool in pure-inference mode", () => {
@@ -1231,7 +1232,7 @@ describe("Orchestrator visual media SSRF protection & Bearer auth", () => {
     }
   });
 
-  it("wires AncillaServer token into localServerAuthToken so live /api/mesh/media/* fetches authenticate past the Bearer gate without leaking to distinct origins", async () => {
+  it("wires AncillaServer token into localServerAuthToken so live /api/mesh/media/* fetches authenticate past the Bearer gate without leaking to distinct origins", async (t) => {
     const dataDir = await mkdtemp(join(tmpdir(), "ancilla-orch-auth-srv-"));
     const projectDir = await mkdtemp(join(tmpdir(), "ancilla-orch-auth-proj-"));
     const serverToken = "live-orch-server-bearer-token-999";
@@ -1351,7 +1352,7 @@ describe("Orchestrator visual media SSRF protection & Bearer auth", () => {
     let events: Awaited<ReturnType<typeof followEvents>> | null = null;
 
     try {
-      events = await followEvents(base, { authorization: `Bearer ${serverToken}` });
+      events = await followEvents(base, { authorization: `Bearer ${serverToken}` }, t.signal);
       const acctResp = await authedFetch("/api/providers/accounts", {
         name: "Mock Visual API",
         providerId: "api",
@@ -2545,7 +2546,7 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
     assert.match(JSON.stringify(ancillaTool), /orchestrator_inject_change/);
   });
 
-  it("persists AdaptiveHedgeControllerState (hazard, rho_hat correlation, drift-breaker) across AncillaServer restarts and recovers safely from corrupt entries", async () => {
+  it("persists AdaptiveHedgeControllerState (hazard, rho_hat correlation, drift-breaker) across AncillaServer restarts and recovers safely from corrupt entries", async (t) => {
     const dataDir = await mkdtemp(join(tmpdir(), "ancilla-orch-hedge-persist-"));
     const projectDir = await mkdtemp(join(tmpdir(), "ancilla-orch-hedge-proj-"));
     const dbPath = join(dataDir, "ancilla.db");
@@ -2631,7 +2632,12 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
       });
       const listened = await srv.listen();
       const base = `http://${listened.host}:${listened.port}`;
-      return { server: srv, base, events: await followEvents(base) };
+      try {
+        return { server: srv, base, events: await followEvents(base, {}, t.signal) };
+      } catch (error) {
+        await srv.close();
+        throw error;
+      }
     };
 
     const runEpisode = async (

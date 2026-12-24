@@ -251,12 +251,15 @@ export async function waitFor(cond: () => boolean | Promise<boolean>, what: stri
 /**
  * Follows `/api/events`. `next` resolves with the first event, already heard or still to come, that `match` accepts, so
  * a test waits for the thing itself rather than for a deadline: a slow runner only makes it slower. The long guard is
- * not a performance budget; it turns a hang into a failure that says what was being waited for.
+ * not a performance budget; it turns a hang into a failure that says what was being waited for. Pass the test's signal:
+ * a test that fails from elsewhere (a mock that throws) then ends at once instead of waiting out the guard.
  */
-export async function followEvents(base: string, headers: Record<string, string> = {}) {
+export async function followEvents(base: string, headers: Record<string, string> = {}, signal?: AbortSignal) {
   const abort = new AbortController();
+  signal?.addEventListener("abort", () => abort.abort(), { once: true });
   const response = await fetch(`${base}/api/events`, { headers, signal: abort.signal });
   if (!response.ok || !response.body) {
+    abort.abort();
     throw new Error(`/api/events answered ${response.status}`);
   }
   const reader = response.body.getReader();
@@ -314,7 +317,12 @@ export async function followEvents(base: string, headers: Record<string, string>
     }
   }
 
-  await next((event) => event.type === "hello", "the event stream to open");
+  try {
+    await next((event) => event.type === "hello", "the event stream to open");
+  } catch (error) {
+    abort.abort();
+    throw error;
+  }
   return {
     next,
     async close(): Promise<void> {
