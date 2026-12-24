@@ -834,6 +834,11 @@ export interface OrchestratorWaveRecord {
   startedAt: string;
   endedAt: string | null;
   dispatches: OrchestratorDispatchRecord[];
+  /**
+   * What agents changed in this wave is in the project: it was applied once they were done, or one of them had no copy
+   * and worked in the project itself.
+   */
+  changedProject?: boolean;
 }
 
 export interface OrchestratorRunView {
@@ -879,6 +884,14 @@ export interface OrchestratorRunView {
   createdAt: string;
   startedAt: string | null;
   endedAt: string | null;
+}
+
+export const STOPPED_BY_USER = "Orchestration stopped by user.";
+
+/** Why a run ended before its time. If agents had changed the project by then, it says that this stays. */
+export function endedEarly(reason: string, run: Pick<OrchestratorRunView, "versions" | "waves">): string {
+  const changed = Boolean(run.versions?.appliedArtifactId) || run.waves.some((w) => w.changedProject);
+  return changed ? `${reason} Changes that had already been made to the project stay.` : reason;
 }
 
 export interface OrchestratorRunRecord {

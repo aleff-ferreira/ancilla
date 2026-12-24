@@ -216,7 +216,11 @@ export class OrchestratorJobManager {
 
   async reapOrphanedTxnLeases(): Promise<{ reaped: number; failed: number }> {
     if (!this.options.txnManager) return { reaped: 0, failed: 0 };
-    const wasApplied = (runId: string): boolean => Boolean(this.options.store.getOrchestratorRun(runId)?.state.versions?.appliedArtifactId);
+    // Changes that were cut off while they were being applied: the run's one result, or else those of its last wave.
+    const wasApplied = (runId: string): boolean => {
+      const state = this.options.store.getOrchestratorRun(runId)?.state;
+      return Boolean(state?.versions ? state.versions.appliedArtifactId : state?.waves.at(-1)?.changedProject);
+    };
     const result = await this.options.txnManager.reapOrphanedLeases(wasApplied);
     if (result.reaped > 0 || result.failed > 0) {
       this.options.log?.(

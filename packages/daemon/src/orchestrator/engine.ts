@@ -56,6 +56,7 @@ import {
   selectExecutionRegime,
   type DispatchLease,
 } from "./resilience.js";
+import { STOPPED_BY_USER, endedEarly } from "./types.js";
 import type {
   CandidatePatchBundle,
   EndedServer,
@@ -3078,10 +3079,7 @@ export async function runOrchestratorEngine(
   let synthesisInvalidatedByChange = false;
   let txnRun: TxnRunHandle | null = null;
   let runHostEscapeDetected = false;
-  /** Whether agents' changes have reached the project in this run. */
-  let projectChanged = false;
-  const stoppedByUser = (): string =>
-    `Orchestration stopped by user.${projectChanged ? " Changes that had already been made to the project stay." : ""}`;
+  const stoppedByUser = (): string => endedEarly(STOPPED_BY_USER, view);
 
   // A converging project run. Every agent does the whole request in a copy of its own; nothing reaches the project
   // until one agent has settled what the versions differ on.
@@ -5754,6 +5752,10 @@ export async function runOrchestratorEngine(
               if (maxWarm > 0 && rec.verifyArtifactId === null) {
                 warmLeaseKey = `${input.runId}:${rec.dispatchId}`;
               }
+            } else if (rec.mode === "workspace-write") {
+              // It works in the project itself. Whatever cuts the run off from here on, its record tells so.
+              waveRecord.changedProject = true;
+              await checkpoint({ durable: true });
             }
 
             const inputMedia = referencedArtifacts.flatMap((a) => a.mediaMarkdown);
@@ -6785,7 +6787,9 @@ export async function runOrchestratorEngine(
               endedServers.push(...(await deps.txnManager.releaseWorktree(wtLease).catch(() => [])));
             }
           }
-          emitUpdate();
+          // What it did in the project itself is done, so its report does not wait for the wave to end.
+          if (rec.mode === "workspace-write" && !useIsolatedWorktree && rec.artifactId) await checkpoint({ durable: true });
+          else emitUpdate();
         };
 
         const runSerializedInPlace = rec.mode === "workspace-write" && (!txnRun || txnRun.txnMode === "degraded-in-place");
@@ -7245,6 +7249,7 @@ export async function runOrchestratorEngine(
         markQueuedCancelled(orphaned);
       }
 
+      let applied = false;
       // Wave-end atomic batch promotion: now that every parallel worktree and Harbor run in this wave has finished,
       // check pairwise merge compatibility, promote compatible candidates to M, and refresh txnRun's base snapshot
       // so subsequent waves see promoted edits while preserving the immutable Wave-0 baseline Vault!
@@ -7283,9 +7288,14 @@ export async function runOrchestratorEngine(
           }
 
           let anyPromoted = false;
+          // Saved before the changes become final: the run's record and the project agree, whatever cuts the run off.
+          const whenApplied = async (): Promise<void> => {
+            waveRecord.changedProject = true;
+            await checkpoint({ durable: true });
+          };
           if (acceptedEntries.length === 1) {
             const only = acceptedEntries[0]!;
-            const promo = await deps.txnManager.promoteCandidate(txnRun, only.candidate, { stripBaselineTests });
+            const promo = await deps.txnManager.promoteCandidate(txnRun, only.candidate, { stripBaselineTests, whenApplied });
             if (promo.promoted) {
               sayLeftOutTests(only);
               anyPromoted = promo.filesPromoted.length > 0;
@@ -7300,7 +7310,7 @@ export async function runOrchestratorEngine(
             }
           } else if (acceptedEntries.length > 1) {
             if (deps.txnManager.promoteBatch) {
-              const batchPromo = await deps.txnManager.promoteBatch(txnRun, acceptedCandidates, { stripBaselineTests });
+              const batchPromo = await deps.txnManager.promoteBatch(txnRun, acceptedCandidates, { stripBaselineTests, whenApplied });
               if (batchPromo.promoted) {
                 anyPromoted = batchPromo.filesPromoted.length > 0;
                 for (const entry of acceptedEntries) {
@@ -7319,7 +7329,7 @@ export async function runOrchestratorEngine(
               }
             } else {
               for (const entry of acceptedEntries) {
-                const promo = await deps.txnManager.promoteCandidate(txnRun, entry.candidate, { stripBaselineTests });
+                const promo = await deps.txnManager.promoteCandidate(txnRun, entry.candidate, { stripBaselineTests, whenApplied });
                 if (promo.promoted) {
                   sayLeftOutTests(entry);
                   if (promo.filesPromoted.length > 0) anyPromoted = true;
@@ -7336,7 +7346,9 @@ export async function runOrchestratorEngine(
             }
           }
 
-          projectChanged ||= anyPromoted;
+          if (!anyPromoted) delete waveRecord.changedProject;
+          else if (!waveRecord.changedProject) await whenApplied();
+          applied = anyPromoted;
           if (anyPromoted && deps.txnManager.refreshBaseSnapshot) {
             try {
               txnRun = await deps.txnManager.refreshBaseSnapshot(txnRun, signal);
@@ -7459,7 +7471,8 @@ export async function runOrchestratorEngine(
           }
         }
       }
-      await checkpoint();
+      // Along with the wave's changes goes what was said about them, such as which edits to tests were left out.
+      await checkpoint({ durable: applied });
 
       // Never advance into Wave 2 planning on a completely empty Blackboard when Wave 1 yielded zero artifacts
       // (unless Wave 1 was aborted mid-flight by a live state change, in which case Wave 2 recovers under the new epoch!).
