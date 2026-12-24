@@ -1010,6 +1010,8 @@ export function buildExecutorTaskPrompt(params: {
   /** Recent conversation the Lead also sees; without it a follow-up request has no referent. */
   threadContext?: string | null;
   missionChecklist?: readonly OrchestratorMissionItem[];
+  /** Agents that change files or run commands do so in copies of the project. */
+  inCopies?: boolean;
 }): string {
   const {
     executor,
@@ -1027,6 +1029,7 @@ export function buildExecutorTaskPrompt(params: {
     perspective,
     threadContext,
     missionChecklist,
+    inCopies,
   } = params;
 
   if (isVisual) {
@@ -1089,6 +1092,7 @@ export function buildExecutorTaskPrompt(params: {
     `# DELEGATED MISSION — ${executor.callsign} (${executor.role})`,
     `You are operating inside an orchestrated multi-model team (${topologyName}) led by ${orchestratorLabel}.`,
     `Execution Mode: \`${mode}\`${perspective ? ` | Epistemic Lens: **${perspective}**` : ""}${mode === "read-only" ? " (inspect/analyze only — do NOT edit files or run mutating commands)" : mode === "pure-inference" ? " (answer directly from the data provided below — do NOT invoke tools)" : " (you may inspect, edit workspace files, and run verification tests within the project)"}.`,
+    ...(inCopies && mode === "workspace-write" && !verifyArtifact ? [WORK_IN_A_COPY] : []),
     ...(executor.profile.hasVision && executor.profile.supportsTools && mode !== "pure-inference"
       ? [
           `Visual Tool Guidance: You have multimodal vision + workspace tools (\`list_folder\`, \`read_image\`). Always inspect the relevant workspace images directly via \`list_folder\` and \`read_image\` (using bounded batches) before issuing any visual verdict. Tie every finding, be it a lesion, a defect or a line of code, to the exact file and slice, line or coordinate where you saw it (\`file:slice\` or \`path:line\`). Never state a location that no tool output has shown you; report such a finding under \`Uncertainties\` as unlocalized/unverified.`,
@@ -1258,9 +1262,10 @@ export function buildExecutorTaskPrompt(params: {
     const verifyHeaderLines = [
       ``,
       `## BLINDED ADVERSARIAL VERIFICATION TARGET — Candidate Artifact ${verifyArtifact.artifactId}`,
+      ...(inCopies && mode !== "pure-inference" ? [mode === "workspace-write" ? `${CHECK_OF_A_COPY} ${CHECK_IN_A_COPY}` : CHECK_OF_A_COPY, ``] : []),
       `Author identity is intentionally blinded to prevent sycophancy. Your mandate is INDEPENDENT, SKEPTICAL VERIFICATION — do NOT rubber-stamp:`,
       `1. Check every material claim, assumption, edge case, calculation, or code change in Candidate Artifact ${verifyArtifact.artifactId}.`,
-      `2. Actively search for counterexamples, silent failures, factual inaccuracies, security/logic bugs, or untested paths${mode !== "pure-inference" ? " (use read tools if workspace-relevant)" : ""}.`,
+      `2. Actively search for counterexamples, silent failures, factual inaccuracies, security/logic bugs, or untested paths${mode === "workspace-write" ? ". Run it: the project's tests, or a short script for the cases that matter" : mode !== "pure-inference" ? " (use read tools if workspace-relevant)" : ""}.`,
       `3. Emit either a fenced JSON verdict block \`{"verdict":"verified"|"issues-found"|"contradicted","rationale":"...","keyFindings":[...],"counterexamples":[...],"confidence":"high"|"medium"|"low",${criteriaExample}}\` or an explicit \`Verdict: verified\` / \`Verdict: issues-found\` / \`Verdict: contradicted\` line backed by exact evidence.`,
       ...certaintyWarning,
       ...harborEvidence,
@@ -1450,6 +1455,15 @@ const HAND_OVER =
 
 /** Several agents, and several runs, may be at work on one computer. */
 const SCRATCH_FILES = "Put scratch files into `.ancilla-tmp` in your copy, where they go away by themselves, not into a folder that others use too, such as `/tmp`.";
+
+/** For an agent whom the Lead has change the project. */
+const WORK_IN_A_COPY =
+  "You work in your own copy of the project, which has the team's changes so far. When you are done, the files that you changed go into the project. Commits, branches and hashes of the copy do not: do not commit, and do not report them. Put scratch files into `.ancilla-tmp`, where they go away by themselves.";
+
+/** For an agent that checks such work. */
+const CHECK_OF_A_COPY =
+  "The author worked in a copy of the project, and you see the files that came out of it. The copy's commits, hashes, paths and scratch files are not here, and that is no fault. Judge the files and what they do.";
+const CHECK_IN_A_COPY = "You have a copy of your own to try them in; nothing that you change there reaches the project.";
 
 /** The same in a project, where every agent works in a copy of its own. */
 export const INDEPENDENT_PROJECT_INSTRUCTIONS = [

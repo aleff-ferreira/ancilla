@@ -393,6 +393,32 @@ describe("Orchestrator runs in a project", () => {
     assert.ok(seen.length >= 3 && seen.every((text) => text === "1,2,3\n"));
   });
 
+  it("lets a check run what it checks, and leaves nothing of it in the project", async () => {
+    const repo = project();
+    const checked: Array<{ mode: string; own: boolean; code: string }> = [];
+    const agent: Agent = (root, req) => {
+      if (!req.prompt.includes("BLINDED ADVERSARIAL VERIFICATION TARGET")) {
+        writeFileSync(join(root, "src/add.mjs"), FIXED);
+        return "## Key Findings\n- add in src/add.mjs adds now.";
+      }
+      checked.push({ mode: req.mode, own: Boolean(req.worktreePath), code: read(root, "src/add.mjs") });
+      writeFileSync(join(root, "src/add.mjs"), "broken to see whether a test notices");
+      writeFileSync(join(root, "try.mjs"), "console.log(1);");
+      return "Verdict: verified";
+    };
+    const { view } = await run({
+      repo,
+      plans: [[{ agentKey: "strong", mode: "workspace-write" }]],
+      config: { executionRegime: "coordinated-team", verificationPolicy: "strict", executors: TEAM.slice(0, 2), maxWaves: 3 },
+      agents: { strong: agent, small: agent },
+    });
+    const check = view.blackboard.find((a) => a.verdict === "verified");
+    assert.ok(checked.some((c) => c.mode === "workspace-write" && c.own && c.code === FIXED), JSON.stringify(checked));
+    assert.deepEqual(check?.filesModified, []);
+    assert.equal(read(repo, "src/add.mjs"), FIXED);
+    assert.equal(existsSync(join(repo, "try.mjs")), false);
+  });
+
   it("lets a check that was planned behind a change see the change", async () => {
     const planned = (): Array<Partial<PlannedDispatch>[]> => [
       [

@@ -1446,6 +1446,8 @@ function buildAutoVerificationDecision(
     attemptedVerifyArtifactIds?: ReadonlySet<string>;
     unavailableAgentKeys?: ReadonlySet<string>;
     maxDispatches?: number;
+    /** Agents work in copies, so that a check can run what it checks without touching the project. */
+    inCopies?: boolean;
   } = {},
 ): OrchestratorWaveDecision | null {
   const artById = new Map(blackboard.map((a) => [a.artifactId, a]));
@@ -1605,7 +1607,11 @@ function buildAutoVerificationDecision(
           : `mean entropy ${target.certainty.meanEntropyNats.toFixed(2)} nats`
         : null;
     const verifyMode =
-      verifier.profile.supportsTools && verifier.executionMode !== "pure-inference" ? "read-only" : "pure-inference";
+      !verifier.profile.supportsTools || verifier.executionMode === "pure-inference"
+        ? "pure-inference"
+        : opts.inCopies && verifier.executionMode === "workspace-write"
+          ? "workspace-write"
+          : "read-only";
     return {
       agentKey: verifier.agentKey,
       taskTitle: `Verify Candidate ${target.artifactId}`,
@@ -2995,6 +3001,9 @@ export async function runOrchestratorEngine(
     !input.taskProfile &&
     blueprint.executors.length >= 2 &&
     !blueprint.executors.some((e) => e.executionMode === "visual");
+  /** Agents that change files do so in copies of their own; what they change reaches the project when the wave ends. */
+  const worksInCopies = (): boolean =>
+    txnRun !== null && txnRun.txnMode !== "degraded-in-place" && deps.txnManager !== undefined && tm.getWorkspaceAccess() !== "read-only";
   /** Without a project: independent answers, then one reconciliation. */
   const canConverge = (): boolean => !input.hasWorkspace && teamConverges();
   /**
@@ -4684,6 +4693,7 @@ export async function runOrchestratorEngine(
               const onlyCertaintyUncertain =
                 config.verificationPolicy !== "strict" && config.strategy !== "emergent-convergence";
               deterministicFallback = buildAutoVerificationDecision(activeForPlanFail, blueprint.executors, {
+                inCopies: worksInCopies(),
                 onlyCertaintyUncertain,
                 priorityArtifactIds: verifyState.priorityVerifyIds,
                 attemptedVerifyArtifactIds,
@@ -4918,6 +4928,7 @@ export async function runOrchestratorEngine(
             hasVerificationWave) &&
           !hasUnverifiedPostResolutionArtifact;
         const autoVerify = buildAutoVerificationDecision(activeBoardForVerify, blueprint.executors, {
+          inCopies: worksInCopies(),
           onlyCertaintyUncertain,
           priorityArtifactIds: priorityVerifyIds,
           attemptedVerifyArtifactIds,
@@ -5213,7 +5224,7 @@ export async function runOrchestratorEngine(
 
       // An agent works on a copy, and its changes reach the project when the wave ends. A step that follows them, such as
       // a check, would still look at the project without them, so it takes the next wave.
-      if (txnRun && txnRun.txnMode !== "degraded-in-place" && deps.txnManager) {
+      if (worksInCopies()) {
         const { now, later } = splitAfterChanges(
           decision.dispatches,
           (d) =>
@@ -5705,6 +5716,7 @@ export async function runOrchestratorEngine(
             perspective: rec.perspective ?? null,
             threadContext: input.threadContext,
             missionChecklist: view.missionChecklist,
+            inCopies: worksInCopies(),
           });
 
           const useIsolatedWorktree = Boolean(
@@ -6112,7 +6124,9 @@ export async function runOrchestratorEngine(
             let candidateBundle: CandidatePatchBundle | null = null;
             let harborOutcome: HarborVerificationSummary | null = null;
             let hostEscapeDetected = Boolean(result.hostEscapeDetected);
-            const mergedFilesModified = new Set<string>(result.filesModified ?? []);
+            // A check changes nothing: what it left in its copy goes away with it.
+            const checksInCopy = wtLease !== null && rec.verifyArtifactId !== null;
+            const mergedFilesModified = new Set<string>(checksInCopy ? [] : (result.filesModified ?? []));
 
             // Host Integrity Sentinel ALWAYS runs after isolated execution — even if the dispatch failed, timed out, or cancelled!
             if (wtLease && txnRun && deps.txnManager && beforeHostSnap) {
@@ -6133,7 +6147,7 @@ export async function runOrchestratorEngine(
             }
 
             // Authoritative ground-truth diff extraction + E_strict Harbor + Warm Micro-Loop
-            if (wtLease && txnRun && deps.txnManager && result.status === "completed") {
+            if (wtLease && txnRun && deps.txnManager && result.status === "completed" && !checksInCopy) {
               candidateBundle = await deps.txnManager.extractCandidatePatch(txnRun, wtLease, dispatchSignal);
               for (const f of candidateBundle.filesModified) {
                 mergedFilesModified.add(f);
