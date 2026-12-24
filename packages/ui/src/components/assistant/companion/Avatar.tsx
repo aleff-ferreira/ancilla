@@ -9,6 +9,7 @@ import {
   usePointerGaze,
   useRenderCapabilities,
   type PointerGazeState,
+  type ProceduralCanvasControl,
   type ProceduralCanvasFrame,
 } from "../../../rendering/index.js";
 import type { AvatarForm } from "../../../types.js";
@@ -20,11 +21,13 @@ import { Figure, Overlays } from "./figure/Figure.js";
 import { describeLook, packRef, resolveLook, type RenderLook } from "./look.js";
 import { usePack } from "./packs.js";
 import { ImageSprite, PixelLook } from "./sprite.js";
+import { useStudioStage } from "./useStudioStage.js";
 
 /**
- * The assistant's face, drawn as SVG and layered with procedural WebGPU/WebGL2/Canvas2D optics on the client at stage
- * sizes (`>= 44px`). One component, whatever it wears: a sigil, a built-in studio companion, a figure built from parts,
- * or something the user drew or brought. Reduced motion and micro chip sizes (`<= 36px`) stay calm and lightweight.
+ * The assistant's face. One component, whatever it wears: a sigil, a built-in studio companion, a figure built from parts,
+ * or something the user drew or brought. It is SVG first, so it is there at once and everywhere; with a GPU a studio
+ * companion becomes a solid object at every size (`useStudioStage`), with one mind shared by every place it appears, and
+ * a sigil becomes one at stage sizes. Without a GPU the optics are drawn over the picture on Canvas2D from 44 px up.
  */
 
 export interface AvatarProps {
@@ -90,10 +93,6 @@ export function Avatar({ spec, name = "Assistant", mood = "idle", burst = 0, siz
   }, []);
 
   const isCalm = Boolean(className && /\bav-calm\b/.test(className));
-  const gaze = usePointerGaze(svgRef, look && !isCalm && size > 36);
-  const gazeRef = useRef<PointerGazeState>(gaze);
-  gazeRef.current = gaze;
-
   const wanted = render ? null : packRef(spec);
   const pack = usePack(wanted?.id ?? null, wanted?.rev ?? 0);
   const wears: RenderLook = render ?? resolveLook(spec, pack);
@@ -105,9 +104,29 @@ export function Avatar({ spec, name = "Assistant", mood = "idle", burst = 0, siz
 
   const isSdfSigil = wears.kind === "sigil" && (spec.form === "halo" || spec.form === "optic" || spec.form === "cipher");
   const isStudioCompanion = wears.kind === "companion";
-  const useClientCanvas = mounted && size >= 44 && capabilities.tier !== "static" && (isSdfSigil || isStudioCompanion);
   const useSharedGpuBlit = capabilities.tier === "webgpu" || capabilities.tier === "webgl2";
+  const solidStudio = (isStudioCompanion || isSdfSigil) && useSharedGpuBlit && capabilities.hasWebGL2 && size >= 20;
+  const useClientCanvas = mounted && capabilities.tier !== "static" && ((size >= 44 && (isSdfSigil || isStudioCompanion)) || solidStudio);
   const canvasActive = !capabilities.reducedMotion && mood !== "asleep" && (!isCalm || calmActive || audioLive);
+
+  const controlRef = useRef<ProceduralCanvasControl>(null);
+  const studio = useStudioStage({
+    companion: wears.kind === "companion" ? wears.companion : null,
+    sigil: isSdfSigil ? (spec.form as "halo" | "optic" | "cipher") : null,
+    spec,
+    mood,
+    size,
+    disc: stage,
+    looks: look,
+    identity: `${spec.seed}:${wears.kind === "companion" ? wears.companion.id : spec.form}`,
+    enabled: mounted && solidStudio,
+    calm: !canvasActive,
+    host: svgRef,
+    control: controlRef,
+  });
+  const gaze = usePointerGaze(svgRef, look && !isCalm && size > 36 && !studio.solid);
+  const gazeRef = useRef<PointerGazeState>(gaze);
+  gazeRef.current = gaze;
   const canvasPriority = mood === "attention" ? 3 : mood === "working" || mood === "delight" || mood === "concern" ? 2 : mood === "asleep" ? -1 : 0;
   const resolvedFpsCap = hovered || audioLive ? 60 : (fpsCap ?? (isCalm ? 20 : 60));
 
@@ -118,7 +137,10 @@ export function Avatar({ spec, name = "Assistant", mood = "idle", burst = 0, siz
   const sigilHue = isSdfSigil && mood === "attention" ? 75 : spec.hue;
   const sigilGlow = mood === "asleep" ? (spec.glow / 100) * 0.38 : spec.glow / 100;
 
-  const handleDraw2D = (ctx: CanvasRenderingContext2D, frame: ProceduralCanvasFrame) => {
+  const handleDraw2D = (ctx: CanvasRenderingContext2D, frame: ProceduralCanvasFrame): void | boolean => {
+    const going = solidStudio ? studio.paint(ctx, frame) : null;
+    if (going !== null) return going;
+    if (size < 44) return undefined;
     const voice = getVoiceTelemetry();
     const liveGaze = gazeRef.current;
     const stageVariant = isStudioCompanion
@@ -215,7 +237,7 @@ export function Avatar({ spec, name = "Assistant", mood = "idle", burst = 0, siz
           <Sigil id={id} spec={spec} />
         </g>
       ) : null}
-      {wears.kind === "companion" ? <CompanionSprite id={id} companion={wears.companion} mood={mood} stage={stage} enhancedCanvas={useClientCanvas} /> : null}
+      {wears.kind === "companion" ? <CompanionSprite id={id} companion={wears.companion} mood={mood} stage={stage} enhancedCanvas={useClientCanvas && size >= 44} solid={studio.solid} /> : null}
       {wears.kind === "figure" ? <Figure id={id} figure={wears.figure} seed={spec.seed} /> : null}
       {wears.kind === "image" ? (
         <>
@@ -229,7 +251,7 @@ export function Avatar({ spec, name = "Assistant", mood = "idle", burst = 0, siz
           <Overlays />
         </>
       ) : null}
-      {transient ? <Burst key={burst} mood={mood} /> : null}
+      {transient && !studio.solid ? <Burst key={burst} mood={mood} /> : null}
     </svg>
   );
 
@@ -249,6 +271,7 @@ export function Avatar({ spec, name = "Assistant", mood = "idle", burst = 0, siz
 
   const canvasNode = (
     <ProceduralCanvas
+      controlRef={controlRef}
       width={size}
       height={size}
       active={canvasActive}

@@ -10,7 +10,7 @@ const LINK = "inline-flex min-h-8 items-center justify-center gap-2 rounded-lg b
 
 function SetupSection(props: { title: string; ready?: boolean; children: ReactNode }) {
   return (
-    <div className="border-t border-line py-4 first:border-t-0 first:pt-0 last:pb-0">
+    <div className="groove-t py-4 first:border-t-0 first:shadow-none first:pt-0 last:pb-0">
       <h3 className="flex items-center gap-2 text-sm font-medium text-fg">
         {props.ready ? <CheckCircleIcon size={16} className="shrink-0 text-ok-text" /> : null}
         {props.title}
@@ -118,7 +118,7 @@ export function LinuxSetupCard(props: { firstRun?: boolean; showSubscription?: b
                 <div className="space-y-3">
                   <p>Meta needs your approval to download Muse. Open the link, sign in with the account that owns your Muse Code plan, then return here. Installation continues automatically.</p>
                   {setup.installation.loginCode ? (
-                    <div className="flex w-fit max-w-full items-center gap-3 rounded-lg border border-line bg-sunken py-2 pr-2 pl-3">
+                    <div className="flex w-fit max-w-full items-center gap-3 rounded-lg border border-line bg-sunken py-2 pr-2 pl-3 shadow-well">
                       <code className="break-all font-mono text-lg tracking-wide text-fg" aria-label={`Installation sign-in code: ${setup.installation.loginCode}`}>{setup.installation.loginCode}</code>
                       <CopyButton text={setup.installation.loginCode} label="Copy installation sign-in code" />
                     </div>
@@ -165,7 +165,7 @@ export function LinuxSetupCard(props: { firstRun?: boolean; showSubscription?: b
       ) : null}
       {includeMuse && error ? <p role="alert" className="mt-3 flex items-start gap-2 text-sm text-warn-text"><WarningIcon size={15} className="mt-0.5 shrink-0" /> {error}</p> : null}
       {includeMuse && props.showSubscription ? (
-        <div className="mt-4 border-t border-line pt-4">
+        <div className="mt-4 groove-t pt-4">
           {found ? <MuseSubscriptionCard /> : <><h3 className="text-sm font-medium text-fg">Next: Sign in with Meta</h3><p className="mt-1 text-sm leading-relaxed text-muted">Once Muse is installed, connect your Muse Code subscription here, then choose a project folder. No API key is needed.</p></>}
         </div>
       ) : null}

@@ -11,7 +11,7 @@ const OVERSCAN_BUFFER_PX = 240;
 const INITIAL_VIEWPORT_HEIGHT = 640;
 
 const BASE_PHASE_HEADER_CLS = cn(
-  "relative grid h-[34px] cursor-default items-center border-b border-line bg-[var(--pane-bg)] px-4 whitespace-nowrap outline-none select-none",
+  "relative grid h-[34px] cursor-default items-center groove-b bg-[var(--pane-bg)] px-4 whitespace-nowrap outline-none select-none",
   ROSTER_COLUMNS,
 );
 const FOCUS_STRIP_CLS = "before:absolute before:top-1 before:bottom-1 before:left-0 before:w-0.5 before:rounded-sm before:bg-focus before:content-['']";
@@ -391,7 +391,7 @@ function useRosterVirtualization(
 
 function VirtualizedNoticeBanner({ loadedCount }: { loadedCount: number }) {
   return (
-    <p className="sticky bottom-0 border-t border-line bg-[var(--pane-bg)] px-4 py-1 text-2xs text-subtle">
+    <p className="sticky bottom-0 groove-t bg-[var(--pane-bg)] px-4 py-1 text-2xs text-subtle">
       Rows are virtualized · {loadedCount} of {loadedCount} loaded
     </p>
   );

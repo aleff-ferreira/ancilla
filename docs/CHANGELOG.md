@@ -1,11 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Fixed
-
-- **Encrypted backups no longer fail on large databases (`packages/server/src/cloud/backup.ts`).** Backup stopped with "Cannot create a string longer than 0x1fffffe8 characters" once the databases passed about 300 MB, because the whole archive was built as one string. Backup, verify and restore now work 1 MiB at a time, and Cloud Storage uploads and downloads stream from and to disk. New archives use the `ancilla.cloud.backup.v2` format and are about 44% smaller. Existing archives still verify and restore; versions up to 1.2.0 cannot read the new ones.
-
 ## 1.2.0
 
 This release includes everything under 1.1.0, which was not published on its own.
@@ -16,6 +10,11 @@ This release includes everything under 1.1.0, which was not published on its own
 - **Nothing that agents do with git reaches your repository (`packages/server/src/orchestrator/{privateRepository,workspaceTxn}.ts`).** Their copies used to share your project's git data, so an agent could take an entry from your stash, leave a branch behind that held your unfinished work, or change the repository's settings. Now each copy is a repository of its own that reads your history and cannot change it. Agents see your stash only if your request speaks of it. If you ask for a commit or a branch, the changes are made and the answer says that this last step is yours.
 - **Agents can compute their answers, whatever model they are (`packages/daemon/src/orchestrator/programs.ts`, `packages/server/src/orchestrator/{compute,compute-worker}.ts`).** In a thread without a project, an agent may answer with a small program, which Ancilla runs on your request: for sums, dates, long lists, or a rule to be found from examples. The program runs in a sandbox that offers it nothing but your text: no files, no network, no other programs, at most 20 seconds and 256 MB. If it fails, or a check of its own does, its author can correct it once.
 - **An answer that two agents reach separately needs no third opinion (`packages/daemon/src/orchestrator/engine.ts`).** When the most trusted agent and another arrive at exactly the same computed or structured answer, that is the answer, and the run says how many agreed. Otherwise the writing model sees what each program returned and which checks failed, can run a program of its own, and can adopt one agent's result unchanged. On the 120 public evaluation puzzles of ARC-AGI-2, a team of three different models solved 105 and its strongest member alone 98, with the same tools. That difference is small and may be partly chance; `scripts/emergence-eval/README.md` has the details.
+- **The Orchestrator's work is drawn as light in glass fibers (`packages/ui/src/rendering/photon/`, `packages/ui/src/model/orchestratorField.ts`).** Every pulse is a change the runtime reported: a dispatch travels from the Lead to its agent, an artifact goes on to whoever reads it, verification crosses in violet, and a contradiction stays a broken red line between the two agents that disagree until it is settled. The ring around Synthesis fills to the convergence the run reports, amber while a point is contested. Between events nothing moves. A run with three or more waves now fits its stage; Synthesis used to be cut off at the edge.
+- **Companions are solid (`packages/ui/src/rendering/photon/{companion,sigil}.ts`, `packages/ui/src/components/assistant/companion/`).** The twelve studio companions are lit surfaces built from their own artwork, standing on a stand, with contact shadow and reflections. They turn, lean, blink and look at the pointer, and at a request when one arrives. The halo, optic and cipher are instruments with parts at different depths. An assistant keeps one rhythm wherever it appears, and each place shows its own mood.
+- **One light for the whole interface (`apps/web/src/theme.css`).** Cards, fields, dividers, buttons, menus and windows answer the same lamp, in both themes. `docs/DESIGN.md` describes the materials.
+- **Things move like things (`packages/ui/src/components/ui/glide.ts`, `packages/ui/src/app/travel.ts`).** The mark on a chosen tab, thread or menu row travels to the next one. A message sent from Home takes the composer with it to the thread. Menus, windows and panels open from where they were called and settle on springs.
+- **Visual effects setting (Settings, Appearance).** Auto follows what the machine can spare, Full always draws everything, and Calm keeps the light and stops the motion.
 
 ### Fixed
 
@@ -36,6 +35,12 @@ This release includes everything under 1.1.0, which was not published on its own
 - **Python caches stay out of your project (`packages/server/src/orchestrator/workspaceTxn.ts`).** `__pycache__`, `.pytest_cache`, `.mypy_cache` and `.ruff_cache` folders that agents left behind could be copied into it.
 - **A touched file no longer reads as an agent escaping its worktree (`packages/server/src/orchestrator/{workspaceTxn,envSensor}.ts`).** In Orchestrator runs that edit a Git project, the integrity check's own `git status` could rewrite the repository index and then report the index as changed, which blocked the agent's edit and ended the run as partial. Both workspace checks now leave the index alone. ([#6](https://github.com/aleff-ferreira/ancilla/pull/6))
 - **A backup of a running server no longer makes its writes fail (`packages/daemon/src/store.ts`).** While the backup tool was reading the database, writes could fail with "database is locked", and a transcript event lost that way was dropped without a message.
+- **Encrypted backups no longer fail on large databases (`packages/server/src/cloud/backup.ts`).** Backup stopped with "Cannot create a string longer than 0x1fffffe8 characters" once the databases passed about 300 MB, because the whole archive was built as one string. Backup, verify and restore now work 1 MiB at a time, and Cloud Storage uploads and downloads stream from and to disk. New archives use the `ancilla.cloud.backup.v2` format and are about 44% smaller. Existing archives still verify and restore; versions up to 1.2.0 cannot read the new ones.
+- **Notices can be dismissed, and Show sidebar works (`packages/ui/src/components/ui/Toasts.tsx`, `packages/ui/src/components/chrome.tsx`).** Both buttons threw an error when pressed.
+- **The composer and thread header no longer blur a background nothing passes behind (`apps/web/src/theme.css`).** The blur was drawn again on every frame.
+- **The Orchestrator Studio fits its window at every zoom level (`packages/ui/src/components/orchestrator/OrchestratorStudioModal.tsx`).** At 160% it ran off both sides and hid its footer.
+- **The scrim behind a window fades out, and the remaining notices close the gap when one leaves (`packages/ui/src/components/ui/{overlays,Toasts}.tsx`).**
+- **Forced colors show what is chosen, pressed and focused (`apps/web/src/theme.css`).** Switches, buttons and the selected thread had no visible state.
 
 ### Changed
 
@@ -44,6 +49,8 @@ This release includes everything under 1.1.0, which was not published on its own
 - **The evaluation can run on public puzzles and shows each member's own result (`scripts/emergence-eval/`).** `--tasks arc` reads a local copy of the ARC-AGI-2 set. Every Orchestrator run now also reports what each member had on its own, with the same tools.
 - **The main database now uses SQLite's write-ahead log (`packages/daemon/src/store.ts`).** A write to `ancilla.db` flushes the disk once instead of four times, so a slow disk stalls the server less. While the server runs, recent changes sit in `ancilla.db-wal`, so copy the data folder only with the server stopped. For a data folder on a network share, `ANCILLA_DB_JOURNAL=rollback` keeps the old journal.
 - **What streams in during a turn or a run no longer waits for the disk (`packages/daemon/src/store.ts`, `packages/server/src/{orchestrator,research}/jobManager.ts`).** The transcript, usage and a run's progress reach the disk with the next write that is flushed. What you type, how a turn or run ends, settings and deletions are flushed as they are written. Quitting or crashing the app loses nothing; a power cut or an operating system crash can lose the latest output of a turn or run that was still going.
+- **The interface makes way for local models (`packages/ui/src/app/LightGovernor.tsx`, `packages/ui/src/rendering/scheduler.ts`).** While a local model loads, answers or has a queue, surfaces draw at half rate and the page drops its blurs. A window that is not in use also draws at half rate.
+- **Crew, timeline, voice, loader and the grid behind a thread are redrawn (`packages/ui/src/components/{crew,voice,ui}/`, `packages/ui/src/rendering/substrate.ts`).** Work in flight is a pulse in a guide that stops where it is when work waits. The voice is a string moved by the eight measured bands and still in silence. The grid carries one wave when a message is sent or a request arrives, and draws nothing the rest of the time.
 
 ## 1.1.0
 

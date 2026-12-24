@@ -1,5 +1,6 @@
 import type { KeyboardEvent, ReactNode } from "react";
 import { cn } from "../../ui/primitives.js";
+import { useGlide } from "../../ui/glide.js";
 
 /** Small pieces the character's editors share: a labelled field, a choice made of cards, and a row of tabs. */
 
@@ -24,7 +25,7 @@ export function Card(props: { chosen: boolean; onClick: () => void; label: strin
       onClick={props.onClick}
       className={cn(
         "group relative flex min-w-0 flex-col items-center gap-2 rounded-xl p-3 text-center transition-[background-color,box-shadow,transform] duration-150 ease-out active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50",
-        props.chosen ? "bg-accent-soft shadow-[0_0_0_1.5px_var(--accent)]" : "bg-sunken shadow-[0_0_0_1px_var(--border)] hover:bg-hover",
+        props.chosen ? "bg-accent-soft shadow-[0_0_0_1.5px_var(--accent)]" : "bg-sunken shadow-well hover:bg-hover",
         props.className,
       )}
     >
@@ -38,6 +39,7 @@ export function Card(props: { chosen: boolean; onClick: () => void; label: strin
  * Tab lands on the chosen one, the arrow keys move to the next or the last, Home and End go to the ends.
  */
 export function Tabs<T extends string>(props: { value: T; onChange: (value: T) => void; options: readonly { value: T; label: string; hint?: string }[]; label: string; className?: string }) {
+  const row = useGlide<HTMLDivElement>();
   const move = (event: KeyboardEvent<HTMLDivElement>) => {
     const at = props.options.findIndex((o) => o.value === props.value);
     const last = props.options.length - 1;
@@ -52,7 +54,7 @@ export function Tabs<T extends string>(props: { value: T; onChange: (value: T) =
     tabs[to]?.focus();
   };
   return (
-    <div role="tablist" aria-label={props.label} onKeyDown={move} className={cn("flex flex-wrap gap-1 rounded-xl bg-sunken p-1 shadow-[0_0_0_1px_var(--border)]", props.className)}>
+    <div ref={row} role="tablist" aria-label={props.label} onKeyDown={move} className={cn("glide-row flex flex-wrap gap-1 rounded-xl bg-sunken p-1 shadow-well", props.className)}>
       {props.options.map((o) => (
         <button
           key={o.value}
@@ -64,7 +66,7 @@ export function Tabs<T extends string>(props: { value: T; onChange: (value: T) =
           onClick={() => props.onChange(o.value)}
           className={cn(
             "h-8 rounded-lg px-3 text-sm font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-focus",
-            props.value === o.value ? "bg-raised text-fg shadow-btn" : "text-muted hover:bg-hover hover:text-fg",
+            props.value === o.value ? "selected-control bg-raised text-fg shadow-btn" : "text-muted hover:text-fg",
           )}
         >
           {o.label}
@@ -86,7 +88,7 @@ export function Pills<T extends string | number>(props: { value: T; onChange: (v
           onClick={() => props.onChange(o.value)}
           className={cn(
             "h-8 rounded-lg px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-focus",
-            props.value === o.value ? "bg-accent-soft text-accent-text shadow-[0_0_0_1.5px_var(--accent)]" : "bg-sunken text-muted shadow-[0_0_0_1px_var(--border)] hover:bg-hover hover:text-fg",
+            props.value === o.value ? "bg-accent-soft text-accent-text shadow-[0_0_0_1.5px_var(--accent)]" : "bg-sunken text-muted shadow-well hover:bg-hover hover:text-fg",
           )}
         >
           {o.label}

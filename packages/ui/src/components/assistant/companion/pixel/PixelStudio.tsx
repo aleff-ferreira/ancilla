@@ -342,7 +342,7 @@ export function PixelStudio(props: PixelStudioProps) {
   return (
     <div className="pixel-studio @container" onKeyDown={onRootKey}>
       <div className="flex flex-col gap-3 @min-[720px]:flex-row @min-[720px]:items-start">
-        <div role="toolbar" aria-label="Tools" className="flex flex-wrap gap-1 rounded-xl bg-sunken p-1.5 shadow-[0_0_0_1px_var(--border)] @min-[720px]:w-auto @min-[720px]:flex-col @min-[720px]:flex-nowrap">
+        <div role="toolbar" aria-label="Tools" className="flex flex-wrap gap-1 rounded-xl bg-sunken p-1.5 shadow-well @min-[720px]:w-auto @min-[720px]:flex-col @min-[720px]:flex-nowrap">
           {TOOLS.map((t) => (
             <Tip key={t.id} label={t.hint} shortcut={[t.key]} side="right">
               <button
@@ -401,7 +401,7 @@ export function PixelStudio(props: PixelStudioProps) {
             </span>
           </div>
 
-          <div ref={box} className="overflow-auto rounded-lg bg-sunken p-2 shadow-[0_0_0_1px_var(--border)]">
+          <div ref={box} className="overflow-auto rounded-lg bg-sunken p-2 shadow-well">
             <div className="flex min-w-fit justify-center">
               <PixelCanvas
                 ref={canvas}
@@ -532,12 +532,12 @@ export function PixelStudio(props: PixelStudioProps) {
         </aside>
       </div>
 
-      <div className="mt-4 flex flex-col gap-3 border-t border-line pt-4 @min-[560px]:flex-row @min-[560px]:items-end">
+      <div className="mt-4 flex flex-col gap-3 groove-t pt-4 @min-[560px]:flex-row @min-[560px]:items-end">
         <div className="min-w-0 flex-1">
           <label htmlFor={nameId} className="text-sm font-medium text-fg">
             Name
           </label>
-          <input id={nameId} type="text" maxLength={MAX_NAME} value={name} onChange={(e) => setName(e.currentTarget.value)} placeholder={DEFAULT_NAME} className="mt-1 h-9 w-full max-w-80 rounded-lg bg-sunken px-3 text-sm text-fg shadow-[0_0_0_1px_var(--border)] outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus" />
+          <input id={nameId} type="text" maxLength={MAX_NAME} value={name} onChange={(e) => setName(e.currentTarget.value)} placeholder={DEFAULT_NAME} className="mt-1 h-9 w-full max-w-80 rounded-lg bg-sunken px-3 text-sm text-fg shadow-well outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus" />
           {error ? (
             <p role="alert" className="mt-2 text-xs text-danger-text">
               {error}

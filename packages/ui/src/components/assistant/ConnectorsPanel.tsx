@@ -30,8 +30,8 @@ import {
 import { Chip, Notice } from "./parts.js";
 import { WriteCardView } from "./WriteCard.js";
 
-const INPUT = "h-8 w-full min-w-0 rounded-lg border border-line bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus";
-const SELECT = "h-7 rounded-lg border border-line bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50";
+const INPUT = "h-8 w-full min-w-0 rounded-lg border border-line bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well";
+const SELECT = "h-7 rounded-lg border border-line bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50 shadow-well";
 const LINK = "text-accent-text underline-offset-2 hover:underline";
 
 function ConnectorMark(props: { id: string; name: string }) {
@@ -312,7 +312,7 @@ export function ConnectorsPanel(props: { changed: () => void; bump: number }) {
             onChange={(e) => setSearch(e.currentTarget.value)}
             placeholder="Filter connectors..."
             aria-label="Filter connectors by name"
-            className="h-7 w-full rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus @min-[520px]:w-48"
+            className="h-7 w-full rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus @min-[520px]:w-48 shadow-well"
           />
         </div>
       ) : null}
@@ -326,7 +326,7 @@ export function ConnectorsPanel(props: { changed: () => void; bump: number }) {
       ) : null}
 
       {filteredViews.length === 0 && views.length > 0 ? (
-        <div className="mt-6 rounded-xl border border-line bg-raised p-5 text-center text-xs text-muted">
+        <div className="plate mt-6 rounded-xl p-5 text-center text-xs text-muted">
           No connectors match that filter.
         </div>
       ) : null}
@@ -608,7 +608,7 @@ function SshMachinesManager(props: { bump: number; changed: () => void; onAssist
   };
 
   return (
-    <div className="border-t border-line px-4 py-3.5">
+    <div className="groove-t px-4 py-3.5">
       {discovered.length > 0 ? (
         <div className="mb-3.5">
           <p className="text-xs font-medium text-fg">Discovered in ~/.ssh/config — connect in one click</p>
@@ -646,7 +646,7 @@ function SshMachinesManager(props: { bump: number; changed: () => void; onAssist
         <div className="mb-3.5 space-y-2">
           <p className="text-xs font-medium text-fg">Configured remote machines ({hosts.length})</p>
           {hosts.map((h) => (
-            <div key={h.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-sunken px-3 py-2 text-xs">
+            <div key={h.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-sunken px-3 py-2 text-xs shadow-well">
               <div className="min-w-0">
                 <span className="font-medium text-fg">{h.alias}</span>{" "}
                 <span className="font-mono text-subtle">
@@ -732,7 +732,7 @@ function SshMachinesManager(props: { bump: number; changed: () => void; onAssist
       {info?.publicKey ? (
         <details className="mt-2 text-xs text-muted">
           <summary className="cursor-pointer hover:text-fg">Show public key ({info.keyPath}.pub)</summary>
-          <pre className="mt-1.5 overflow-x-auto rounded-lg border border-line bg-sunken p-2 font-mono text-[11px] text-fg">
+          <pre className="mt-1.5 overflow-x-auto rounded-lg border border-line bg-sunken p-2 font-mono text-[11px] text-fg shadow-well">
             {info.publicKey}
           </pre>
         </details>
@@ -762,13 +762,13 @@ export function ProposalList(props: { cards: AssistantWriteCard[]; changed: () =
   return (
     <Section title="Waiting for you">
       {props.cards.map((card) => (
-        <div key={card.id} className="border-t border-line px-4 py-3 first:border-t-0">
+        <div key={card.id} className="groove-t px-4 py-3 first:border-t-0 first:shadow-none">
           <WriteCardView card={card} onAnswer={(choice) => void answer(card, choice)} />
         </div>
       ))}
-      {outcome ? <p className="border-t border-line px-4 py-3 text-xs text-muted [overflow-wrap:anywhere]">{outcome}</p> : null}
+      {outcome ? <p className="groove-t px-4 py-3 text-xs text-muted [overflow-wrap:anywhere]">{outcome}</p> : null}
       {error ? (
-        <div className="border-t border-line px-4 py-3">
+        <div className="groove-t px-4 py-3">
           <Notice tone="error">{error}</Notice>
         </div>
       ) : null}
@@ -1082,7 +1082,7 @@ export function ConnectorCardView(props: {
                 ) : null}
               </div>
               {state.deviceFlow ? (
-                <div className="rounded-lg border border-line bg-sunken px-3 py-2 text-xs text-fg">
+                <div className="rounded-lg border border-line bg-sunken px-3 py-2 text-xs text-fg shadow-well">
                   One-time code: <span className="font-mono font-semibold">{state.deviceFlow.userCode}</span>{" "}
                   <a className={LINK} href={state.deviceFlow.verificationUri} target="_blank" rel="noreferrer">
                     Open verification page ↗
@@ -1182,7 +1182,7 @@ export function ConnectorCardView(props: {
 
       {!view.connected ? (
         hasPrimaryEasyFlow ? (
-          <div className="border-t border-line px-4 py-2.5">
+          <div className="groove-t px-4 py-2.5">
             <details className="text-xs text-muted">
               <summary className="cursor-pointer font-medium text-fg">Advanced: connect with a manual token</summary>
               <p className="mt-1.5 mb-2.5 leading-relaxed">{view.token.recipe}</p>
@@ -1197,7 +1197,7 @@ export function ConnectorCardView(props: {
       ) : null}
 
       {!view.connected && view.caution ? (
-        <div className="border-t border-line px-4 py-3">
+        <div className="groove-t px-4 py-3">
           <Notice>{view.caution}</Notice>
         </div>
       ) : null}
@@ -1221,7 +1221,7 @@ export function ConnectorCardView(props: {
         </Row>
       ) : null}
       {view.connected && view.test && !view.test.ok ? (
-        <div className="border-t border-line px-4 py-3">
+        <div className="groove-t px-4 py-3">
           <Notice tone="error">{view.test.message}</Notice>
         </div>
       ) : null}
@@ -1274,12 +1274,12 @@ export function ConnectorCardView(props: {
       ) : null}
 
       {state.error ? (
-        <div className="border-t border-line px-4 py-3">
+        <div className="groove-t px-4 py-3">
           <Notice tone="error">{state.error}</Notice>
         </div>
       ) : null}
       {state.note ? (
-        <div className="border-t border-line px-4 py-3">
+        <div className="groove-t px-4 py-3">
           <Notice>
             {state.note}{" "}
             {!view.connected ? (
@@ -1303,7 +1303,7 @@ export function ActivityList(props: { entries: AssistantConnectorActivity[]; now
       ) : (
         <ul>
           {props.entries.map((entry, index) => (
-            <li key={`${entry.at}-${index}`} className="flex items-baseline justify-between gap-3 border-t border-line px-4 py-2 text-xs transition-colors duration-150 first:border-t-0 hover:bg-hover/40">
+            <li key={`${entry.at}-${index}`} className="flex items-baseline justify-between gap-3 groove-t px-4 py-2 text-xs transition-colors duration-150 first:border-t-0 first:shadow-none hover:bg-hover/40">
               <span className={cn("min-w-0 [overflow-wrap:anywhere]", entry.ok ? "text-fg" : "text-warn-text")}>{activityLine(entry, props.nameOf)}</span>
               <span className="shrink-0 text-subtle">{ago(entry.at, props.now)}</span>
             </li>

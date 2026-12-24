@@ -99,14 +99,14 @@ export function Onboarding(props: { profile: AssistantProfileView; onDone: () =>
                 maxLength={60}
                 value={name}
                 onChange={(e) => setName(e.currentTarget.value)}
-                className="mt-1.5 h-10 w-full max-w-72 rounded-lg border border-line/85 bg-sunken px-3 text-base text-fg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus"
+                className="mt-1.5 h-10 w-full max-w-72 rounded-lg border border-line/85 bg-sunken px-3 text-base text-fg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus shadow-well"
               />
             </div>
           </div>
         </section>
       ) : (
         <div className="grid gap-5 @min-[760px]:grid-cols-[minmax(0,260px)_minmax(0,1fr)]">
-          <div className="@min-[760px]:sticky @min-[760px]:top-2 @min-[760px]:self-start">
+          <div className="pinned @min-[760px]:sticky @min-[760px]:top-2 @min-[760px]:self-start">
             <Preview draft={character} name={shown} size={132} line={step === 3 ? say("hello", character, { name: shown }, Date.now()) : greeting(character, { name: shown }, Date.now())} />
           </div>
           <div className="min-w-0 ancilla-surface-elevated rounded-2xl p-4 @min-[560px]:p-5">

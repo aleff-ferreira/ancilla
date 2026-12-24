@@ -38,6 +38,7 @@ import {
   type UsageView,
 } from "../../model/usage-report.js";
 import { Button, Spinner, cn } from "../ui/primitives.js";
+import { useGlide } from "../ui/glide.js";
 import { TopBar } from "../chrome.js";
 import { AccountMeters, PlanMeter } from "./PlanMeter.js";
 import { Tip } from "../ui/overlays.js";
@@ -45,10 +46,10 @@ import { ArrowLeftIcon, ArrowSquareOutIcon } from "../ui/icons.js";
 
 const MODEL_PALETTE = [
   "var(--accent)",
-  "color-mix(in oklch, var(--accent) 54%, var(--fg-muted))",
-  "color-mix(in oklch, var(--accent) 32%, var(--fg-subtle))",
-  "color-mix(in oklch, var(--ok) 68%, var(--fg-muted))",
-  "color-mix(in oklch, var(--warn) 68%, var(--fg-muted))",
+  "color-mix(in oklab, var(--accent) 54%, var(--fg-muted))",
+  "color-mix(in oklab, var(--accent) 32%, var(--fg-subtle))",
+  "color-mix(in oklab, var(--ok) 68%, var(--fg-muted))",
+  "color-mix(in oklab, var(--warn) 68%, var(--fg-muted))",
   "var(--fg-subtle)",
 ];
 
@@ -57,6 +58,8 @@ function resolveModelColor(idx: number): string {
 }
 
 export function UsagePage() {
+  const metricRow = useGlide<HTMLDivElement>();
+  const rangeRow = useGlide<HTMLDivElement>();
   const ctrl = useController();
   const knownModels = useApp((s) => s.models);
   const sessionRegistry = useApp((s) => s.sessions);
@@ -163,7 +166,7 @@ export function UsagePage() {
           {prioritizeProviders ? (
             <>
               <ProviderQuotasSection prominent />
-              {showMusePlanMeter ? <div className="mb-6 border-t border-line pt-5"><PlanMeter /></div> : null}
+              {showMusePlanMeter ? <div className="mb-6 groove-t pt-5"><PlanMeter /></div> : null}
               <AccountMeters />
             </>
           ) : (
@@ -174,7 +177,7 @@ export function UsagePage() {
             </>
           )}
 
-          <section className="mb-4 flex flex-wrap items-center gap-3 border-t border-line pt-5">
+          <section className="mb-4 flex flex-wrap items-center gap-3 groove-t pt-5">
             <div className="flex-1 min-w-0">
               <h2 className="text-sm font-medium text-fg">Thread activity</h2>
               <p className="mt-1 text-xs text-muted">
@@ -188,7 +191,8 @@ export function UsagePage() {
                   <div
                     role="group"
                     aria-label="Usage metric"
-                    className="flex shrink-0 items-center gap-1 rounded-lg border border-line/70 bg-sunken/85 p-0.5"
+                    ref={metricRow}
+                    className="glide-row flex shrink-0 items-center gap-1 rounded-lg border border-line/70 bg-sunken/85 p-0.5 shadow-well"
                   >
                     {(["cost", "tokens"] as const).map((kind) => {
                       const active = activeMetric === kind;
@@ -207,7 +211,7 @@ export function UsagePage() {
                     })}
                   </div>
                 )}
-                <div className="flex min-w-0 max-w-full items-center gap-1 overflow-x-auto rounded-lg border border-line/70 bg-sunken/85 p-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                <div ref={rangeRow} className="glide-row flex min-w-0 max-w-full items-center gap-1 overflow-x-auto rounded-lg border border-line/70 bg-sunken/85 p-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden shadow-well">
                   {USAGE_RANGES.map((span) => (
                     <button
                       key={span.days}
@@ -305,7 +309,7 @@ function MetricSummaryCard(props: {
   note?: { text: string; tip: string };
 }) {
   return (
-    <article className="flex flex-col gap-1 rounded-xl bg-raised px-4 py-3 shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)]">
+    <article className="flex flex-col gap-1 plate rounded-xl px-4 py-3">
       <p className="text-xs font-medium text-muted">{props.label}</p>
       <p className="text-xl font-semibold text-fg tabular-nums">{props.value}</p>
       {props.detail && <p className="text-2xs text-subtle tabular-nums">{props.detail}</p>}
@@ -384,7 +388,7 @@ export function DailyChart(props: { view: UsageView; basis: { label: string; det
   const isTodayDate = (d: string) => d === view.today;
 
   return (
-    <section className="min-w-0 overflow-hidden rounded-xl bg-raised px-4 py-4 shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)]">
+    <section className="min-w-0 overflow-hidden plate rounded-xl px-4 py-4">
       <header className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="text-sm font-medium text-fg">
           {isTokenMetric ? "Tokens by day" : "Cost by day"}{" "}
@@ -464,7 +468,7 @@ export function Models(props: { view: UsageView }) {
   const showProviderBadge = distinctProviders.size > 1;
 
   return (
-    <section className="rounded-xl bg-raised px-4 py-4 shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)]">
+    <section className="plate rounded-xl px-4 py-4">
       <h2 className="mb-3 text-sm font-medium text-fg">By model</h2>
       <div className="flex flex-col gap-3">
         {view.models.map((modelRecord, idx) => {
@@ -496,7 +500,7 @@ export function Models(props: { view: UsageView }) {
                       : costBound(modelRecord.cost, view.currency, modelRecord.unpricedCalls, modelRecord.calls)}
                 </span>
               </div>
-              <div className="h-1.5 overflow-hidden rounded-full bg-sunken ring-1 ring-inset ring-line/60">
+              <div className="h-1.5 overflow-hidden rounded-full bg-sunken ring-1 ring-inset ring-line/60 shadow-well">
                 <div className="h-full rounded-full transition-[width] duration-[var(--dur-fill)] ease-[var(--ease-out)]" style={{ width: `${barFraction}%`, background: barHue }} />
               </div>
               <p className="text-2xs text-subtle tabular-nums">
@@ -576,7 +580,7 @@ export function Threads(props: {
   const truncatedSummary = threadsCutNote(view);
 
   return (
-    <section className="rounded-xl bg-raised px-4 py-4 shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)]">
+    <section className="plate rounded-xl px-4 py-4">
       <h2 className="mb-3 text-sm font-medium text-fg">
         {view.metric === "tokens" ? "Busiest threads" : "Costliest threads"}
       </h2>
@@ -608,7 +612,7 @@ export function Threads(props: {
 function EmptyUsage(props: { days: number; view: UsageView }) {
   const coverageDetails = coverageNote(props.view.coverage);
   return (
-    <div className="flex flex-col items-center gap-2 rounded-xl bg-raised px-6 py-16 text-center shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)]">
+    <div className="flex flex-col items-center gap-2 plate rounded-xl px-6 py-16 text-center">
       <p className="text-sm font-medium text-fg">{emptyRangeTitle(props.days)}</p>
       <p className="max-w-[42ch] text-xs text-muted">
         This fills in as threads run. Opening an older thread also backfills what it spent, so its calls show up here too.
@@ -631,7 +635,7 @@ export function ProviderQuotasSection(props: { prominent?: boolean } = {}) {
   return (
     <section
       aria-label={props.prominent ? "AI subscriptions and endpoints" : "Other AI subscriptions and endpoints"}
-      className={cn("mb-6", !props.prominent && "border-t border-line pt-5")}
+      className={cn("mb-6", !props.prominent && "groove-t pt-5")}
     >
       <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
@@ -661,7 +665,7 @@ function ProviderQuotaCard(props: { quota: ProviderQuotaView; now: number }) {
   const activeTier = view?.tier ?? quota.usage?.tier ?? null;
 
   return (
-    <div className="flex flex-col gap-2.5 rounded-xl bg-raised px-4 py-3.5 shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)]">
+    <div className="flex flex-col gap-2.5 plate rounded-xl px-4 py-3.5">
       <header className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           <span className="truncate text-sm font-medium text-fg">{cardTitle}</span>
@@ -695,7 +699,7 @@ function ProviderQuotaCard(props: { quota: ProviderQuotaView; now: number }) {
               <QuotaWindowBar key={row.key} row={row} />
             ))}
             {view.extraLimits && view.extraLimits.length > 0 && (
-              <div className="flex flex-col gap-2 border-t border-line pt-2">
+              <div className="flex flex-col gap-2 groove-t pt-2">
                 {view.extraLimits.map((extra) => (
                   <div key={extra.id} className="flex flex-col gap-1.5">
                     <p className="text-2xs font-medium text-muted">{extra.name}</p>
@@ -747,7 +751,7 @@ function QuotaWindowBar(props: { row: PlanRow }) {
           {usedVal}% used · {remainingVal}% left
         </span>
       </div>
-      <div className="h-1.5 w-full overflow-hidden rounded-full bg-sunken ring-1 ring-inset ring-line/60">
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-sunken ring-1 ring-inset ring-line/60 shadow-well">
         <div
           className={cn(
             "h-full rounded-full transition-[width] duration-[var(--dur-fill)] ease-[var(--ease-out)]",

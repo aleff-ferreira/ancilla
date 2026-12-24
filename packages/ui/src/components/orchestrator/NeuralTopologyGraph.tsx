@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   ORCHESTRATOR_STRATEGIES,
   ensembleFromBlueprint,
@@ -6,15 +6,12 @@ import {
   type ResolvedOrchestratorEnsemble,
 } from "../../model/orchestrator.js";
 import {
-  ProceduralCanvas,
-  drawSynapticField2D,
-  isDarkThemeActive,
-  useReducedMotionPreference,
+  SynapticField,
+  localFrame,
   useRenderCapabilities,
   type ConduitTone,
-  type ProceduralCanvasFrame,
-  type SynapticBridgeItem,
   type SynapticConduitItem,
+  type SynapticFieldHandle,
   type SynapticNodeItem,
 } from "../../rendering/index.js";
 import type {
@@ -62,33 +59,31 @@ function modeBadgeStyle(mode: OrchestratorExecutorMode): string {
   }
 }
 
-function modeBorderStyle(mode: OrchestratorExecutorMode): string {
+function modeTone(mode: OrchestratorExecutorMode): "write" | "read" | "pure" | "visual" {
   switch (mode) {
     case "visual":
-      return "border-warn-line/80";
+      return "visual";
     case "pure-inference":
-      return "border-ion-line/80";
+      return "pure";
     case "workspace-write":
-      return "border-brand-line/80";
+      return "write";
     default:
-      return "border-cyber-line/80";
+      return "read";
   }
 }
 
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
-interface TopologyCanvasLayout {
-  readonly conduits: readonly SynapticConduitItem[];
-  readonly nodes: readonly SynapticNodeItem[];
-  readonly bridges: readonly SynapticBridgeItem[];
-}
+/** Wired and waiting: enough light to follow each fibre, and none of it moving, because nothing is running. */
+const WIRED_LEVEL = 0.5;
+const POINTED_LEVEL = 0.95;
 
 /**
- * Unified Left-to-Right Living Neural Topology Graph illustrating the configured blueprint flow:
+ * The team as it is configured, left to right:
  *   [LEAD CORE] ---> [ALL 1..8 SELECTED EXECUTORS in exact user roster order] ---> [EMERGENCE Synthesis]
  *
- * Uses a hybrid ProceduralCanvas (Canvas2D optical conduits & Fresnel terminals via RenderScheduler)
- * layered cleanly behind crisp DOM node cards for zero SVG blur/SMIL overhead and collision-free typography.
+ * It is a plan, not a run, so its conduits are lit and still. A fibre grows in when a specialist joins, and the ones
+ * docked on a card brighten while the card is pointed at.
  */
 export function NeuralTopologyGraph({
   blueprint,
@@ -99,7 +94,6 @@ export function NeuralTopologyGraph({
   ensemble?: ResolvedOrchestratorEnsemble | null;
   strategyLabel?: string;
 }) {
-  const reducedMotion = useReducedMotionPreference();
   const capabilities = useRenderCapabilities();
   const resolved = ensemble ?? (blueprint ? ensembleFromBlueprint(blueprint) : null);
 
@@ -107,8 +101,8 @@ export function NeuralTopologyGraph({
   const leadRef = useRef<HTMLDivElement>(null);
   const synthRef = useRef<HTMLDivElement>(null);
   const execRefs = useRef<Array<HTMLDivElement | null>>([]);
-  const layoutRef = useRef<TopologyCanvasLayout>({ conduits: [], nodes: [], bridges: [] });
-  const [staticRedrawTick, setStaticRedrawTick] = useState(0);
+  const fieldRef = useRef<SynapticFieldHandle>(null);
+  const [pointed, setPointed] = useState<string | null>(null);
 
   const execs = resolved?.executors ?? [];
   const count = execs.length;
@@ -121,26 +115,20 @@ export function NeuralTopologyGraph({
     const synthEl = synthRef.current;
     if (!stageEl || !leadEl || !synthEl) return;
 
-    const stageBox = stageEl.getBoundingClientRect();
-    if (stageBox.width <= 0 || stageBox.height <= 0) return;
+    const boxOf = localFrame(stageEl);
+    if (!boxOf) return;
 
-    const leadBox = leadEl.getBoundingClientRect();
-    const synthBox = synthEl.getBoundingClientRect();
-    const leadPort = {
-      x: leadBox.right - stageBox.left,
-      y: leadBox.top + leadBox.height * 0.5 - stageBox.top,
-    };
-    const synthPort = {
-      x: synthBox.left - stageBox.left,
-      y: synthBox.top + synthBox.height * 0.5 - stageBox.top,
-    };
+    const leadCard = boxOf(leadEl, 12);
+    const synthCard = boxOf(synthEl, 12);
+    const cards = [leadCard, synthCard];
+    const leadPort = { x: leadCard.x + leadCard.w, y: leadCard.y + leadCard.h / 2 };
+    const synthPort = { x: synthCard.x, y: synthCard.y + synthCard.h / 2 };
 
     const conduits: SynapticConduitItem[] = [];
     const nodes: SynapticNodeItem[] = [
-      { x: leadPort.x, y: leadPort.y, r: 2.8, tone: "brand", active: count > 0, halo: count > 0 },
-      { x: synthPort.x, y: synthPort.y, r: 2.8, tone: count > 0 ? "ok" : "muted", active: count > 0, halo: count > 0 },
+      { id: "lead", x: leadPort.x, y: leadPort.y, r: 2.8, tone: "brand", active: count > 0, halo: count > 0 },
+      { id: "synth", x: synthPort.x, y: synthPort.y, r: 2.8, tone: count > 0 ? "ok" : "muted", active: count > 0, halo: count > 0 },
     ];
-    const bridges: SynapticBridgeItem[] = [];
     const execBoxes: Array<{
       cx: number;
       top: number;
@@ -158,16 +146,16 @@ export function NeuralTopologyGraph({
       const ex = execs[i]!;
       const el = execRefs.current[i];
       if (!el) continue;
-      const box = el.getBoundingClientRect();
-      const leftX = box.left - stageBox.left;
-      const rightX = box.right - stageBox.left;
-      const midY = box.top + box.height * 0.5 - stageBox.top;
+      const card = boxOf(el, 9);
+      const leftX = card.x;
+      const rightX = card.x + card.w;
+      const midY = card.y + card.h / 2;
       const tone = modeToneFor(ex.executionMode);
 
       execBoxes.push({
         cx: (leftX + rightX) * 0.5,
-        top: box.top - stageBox.top,
-        bottom: box.bottom - stageBox.top,
+        top: card.y,
+        bottom: card.y + card.h,
         leftX,
         rightX,
         midY,
@@ -175,26 +163,32 @@ export function NeuralTopologyGraph({
         family: ex.family,
       });
 
-      nodes.push({ x: leftX, y: midY, r: 2.1, tone, active: true, halo: false });
-      nodes.push({ x: rightX, y: midY, r: 2.1, tone, active: true, halo: false });
+      cards.push(card);
+      const level = pointed === ex.key ? POINTED_LEVEL : WIRED_LEVEL;
+      nodes.push({ id: `${ex.key}:in`, x: leftX, y: midY, r: 2.1, tone, active: pointed === ex.key, halo: false, quiet: true });
+      nodes.push({ id: `${ex.key}:out`, x: rightX, y: midY, r: 2.1, tone, active: pointed === ex.key, halo: false, quiet: true });
 
       conduits.push({
+        id: `lead>${ex.key}`,
         from: leadPort,
         to: { x: leftX, y: midY },
         kind: "lead",
         tone,
-        active: true,
-        bidirectional: true,
-        phaseOffset: i * 0.22,
+        level,
         gateAt: gateT,
+        fromPort: "lead",
+        toPort: `${ex.key}:in`,
       });
       conduits.push({
+        id: `${ex.key}>synth`,
         from: { x: rightX, y: midY },
         to: synthPort,
         kind: "synth",
         tone: "ok",
-        active: true,
-        phaseOffset: i * 0.22 + 0.38,
+        sourceTone: tone,
+        level,
+        fromPort: `${ex.key}:out`,
+        toPort: "synth",
       });
     }
 
@@ -203,55 +197,30 @@ export function NeuralTopologyGraph({
       const bot = execBoxes[i + 1]!;
       if (top.mode === "visual" || bot.mode === "visual") continue;
       if (top.family === bot.family) continue;
-      bridges.push({
-        x1: top.cx,
-        y1: top.bottom,
-        x2: bot.cx,
-        y2: bot.top,
-        active: true,
+      // Different families side by side check each other: a short dashed fibre joins them.
+      conduits.push({
+        id: `${execs[i]!.key}~${execs[i + 1]!.key}`,
+        from: { x: top.cx, y: top.bottom },
+        to: { x: bot.cx, y: bot.top },
+        axis: "y",
+        kind: "hedge",
         tone: "ok",
+        sourceTone: "ok",
+        level: 0.6,
       });
     }
 
-    layoutRef.current = { conduits, nodes, bridges };
-  }, [count, execs]);
+    fieldRef.current?.sync({ conduits, nodes, cards });
+  }, [count, execs, pointed]);
 
   useIsomorphicLayoutEffect(() => {
     measureGeometry();
-    if (count === 0 || reducedMotion) {
-      setStaticRedrawTick((n) => (n + 1) % 1000);
-    }
-
     const stageEl = stageRef.current;
     if (!stageEl || typeof ResizeObserver === "undefined") return undefined;
-    const observer = new ResizeObserver(() => {
-      measureGeometry();
-      if (count === 0 || reducedMotion) {
-        setStaticRedrawTick((n) => (n + 1) % 1000);
-      }
-    });
+    const observer = new ResizeObserver(() => measureGeometry());
     observer.observe(stageEl);
     return () => observer.disconnect();
-  }, [measureGeometry, execSignature, count, reducedMotion]);
-
-  const onDrawCanvas2D = useCallback(
-    (ctx: CanvasRenderingContext2D, frame: ProceduralCanvasFrame) => {
-      const { conduits, nodes, bridges } = layoutRef.current;
-      drawSynapticField2D(ctx, {
-        width: frame.width,
-        height: frame.height,
-        timeSec: frame.elapsedSec,
-        conduits,
-        nodes,
-        bridges,
-        darkTheme: isDarkThemeActive(),
-        reducedMotion: frame.reducedMotion,
-        showGrid: true,
-        quality: frame.quality,
-      });
-    },
-    [],
-  );
+  }, [measureGeometry, execSignature, count]);
 
   const resolvedStrategyShort = useMemo(
     () =>
@@ -264,22 +233,19 @@ export function NeuralTopologyGraph({
 
   if (!resolved) return null;
 
-  const isAnimating = count > 0 && !reducedMotion;
-
   return (
     <div
       ref={stageRef}
-      className="orchestrator-topology-stage @container relative overflow-hidden rounded-xl border border-line/70 bg-sunken/75 px-2.5 py-3 shadow-[var(--ao-contact)] sm:px-3"
+      className="orchestrator-topology-stage @container relative overflow-hidden rounded-xl border border-transparent bg-sunken/75 px-2.5 py-3 shadow-well sm:px-3"
       data-topology-orientation="left-to-right"
       data-topology-executor-count={count}
     >
-      <ProceduralCanvas
-        prefer2D
-        active={isAnimating}
-        priority={isAnimating ? 1 : (staticRedrawTick % 2) * 0.001}
+      <SynapticField
+        ref={fieldRef}
+        lattice
+        grow
         label={`Neural topology: ${resolved.lead.displayLabel} orchestrating ${count} executor model${count === 1 ? "" : "s"} into Synthesis`}
-        onDrawCanvas2D={onDrawCanvas2D}
-        className="pointer-events-none absolute inset-0 size-full"
+        className="pointer-events-none absolute z-[2]"
       />
 
       {capabilities.tier === "static" && count > 0 ? (
@@ -298,17 +264,12 @@ export function NeuralTopologyGraph({
         <div
           ref={leadRef}
           title={`Orchestrator Lead: ${resolved.lead.displayLabel}`}
-          className="relative min-w-0 overflow-hidden rounded-xl border border-brand-line/85 bg-raised/95 px-2 py-1.5 shadow-[var(--ao-contact)]"
+          className="nucleus relative min-w-0 rounded-xl px-2 py-1.5"
+          data-node="lead"
         >
-          <span
-            aria-hidden="true"
-            className="absolute top-1/2 right-0 size-2 translate-x-1/2 -translate-y-1/2 rounded-full border border-bg-raised bg-brand"
-          />
+          <span aria-hidden="true" className="synapse-port orch-port-right" style={{ "--port": "var(--brand)" } as CSSProperties} />
           <div className="flex min-w-0 items-center gap-1.5">
-            <span
-              aria-hidden="true"
-              className="size-2 shrink-0 rounded-full bg-brand shadow-[0_0_6px_color-mix(in_oklch,var(--brand)_60%,transparent)]"
-            />
+            <span aria-hidden="true" className="orch-exec-dot shrink-0" style={{ "--port": "var(--brand)" } as CSSProperties} />
             <span className="truncate font-mono text-[9px] font-bold tracking-[0.06em] text-brand-text uppercase">
               LEAD CORE
             </span>
@@ -339,29 +300,19 @@ export function NeuralTopologyGraph({
                       execRefs.current[idx] = el;
                     }}
                     data-topology-node-callsign={ex.callsign}
+                    onPointerEnter={() => setPointed(ex.key)}
+                    onPointerLeave={() => setPointed((was) => (was === ex.key ? null : was))}
                     title={`${ex.callsign} · ${ex.displayLabel} (${ex.role} · ${shortMode})`}
                     className={cn(
-                      "relative min-w-0 overflow-hidden rounded-[9px] border bg-raised/95 px-2 shadow-[var(--ao-contact)]",
+                      "nucleus relative min-w-0 rounded-[9px] px-2",
                       dense ? "py-1" : "py-1.5",
-                      modeBorderStyle(ex.executionMode),
                     )}
+                    data-mode-tone={modeTone(ex.executionMode)}
                   >
-                    <span
-                      aria-hidden="true"
-                      className="absolute top-1/2 left-0 size-[7px] -translate-x-1/2 -translate-y-1/2 rounded-full border border-bg-raised"
-                      style={{ backgroundColor: stroke }}
-                    />
-                    <span
-                      aria-hidden="true"
-                      className="absolute top-1/2 right-0 size-[7px] translate-x-1/2 -translate-y-1/2 rounded-full border border-bg-raised"
-                      style={{ backgroundColor: stroke }}
-                    />
+                    <span aria-hidden="true" className="synapse-port orch-port-left" style={{ "--port": stroke } as CSSProperties} />
+                    <span aria-hidden="true" className="synapse-port orch-port-right" style={{ "--port": stroke } as CSSProperties} />
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <span
-                        aria-hidden="true"
-                        className="size-2 shrink-0 rounded-full"
-                        style={{ backgroundColor: stroke }}
-                      />
+                      <span aria-hidden="true" className="orch-exec-dot shrink-0" style={{ "--port": stroke } as CSSProperties} />
                       <span className="min-w-0 flex-1 truncate font-mono text-[10px] font-semibold text-fg">
                         {ex.callsign}
                       </span>
@@ -389,19 +340,11 @@ export function NeuralTopologyGraph({
           ref={synthRef}
           title={`Emergent Synthesis (${resolvedStrategyShort})`}
           className={cn(
-            "relative min-w-0 overflow-hidden rounded-xl border px-2 py-1.5 text-center shadow-[var(--ao-contact)]",
-            count > 0
-              ? "border-ok/70 bg-raised/95"
-              : "border-dashed border-line-strong bg-raised/70",
+            "nucleus relative min-w-0 rounded-xl px-2 py-1.5 text-center",
           )}
+          data-node={count > 0 ? "synthesis" : "queued"}
         >
-          <span
-            aria-hidden="true"
-            className={cn(
-              "absolute top-1/2 left-0 size-2 -translate-x-1/2 -translate-y-1/2 rounded-full border border-bg-raised",
-              count > 0 ? "bg-ok" : "bg-border-strong",
-            )}
-          />
+          <span aria-hidden="true" className="synapse-port orch-port-left" style={{ "--port": count > 0 ? "var(--ok)" : "var(--fg-subtle)" } as CSSProperties} />
           <div
             className={cn(
               "truncate font-mono text-[9px] font-bold tracking-[0.06em] uppercase",

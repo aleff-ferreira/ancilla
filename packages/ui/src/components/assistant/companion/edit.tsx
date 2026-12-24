@@ -97,7 +97,7 @@ export function VoiceEditor(props: { draft: Draft; name: string; onChange: Chang
         </div>
       </Field>
       <Field label="Dials" hint="Each moves what it says and how it is told to sound. Choosing a voice sets them to that voice's own.">
-        <div className="ancilla-surface-sunken divide-y divide-line rounded-xl px-3">
+        <div className="ancilla-surface-sunken grooves rounded-xl px-3">
           {DIALS.map((d) => (
             <Dial key={d.key} dial={d} value={draft.voice[d.key]} onChange={(value) => onChange({ voice: { [d.key]: value } })} />
           ))}
@@ -112,7 +112,7 @@ export function VoiceEditor(props: { draft: Draft; name: string; onChange: Chang
           value={draft.callsUser}
           placeholder="Alex"
           onChange={(e) => onChange({ callsUser: e.currentTarget.value })}
-          className="h-9 w-full max-w-72 rounded-lg border border-line/80 bg-sunken px-3 text-sm text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+          className="h-9 w-full max-w-72 rounded-lg border border-line/80 bg-sunken px-3 text-sm text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
         />
       </Field>
       <Field label="Habits" hint="Up to four small things it does or never does, in your own words.">
@@ -125,7 +125,7 @@ export function VoiceEditor(props: { draft: Draft; name: string; onChange: Chang
                 maxLength={80}
                 value={q}
                 onChange={(e) => onChange({ quirks: quirks.map((x, j) => (j === i ? e.currentTarget.value : x)) })}
-                className="h-9 min-w-0 flex-1 rounded-lg border border-line/80 bg-sunken px-3 text-sm text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+                className="h-9 min-w-0 flex-1 rounded-lg border border-line/80 bg-sunken px-3 text-sm text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
               />
               <Button size="sm" variant="ghost" onClick={() => onChange({ quirks: quirks.filter((_, j) => j !== i) })}>
                 Remove

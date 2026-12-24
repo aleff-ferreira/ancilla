@@ -29,7 +29,7 @@ export function WriteCardView(props: { card: AssistantWriteCard; busy?: boolean;
         <p className="text-sm font-medium text-fg [overflow-wrap:anywhere]">{card.what}</p>
         <p className="text-xs text-muted [overflow-wrap:anywhere]">
           In {card.connectorName}
-          {card.target ? `: ${card.target}` : ""}, with <span className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[11px] text-fg">{card.tool}</span>
+          {card.target ? `: ${card.target}` : ""}, with <span className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[11px] text-fg shadow-tag">{card.tool}</span>
         </p>
       </div>
       {card.proposal ? <p className="rounded-lg bg-warn-soft px-3 py-1.5 text-xs text-warn-text">Nobody was there when this was asked for, so it was kept for you. It does nothing until you say so.</p> : null}
@@ -42,7 +42,7 @@ export function WriteCardView(props: { card: AssistantWriteCard; busy?: boolean;
           ))}
         </ul>
       ) : null}
-      <dl aria-label="What will be sent" className="max-h-56 divide-y divide-line/60 overflow-y-auto rounded-lg border border-line bg-sunken/70 px-3 py-1 text-xs">
+      <dl aria-label="What will be sent" className="max-h-56 grooves overflow-y-auto rounded-lg border border-line bg-sunken/70 px-3 py-1 text-xs shadow-well">
         {card.fields.map((field, i) => (
           <div key={`${i}-${field.name}`} className="grid grid-cols-[minmax(5.5rem,auto)_1fr] gap-x-3 py-1.5">
             <dt className="shrink-0 font-medium text-muted">{field.name}</dt>

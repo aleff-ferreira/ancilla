@@ -53,7 +53,7 @@ export function MachineStatusPill(props: { className?: string; compact?: boolean
         title={statusError ?? "Machine control status unavailable"}
         aria-label="Retry loading machine control status"
         className={cn(
-          "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-sunken/85 px-2 text-xs text-muted shadow-[var(--rim-top)] transition-colors hover:bg-hover hover:text-fg",
+          "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-transparent bg-raised/80 px-2 text-xs text-muted shadow-btn transition-colors hover:bg-hover hover:text-fg",
           props.className,
         )}
       >
@@ -73,7 +73,7 @@ export function MachineStatusPill(props: { className?: string; compact?: boolean
     ? "border-danger/35 bg-danger-soft text-danger-text shadow-[var(--rim-top)]"
     : lease
       ? "border-warn-line bg-warn-soft text-warn-text shadow-[var(--rim-top)]"
-      : "border-line bg-sunken/85 text-muted shadow-[var(--rim-top)] hover:bg-hover hover:text-fg";
+      : "border-transparent bg-raised/80 text-muted shadow-btn hover:bg-hover hover:text-fg";
 
   const statusLabel = halted
     ? "Machine Halted"
@@ -118,7 +118,7 @@ export function MachineStatusPill(props: { className?: string; compact?: boolean
             {...FLOATING}
             className="pop ancilla-surface-glass z-[var(--z-dropdown)] w-[min(340px,calc(100dvw-24px))] rounded-xl p-3 text-xs text-fg shadow-pop outline-none"
           >
-            <div className="flex items-center justify-between gap-2 border-b border-line pb-2">
+            <div className="flex items-center justify-between gap-2 groove-b pb-2">
               <div className="min-w-0">
                 <p className="font-semibold text-fg">
                   Machine Control · {status.backend}
@@ -145,7 +145,7 @@ export function MachineStatusPill(props: { className?: string; compact?: boolean
             {caps.length > 0 ? (
               <div className="mt-2 flex flex-wrap gap-1">
                 {caps.map((cap) => (
-                  <span key={cap} className="rounded-md bg-sunken px-1.5 py-0.5 text-2xs text-muted">
+                  <span key={cap} className="rounded-md bg-sunken px-1.5 py-0.5 text-2xs text-muted shadow-tag">
                     {cap}
                   </span>
                 ))}
@@ -180,7 +180,7 @@ export function MachineStatusPill(props: { className?: string; compact?: boolean
             </div>
 
             {recent.length > 0 ? (
-              <div className="mt-2.5 border-t border-line pt-2">
+              <div className="mt-2.5 groove-t pt-2">
                 <p className="mb-1 text-2xs font-medium text-subtle">Recent safety events</p>
                 <ul className="max-h-28 space-y-1 overflow-y-auto">
                   {recent.map((ev, idx) => (
@@ -193,7 +193,7 @@ export function MachineStatusPill(props: { className?: string; compact?: boolean
               </div>
             ) : null}
 
-            <div className="mt-3 flex items-center justify-end gap-2 border-t border-line pt-2">
+            <div className="mt-3 flex items-center justify-end gap-2 groove-t pt-2">
               {halted ? (
                 <Button
                   size="xs"

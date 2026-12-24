@@ -9,6 +9,7 @@ import {
   type RefObject,
   type WheelEvent as ReactWheelEvent,
 } from "react";
+import { AcousticString, VoiceSpectrumBars } from "./VoiceVisuals.js";
 import { useApp, useController } from "../../app/context.js";
 import type { AssistantGlance } from "../../model/store.js";
 import { emptyLine, phaseLabel, type CallApproval, type CallLine, type CallView } from "../../model/voice/callState.js";
@@ -55,16 +56,10 @@ import {
 import { Tip } from "../ui/overlays.js";
 import { IconButton, cn } from "../ui/primitives.js";
 import {
-  drawAcousticRibbon2D,
-  getVoiceTelemetry,
-  isDarkThemeActive,
-  ProceduralCanvas,
   publishVoiceTelemetry,
   renderScheduler,
   resetVoiceTelemetry,
   useReducedMotionPreference,
-  useVoiceTelemetry,
-  VOICE_SPECTRUM_BANDS,
 } from "../../rendering/index.js";
 import { callIsLive, closeCall, useCallSession, useCallView } from "./call.js";
 import { wantAssistantTab } from "./nav.js";
@@ -123,47 +118,16 @@ interface MovableSpot {
 }
 
 const OPTICAL_GLASS_STYLE: CSSProperties = {
-  backgroundColor: "var(--glass-bg, color-mix(in oklch, var(--bg-raised) 94%, transparent))",
+  backgroundColor: "var(--glass-bg, color-mix(in oklab, var(--bg-raised) 94%, transparent))",
   boxShadow:
     "var(--rim-top, inset 0 1px 0 oklch(1 0 0 / 0.08)), var(--ao-contact, 0 16px 36px -12px oklch(0 0 0 / 0.36))",
 };
 
 const OPTICAL_PILL_STYLE: CSSProperties = {
-  backgroundColor: "var(--glass-bg, color-mix(in oklch, var(--bg-raised) 94%, transparent))",
+  backgroundColor: "var(--glass-bg, color-mix(in oklab, var(--bg-raised) 94%, transparent))",
   boxShadow:
     "var(--rim-top, inset 0 1px 0 oklch(1 0 0 / 0.08)), var(--ao-contact, 0 10px 24px -8px oklch(0 0 0 / 0.32))",
 };
-
-function VoiceSpectrumBars(props: { compact?: boolean }) {
-  const telemetry = useVoiceTelemetry();
-  const maxHeight = props.compact ? 11 : 16;
-  const tone = telemetry.active
-    ? telemetry.speaking
-      ? "bg-accent"
-      : telemetry.listening
-        ? "bg-brand"
-        : "bg-ok-text/75"
-    : "bg-subtle/40";
-  return (
-    <div
-      data-voice-spectrum="8"
-      aria-hidden="true"
-      className={cn("flex shrink-0 items-end gap-[2px]", props.compact ? "h-[12px]" : "h-[18px]")}
-    >
-      {Array.from({ length: VOICE_SPECTRUM_BANDS }, (_, idx) => {
-        const level = telemetry.active ? Math.max(0, Math.min(1, telemetry.bands[idx] ?? 0)) : 0;
-        const px = telemetry.active ? Math.round(2 + level * maxHeight) : 2;
-        return (
-          <span
-            key={idx}
-            className={cn("voice-spectrum-bar w-[2px] rounded-full", tone)}
-            style={{ height: `${px}px`, opacity: telemetry.active ? 0.5 + level * 0.5 : 0.35 }}
-          />
-        );
-      })}
-    </div>
-  );
-}
 
 function useMovableSpot(estimatedWidth: number, estimatedHeight: number): MovableSpot {
   const controller = useController();
@@ -438,7 +402,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
   })();
 
   const bubblePosClass = cn(
-    "ancilla-surface-glass pointer-events-auto absolute z-10 flex flex-col gap-2 rounded-2xl p-3",
+    "floats ancilla-surface-glass pointer-events-auto absolute z-10 flex flex-col gap-2 rounded-2xl p-3",
     narrowViewport
       ? spot.coords.top > spot.viewport.height * 0.45
         ? "bottom-full mb-2.5"
@@ -474,12 +438,12 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
           className={bubblePosClass}
           data-no-drag
         >
-          <div className="flex items-center justify-between gap-2 border-b border-line/55 pb-1.5">
+          <div className="flex items-center justify-between gap-2 groove-b pb-1.5">
             <div className="flex min-w-0 items-center gap-1.5 text-xs">
               <span className="truncate font-semibold text-fg">{name}</span>
               <span className="truncate text-subtle">· {phaseLabel(view)}</span>
               {view.model ? (
-                <span className="max-w-[116px] truncate rounded bg-sunken px-1.5 py-0.5 font-mono text-[10px] text-muted" title={view.model}>
+                <span className="max-w-[116px] truncate rounded bg-sunken px-1.5 py-0.5 font-mono text-[10px] text-muted shadow-tag" title={view.model}>
                   {view.model}
                 </span>
               ) : null}
@@ -548,7 +512,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
                 <div
                   key={t.id}
                   title={t.note ? `${t.title} — ${t.note}` : t.title}
-                  className="flex items-center gap-1.5 truncate rounded-lg border border-line/70 bg-sunken/70 px-2 py-1 text-2xs text-muted"
+                  className="flex items-center gap-1.5 truncate rounded-lg border border-line/70 bg-sunken/70 px-2 py-1 text-2xs text-muted shadow-well"
                 >
                   <span className="size-1.5 shrink-0 rounded-full bg-accent" />
                   <span className="truncate">
@@ -567,7 +531,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
         <div
           data-no-drag
           style={{ ...OPTICAL_GLASS_STYLE, width: Math.min(284, Math.max(200, spot.viewport.width - 28)) }}
-          className="ancilla-surface-glass pointer-events-auto mb-2 rounded-2xl p-3"
+          className="floats ancilla-surface-glass pointer-events-auto mb-2 rounded-2xl p-3"
         >
           <AvatarSizeControls
             size={avatarSize}
@@ -643,7 +607,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
         <form
           data-no-drag
           style={OPTICAL_PILL_STYLE}
-          className="ancilla-surface-glass pointer-events-auto mt-1 mb-1 flex w-[min(276px,calc(100vw-28px))] items-center gap-1.5 rounded-xl p-1.5"
+          className="floats ancilla-surface-glass pointer-events-auto mt-1 mb-1 flex w-[min(276px,calc(100vw-28px))] items-center gap-1.5 rounded-xl p-1.5"
           onSubmit={(event) => {
             event.preventDefault();
             sendTyped();
@@ -656,7 +620,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
             placeholder="Type instead…"
             maxLength={4000}
             aria-label="Type a message to the assistant"
-            className="h-7 min-w-0 flex-1 rounded-lg bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+            className="h-7 min-w-0 flex-1 rounded-lg bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
           />
           <IconButton label="Send" size="sm" disabled={typedText.trim() === ""} type="submit">
             <PaperPlaneRightIcon size={14} />
@@ -684,7 +648,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
           <div
             data-no-drag
             style={OPTICAL_PILL_STYLE}
-            className="ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] items-center gap-1.5 rounded-full px-3 py-1 text-xs"
+            className="floats ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] items-center gap-1.5 rounded-full px-3 py-1 text-xs"
           >
             <span className="max-w-[160px] truncate text-muted">
               {view.status === "failed" ? "Call did not start" : (view.endedReason ?? "Call ended")}
@@ -748,7 +712,7 @@ function FloatingCallPill(props: {
     <div
       data-no-drag
       style={OPTICAL_PILL_STYLE}
-      className="ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] flex-wrap items-center justify-center gap-1 rounded-full px-2 py-1"
+      className="floats ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] flex-wrap items-center justify-center gap-1 rounded-full px-2 py-1"
     >
       <span
         aria-hidden="true"
@@ -762,23 +726,7 @@ function FloatingCallPill(props: {
       </span>
       <span className="hidden items-center gap-1.5 sm:inline-flex">
         <VoiceSpectrumBars compact />
-        <ProceduralCanvas
-          width={36}
-          height={14}
-          prefer2D
-          active={!props.reducedMotion}
-          className="block shrink-0"
-          onDrawCanvas2D={(ctx, frame) => {
-            const snap = getVoiceTelemetry();
-            drawAcousticRibbon2D(ctx, snap.bands, snap.micRms, snap.voiceRms, {
-              width: frame.width,
-              height: frame.height,
-              darkTheme: isDarkThemeActive(),
-              phaseSec: frame.elapsedSec,
-              reducedMotion: frame.reducedMotion,
-            });
-          }}
-        />
+        <AcousticString width={36} height={14} active={!props.reducedMotion} />
       </span>
 
       <Tip label={view.muted ? "Unmute microphone" : "Mute microphone"}>
@@ -893,7 +841,7 @@ function FloatingIdlePill(props: {
       data-no-drag
       style={OPTICAL_PILL_STYLE}
       className={cn(
-        "ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] items-center gap-1 rounded-full px-2.5 py-1 transition-opacity duration-150 ease-[var(--ease-out)]",
+        "floats ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] items-center gap-1 rounded-full px-2.5 py-1 transition-opacity duration-150 ease-[var(--ease-out)]",
         props.sizeOpen || needs ? "opacity-100" : "opacity-85 group-hover/float:opacity-100",
       )}
     >
@@ -948,7 +896,7 @@ function FloatingCaptions(props: { view: CallView; name: string }) {
         <Line key={`${line.turn}-${line.role}-${i}`} line={line} name={props.name} />
       ))}
       {view.partial !== "" ? (
-        <p className="rounded-lg border border-dashed border-line bg-sunken/50 px-2.5 py-1.5 text-xs leading-snug text-fg/85 italic">
+        <p className="rounded-lg border border-dashed border-line bg-sunken/50 px-2.5 py-1.5 text-xs leading-snug text-fg/85 italic shadow-well">
           {view.partial}
         </p>
       ) : null}
@@ -985,7 +933,7 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
       onClickCapture={spot.onClickCapture}
       style={{ ...OPTICAL_GLASS_STYLE, left: spot.coords.left, top: spot.coords.top }}
       className={cn(
-        "ancilla-surface-glass fixed z-[var(--z-toast)] flex flex-col overflow-hidden rounded-2xl",
+        "floats ancilla-surface-glass fixed z-[var(--z-toast)] flex flex-col overflow-hidden rounded-2xl",
         expanded
           ? "h-[min(640px,calc(100dvh-24px))] w-[min(440px,calc(100vw-24px))]"
           : "max-h-[calc(100dvh-24px)] w-[min(368px,calc(100vw-24px))]",
@@ -997,7 +945,7 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
         onDoubleClick={spot.hasCustomSpot ? spot.resetSpot : undefined}
         title="Drag to move · Double-click to reset spot"
         className={cn(
-          "flex items-center gap-3 border-b border-line/60 px-3.5 py-3 select-none touch-none",
+          "flex items-center gap-3 groove-b px-3.5 py-3 select-none touch-none",
           spot.dragging ? "cursor-grabbing" : "cursor-grab",
         )}
       >
@@ -1032,7 +980,7 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
           {view.model ? (
             <div className="mt-0.5 flex min-w-0 items-center">
               <span
-                className="max-w-full truncate rounded bg-sunken px-1.5 py-0.5 font-mono text-[10px] leading-tight text-muted"
+                className="max-w-full truncate rounded bg-sunken px-1.5 py-0.5 font-mono text-[10px] leading-tight text-muted shadow-tag"
                 title={view.model}
               >
                 {view.model}
@@ -1097,27 +1045,12 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
           className="voice-hud-frame mx-3.5 mt-1.5 flex items-center gap-2.5 rounded-xl px-2.5 py-1.5"
         >
           <VoiceSpectrumBars />
-          <ProceduralCanvas
-            height={22}
-            prefer2D
-            active={!reducedMotion}
-            className="block h-[22px] min-w-0 flex-1"
-            onDrawCanvas2D={(ctx, frame) => {
-              const snap = getVoiceTelemetry();
-              drawAcousticRibbon2D(ctx, snap.bands, snap.micRms, snap.voiceRms, {
-                width: frame.width,
-                height: frame.height,
-                darkTheme: isDarkThemeActive(),
-                phaseSec: frame.elapsedSec,
-                reducedMotion: frame.reducedMotion,
-              });
-            }}
-          />
+          <AcousticString height={22} active={!reducedMotion} className="h-[22px] min-w-0 flex-1" />
         </div>
       ) : null}
 
       {sizeOpen ? (
-        <div className="border-b border-line/60 bg-sunken/45 px-3.5 py-2.5" data-no-drag>
+        <div className="groove-b bg-sunken/45 px-3.5 py-2.5" data-no-drag>
           <AvatarSizeControls
             size={avatarSize}
             mode="card"
@@ -1177,7 +1110,7 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
             <li
               key={t.id}
               title={t.note ? `${t.title} — ${t.note}` : t.title}
-              className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-line/70 bg-sunken/70 px-2 py-0.5 text-2xs text-muted"
+              className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-line/70 bg-sunken/70 px-2 py-0.5 text-2xs text-muted shadow-tag"
             >
               <span
                 className={cn(
@@ -1229,13 +1162,13 @@ function ApprovalBox(props: { approval: CallApproval; onDecide: (allow: boolean)
         <span className="truncate text-xs font-semibold text-fg">{approval.title}</span>
         <span className="shrink-0 text-[10px] text-subtle">Click or say “go ahead”</span>
       </div>
-      <p className="mt-1 truncate rounded-md bg-sunken/80 px-2 py-1 font-mono text-[11px] text-fg/90" title={approval.detail}>
+      <p className="mt-1 truncate rounded-md bg-sunken/80 px-2 py-1 font-mono text-[11px] text-fg/90 shadow-tag" title={approval.detail}>
         {approval.detail}
       </p>
       <div className="mt-2 flex items-center justify-end gap-1.5">
         <button
           type="button"
-          className="h-7 rounded-lg bg-sunken px-2.5 text-xs font-medium text-muted transition-colors hover:bg-hover hover:text-fg"
+          className="h-7 rounded-lg bg-sunken px-2.5 text-xs font-medium text-muted transition-colors hover:bg-hover hover:text-fg shadow-well"
           onClick={() => onDecide(false)}
         >
           {approval.denyLabel}
@@ -1327,7 +1260,7 @@ function AvatarSizeControls(props: {
       </div>
 
       {props.hasCall ? (
-        <div className="grid grid-cols-2 gap-1 rounded-lg bg-sunken p-0.5">
+        <div className="grid grid-cols-2 gap-1 rounded-lg bg-sunken p-0.5 shadow-well">
           <button
             type="button"
             onClick={() => props.onModeChange("float")}
@@ -1394,7 +1327,7 @@ function Transcript(props: { view: CallView; tall: boolean; name: string }) {
         <Line key={`${line.turn}-${line.role}-${i}`} line={line} name={props.name} />
       ))}
       {view.partial !== "" ? (
-        <p className="rounded-lg border border-dashed border-line bg-sunken/45 px-2.5 py-1.5 text-xs leading-snug text-fg/80 italic">
+        <p className="rounded-lg border border-dashed border-line bg-sunken/45 px-2.5 py-1.5 text-xs leading-snug text-fg/80 italic shadow-well">
           {view.partial}
         </p>
       ) : null}
@@ -1435,7 +1368,7 @@ function Controls(props: { session: CallSession; view: CallView }) {
   };
   const pushToTalk = view.mode === "push-to-talk";
   return (
-    <footer className="border-t border-line px-3 py-2.5">
+    <footer className="groove-t px-3 py-2.5">
       {typing ? (
         <form
           className="mb-2 flex items-center gap-1.5"
@@ -1451,7 +1384,7 @@ function Controls(props: { session: CallSession; view: CallView }) {
             placeholder="Type instead…"
             maxLength={4000}
             aria-label="Type a message to the assistant"
-            className="h-8 min-w-0 flex-1 rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+            className="h-8 min-w-0 flex-1 rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
           />
           <IconButton label="Send" size="md" disabled={text.trim() === ""} type="submit">
             <PaperPlaneRightIcon size={15} />
@@ -1512,7 +1445,7 @@ function Controls(props: { session: CallSession; view: CallView }) {
 function Ended(props: { view: CallView; onClose: () => void; onAgain: () => void }) {
   const { view } = props;
   return (
-    <footer className="flex items-center gap-2 border-t border-line px-4 py-3">
+    <footer className="flex items-center gap-2 groove-t px-4 py-3">
       <p className="min-w-0 flex-1 truncate text-xs text-muted">{view.status === "failed" ? "The call did not start." : view.endedReason ?? "The call ended."}</p>
       {view.status === "failed" ? (
         <button type="button" className="rounded-md px-2 py-1 text-xs font-medium text-accent-text hover:bg-hover" onClick={props.onAgain}>

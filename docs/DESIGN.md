@@ -8,19 +8,21 @@ Ancilla uses low-chroma forest neutral surfaces paired with emerald brand tokens
 
 | Token Role | CSS Custom Property | Light Value | Dark Value |
 | --- | --- | --- | --- |
-| Primary Canvas | `--bg` | `oklch(0.992 0.002 170)` | `oklch(0.178 0.009 175)` |
-| Recessed Sidebar | `--bg-sidebar` | `oklch(0.967 0.004 170)` | `oklch(0.152 0.008 175)` |
-| Elevated Surface | `--bg-raised` | `oklch(1 0 0)` | `oklch(0.22 0.012 175)` |
-| Sunken Code / Well | `--bg-sunken` | `oklch(0.962 0.004 170)` | `oklch(0.148 0.008 175)` |
-| Primary Foreground | `--fg` | `oklch(0.2 0.01 170)` | `oklch(0.955 0.008 160)` |
-| Muted Text | `--fg-muted` | `oklch(0.43 0.012 170)` | `oklch(0.76 0.01 165)` |
-| Subtle Text | `--fg-subtle` | `oklch(0.49 0.012 170)` | `oklch(0.67 0.012 165)` |
-| Brand Action | `--brand` / `--brand-fg` | `#0b7862` / `#ffffff` | `#34d399` / `#0b1f18` |
-| Brand Link Text | `--brand-text` | `#096651` | `#6ee7b7` |
-| Live Runtime | `--accent` / `--accent-text` | `oklch(0.55 0.19 257)` / `oklch(0.5 0.18 257)` | `oklch(0.58 0.18 257)` / `oklch(0.76 0.12 252)` |
+| Primary Canvas | `--bg` | `oklch(0.981 0.0045 176)` | `oklch(0.153 0.0145 179)` |
+| Recessed Sidebar | `--bg-sidebar` | `oklch(0.953 0.007 178)` | `oklch(0.129 0.012 184)` |
+| Plate | `--bg-raised` | `oklch(0.998 0.0008 176)` | `oklch(0.198 0.019 176)` |
+| Well | `--bg-sunken` | `oklch(0.948 0.0065 178)` | `oklch(0.124 0.0125 182)` |
+| Primary Foreground | `--fg` | `oklch(0.185 0.014 176)` | `oklch(0.955 0.008 165)` |
+| Muted Text | `--fg-muted` | `oklch(0.41 0.015 175)` | `oklch(0.782 0.012 172)` |
+| Subtle Text | `--fg-subtle` | `oklch(0.473 0.015 175)` | `oklch(0.682 0.014 175)` |
+| Brand Action | `--brand` / `--brand-fg` | `oklch(0.505 0.125 168)` / white | `oklch(0.79 0.165 164)` / `oklch(0.15 0.025 172)` |
+| Brand Link Text | `--brand-text` | `oklch(0.43 0.115 167)` | `oklch(0.84 0.145 166)` |
+| Live Runtime | `--accent` / `--accent-text` | `oklch(0.55 0.19 257)` / `oklch(0.482 0.18 257)` | `oklch(0.552 0.18 257)` / `oklch(0.76 0.12 252)` |
+| Work in Flight | `--cyber` | `oklch(0.54 0.135 204)` | `oklch(0.76 0.135 200)` |
+| Verification | `--ion` | `oklch(0.56 0.14 276)` | `oklch(0.75 0.135 278)` |
 | Attention / Fail / Pass | `--warn*` / `--danger*` / `--ok*` | Amber 70 / Red 27 / Green 150 | Amber 75 / Red 25 / Green 155 |
 
-Selection highlights (`--selection-bg`, `--selection-line`) and focus outlines (`--focus-ring`) remain independent from semantic status tints. Elevated cards (`Settings`, `Usage`, `Crew`) apply `shadow-panel` hairline rings rather than heavy drop shadows.
+Selection highlights (`--selection-bg`, `--selection-line`) and focus outlines (`--focus-ring`) remain independent from semantic status tints. Every text token keeps at least 4.8:1 against every surface it can sit on, hover and pressed overlays included.
 
 ## Typography & Scale
 
@@ -36,9 +38,63 @@ Fonts are packaged locally so desktop and offline renders stay uniform across pl
 - **Transcript Column & Dock:** Aligned `776 px` outer track (`728 px` content width) keeping messages, approval cards (`16 px` radius), and the composer (`14 px` radius) flush.
 - **Crew Card & Panel:** Thread-scoped live progress cards in the dock (`44 px` collapsed summary bar with segmented step/phase spine) and a `520 px` (`400–800 px`) docked/overlay Crew panel tracking multi-agent timelines, KPI metrics, deterministic 5x5 agent sigils, and saved-progress notices.
 
-## Motion Choreography
+## One Light
 
-Transitions communicate state transitions cleanly within `<300 ms` (`cubic-bezier(0.23, 1, 0.32, 1)`), reserving `440 ms` for plan step completions and `260 ms` CSS grid-row disclosures (`0fr` to `1fr`). Numeric digit rolls debounce updates inside a `700 ms` window, `prefers-reduced-motion` suppresses translational animation, and spinners halt automatically when streams go stale.
+Everything is lit by one lamp, above and to the left. A surface says how high it stands by how it answers that lamp, and all of `apps/web/src/theme.css` follows from it.
+
+| Material | Class or token | How the light tells it |
+| --- | --- | --- |
+| Plate: a raised card | `.plate`, with `data-tone` for its state | A one-pixel edge, bright at the upper left and nearly gone at the lower right (`--edge-a` to `--edge-d`), a faint sheen, a contact shadow |
+| Plate you can press | `.plate-press` | Rises a pixel to meet the pointer, sinks under it |
+| Well: a field, a code block | `shadow-well` | Shaded under its upper lip, lit on its lower one |
+| Groove: what parts two rows | `.groove-t`, `.groove-b`, `.grooves` | A dark line with a lit line under it |
+| Key: anything you press | `.key` with `key-primary`, `key-secondary`, `key-ghost`, `key-danger` | A small solid. A press takes its shadow away |
+| Choice: one of several | `.choice`, `data-on` | Cut into the surface until chosen, then raised and lit from below |
+| Glass: menus and notices | `.ancilla-surface-glass` | The same edge, over a blur of what is behind it |
+| Slab: windows | `.modal-pop.ancilla-surface-glass` | Solid, a shade below the plates that lie on it |
+
+Only what floats over content is glass. A blur is paid for on every frame that anything near it moves, so a docked surface never has one.
+
+## Light as Signal
+
+Light that moves means that something happened. Nothing in the interface moves to look busy, and no picture of work is drawn that the runtime did not report.
+
+- **Orchestrator field** (`rendering/photon/synaptic.ts`, `model/orchestratorField.ts`). The field compares each run with the one before it and turns the differences into events: a dispatch sends a pulse from the Lead to the agent's port; an artifact sends one onward to whoever reads it; verification travels in violet (`--ion`); a contradiction is a broken red line between the two agents that disagree, for as long as it is open; an aborted path goes dark. The ring around Synthesis fills to the convergence the run reports, amber while a point is contested. A pulse arrives before its target lights. Between events the paths are still.
+- **Crew** (`components/crew/`). A cell at work is a dim guide with a pulse turning about in it. Waiting and stale cells keep their pulse where it stopped. Finished lanes on the timeline are solid rods, and the present is where they are still being made.
+- **Lattice** (`rendering/substrate.ts`). The dots behind a thread are a damped lattice. Sending a message, or a request that arrives, sets off one wave from where it happened. The canvas exists only while a wave does.
+- **Voice** (`drawAcousticRibbon2D`). A string held at both ends. Each of the eight measured bands drives one of its modes, in the color of whoever is speaking. In silence it is a straight line and asks for no frames.
+- **Loader.** The mark as a die, with light crossing it. The loops have unrelated lengths, so the whole never visibly repeats.
+
+## Companions
+
+A studio companion is a solid built from its own artwork. Relief maps, estimated offline from the art and shipped as a lazily loaded chunk, give the shader a height for every pixel; it marches that surface under the interface's lamp, with contact shadow, reflections and a machined stand. The drawing, silhouette and colors stay the artist's. Sigils (`halo`, `optic`, `cipher`) are signed distance fields with real parts at real depths.
+
+Each assistant has one `CompanionMind` and as many `CompanionBody` springs as places it appears. The mind keeps the rhythm (blinks, glances, breath) so the same character is alive everywhere at once. Mood belongs to the body, because it says what that place knows: the thread's companion reflects the thread. Gaze follows the pointer, and turns to a notice or request when one arrives.
+
+## Motion
+
+Things have mass. What you touch responds at once and settles on a spring; what leaves goes faster than it came.
+
+| Token | Length | For |
+| --- | --- | --- |
+| `--spring-snap` | `--t-snap`, 400 ms | Keys, switches, the mark on a chosen row |
+| `--spring-glide` | `--t-glide`, 500 ms | Markers that travel, menus, notices |
+| `--spring-settle` | `--t-settle`, 610 ms | Panels and large surfaces |
+
+- A group of choices has one marker, which travels to what is chosen (`components/ui/glide.ts`). It keeps to its row when the row is only pushed along.
+- A message sent from Home takes the composer with it to the thread (`app/travel.ts`), through a view transition where the platform has them.
+- What opens grows out of what opened it. A long list sinks at the edge it goes on past.
+- Fades and color changes keep the `cubic-bezier(0.23, 1, 0.32, 1)` ease under `300 ms`, `440 ms` for a completed plan step and `260 ms` for disclosures. Digit rolls debounce inside a `700 ms` window, and spinners stop when a stream goes stale.
+
+## What It May Cost
+
+Local inference comes first. The interface draws less when a model needs the machine, and nothing when nothing changes.
+
+- **One stage** (`rendering/photon/stage.ts`). A single WebGL2 context draws every lit surface in high dynamic range and copies each into its own 2D canvas. It releases its memory when idle. WebGPU is only probed where WebGL2 is missing. Without either, or on a software renderer, the same scenes are drawn in Canvas2D.
+- **One loop** (`rendering/scheduler.ts`). One frame request at a time serves every surface. It stops when nothing is active, visible and moving. Slow frames lower resolution and quality, and steady ones restore them.
+- **Stepping aside** (`app/LightGovernor.tsx`). While a local model loads, answers or has a queue, surfaces draw at half rate and at most medium quality, and the page sets `data-quality="low"`, which drops blurs and idle sheens. A window that is not in use also draws at half rate.
+- **Visual effects** (Settings, Appearance). *Auto* does all of the above. *Full* always draws everything. *Calm* keeps the light and stops the motion, for this app alone.
+- **Reduced motion** stops every loop. Pulses rest mid-guide, so work still looks lit. **Forced colors** replaces light with lines: what is chosen, what can be pressed, what has focus.
 
 ## UI Dependencies
 

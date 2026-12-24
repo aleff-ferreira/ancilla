@@ -45,12 +45,12 @@ export function DesktopSwitchesView(props: SwitchesProps) {
         <Row label="Watch the Wi-Fi" description="Keeps a history of Windows Wi-Fi events on this PC while Ancilla is open. Plain rules, no model, and nothing leaves the PC. Off until you switch it on.">
           <Toggle checked={props.settings.watch} label="Watch the Wi-Fi" disabled={off || busy} onChange={props.onWatch} />
         </Row>
-        {props.collectorError ? <div className="border-t border-line px-4 py-2 text-xs text-warn-text">The reader of the Windows log stopped: {props.collectorError}</div> : null}
+        {props.collectorError ? <div className="groove-t px-4 py-2 text-xs text-warn-text">The reader of the Windows log stopped: {props.collectorError}</div> : null}
         <Row label="Let the approved order act" description="With this on, the order you approved reconnects the Wi-Fi by itself when it drops, with no question asked, also when you are away. It needs Watch on and the order approved. Off until you switch it on.">
           <Toggle checked={props.settings.act} label="Let the approved order act" disabled={off || busy} onChange={props.onAct} />
         </Row>
         {props.error ? (
-          <div className="border-t border-line px-4 py-2">
+          <div className="groove-t px-4 py-2">
             <Notice tone="error">{props.error}</Notice>
           </div>
         ) : null}

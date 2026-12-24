@@ -93,7 +93,7 @@ export function DownloadForm(props: DownloadFormProps) {
       ) : null}
       <p className="text-muted">Save in a folder on the computer that runs Ancilla:</p>
       <div className="flex items-center gap-1.5">
-        <span title={folder} className="min-w-0 flex-1 truncate rounded-lg border border-line bg-sunken px-2.5 py-1.5 font-mono text-[11px] text-fg">
+        <span title={folder} className="min-w-0 flex-1 truncate rounded-lg border border-line bg-sunken px-2.5 py-1.5 font-mono text-[11px] text-fg shadow-well">
           {folder}
         </span>
         {props.onPickNative && !nativeUnsupported ? (
@@ -202,7 +202,7 @@ export function DownloadBox(props: {
   const { download } = props;
   return (
     <div role="dialog" aria-modal="true" aria-label="Save this file" className="absolute inset-0 z-30 flex items-center justify-center bg-bg/65 p-4 backdrop-blur-[2px]">
-      <div className="max-h-full w-full max-w-sm overflow-y-auto rounded-xl border border-line-strong/80 bg-raised p-4 shadow-card">
+      <div className="max-h-full w-full max-w-sm overflow-y-auto plate rounded-xl p-4">
         <h2 className="mb-2 text-xs font-semibold tracking-[0.02em] text-muted uppercase">Save this file?</h2>
         <DownloadForm
           key={download.id}
@@ -295,7 +295,7 @@ export function UploadForm(props: UploadFormProps) {
       <div className="flex items-center gap-1.5">
         <span
           title={files.length > 0 ? files.join(", ") : "No file chosen"}
-          className="min-w-0 flex-1 truncate rounded-lg border border-line bg-sunken px-2.5 py-1.5 font-mono text-[11px] text-fg"
+          className="min-w-0 flex-1 truncate rounded-lg border border-line bg-sunken px-2.5 py-1.5 font-mono text-[11px] text-fg shadow-well"
         >
           {files.length === 0 ? "No file chosen" : files.map((f) => f.split(/[\\/]/).pop() ?? f).join(", ")}
         </span>
@@ -431,7 +431,7 @@ export function FilePicker(props: {
               setManual("");
             }
           }}
-          className="h-7 min-w-0 flex-1 rounded border border-line bg-sunken px-2 text-xs text-fg outline-none focus:border-focus"
+          className="h-7 min-w-0 flex-1 rounded border border-line bg-sunken px-2 text-xs text-fg outline-none focus:border-focus shadow-well"
         />
         <Button
           size="xs"
@@ -464,7 +464,7 @@ export function UploadBox(props: {
   const { upload } = props;
   return (
     <div role="dialog" aria-modal="true" aria-label="Upload a file" className="absolute inset-0 z-30 flex items-center justify-center bg-bg/65 p-4 backdrop-blur-[2px]">
-      <div className="max-h-full w-full max-w-sm overflow-y-auto rounded-xl border border-line-strong/80 bg-raised p-4 shadow-card">
+      <div className="max-h-full w-full max-w-sm overflow-y-auto plate rounded-xl p-4">
         <h2 className="mb-2 text-xs font-semibold tracking-[0.02em] text-muted uppercase">{upload.multiple ? "Upload files?" : "Upload a file?"}</h2>
         <UploadForm
           key={upload.id}

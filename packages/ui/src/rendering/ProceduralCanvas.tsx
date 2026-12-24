@@ -1,8 +1,10 @@
 import {
   useEffect,
+  useImperativeHandle,
   useRef,
   useState,
   type CSSProperties,
+  type Ref,
 } from "react";
 import {
   acquireSharedWebGPUContext,
@@ -35,7 +37,14 @@ export interface WebGPUCanvasInitContext {
   readonly format: string;
 }
 
+export interface ProceduralCanvasControl {
+  /** Something changed: draw again, and keep drawing until the surface says it has settled. */
+  wake(): void;
+}
+
 export interface ProceduralCanvasProps {
+  /** Wakes a surface that stopped drawing because its last frame returned `false`. */
+  readonly controlRef?: Ref<ProceduralCanvasControl>;
   readonly width?: number;
   readonly height?: number;
   readonly className?: string;
@@ -44,7 +53,8 @@ export interface ProceduralCanvasProps {
   readonly priority?: number;
   readonly fpsCap?: number;
   readonly prefer2D?: boolean;
-  readonly onDrawCanvas2D?: (ctx: CanvasRenderingContext2D, frame: ProceduralCanvasFrame) => void;
+  /** Draws one frame. Returning `false` says nothing is moving any more: no further frame is asked for until `wake`. */
+  readonly onDrawCanvas2D?: (ctx: CanvasRenderingContext2D, frame: ProceduralCanvasFrame) => void | boolean;
   readonly onInitWebGL?: (gl: WebGL2RenderingContext, canvas: HTMLCanvasElement) => (() => void) | void;
   readonly onDrawWebGL?: (gl: WebGL2RenderingContext, frame: ProceduralCanvasFrame) => void;
   readonly onInitWebGPU?: (ctx: WebGPUCanvasInitContext) => Promise<(() => void) | void> | (() => void) | void;
@@ -67,6 +77,7 @@ export function isDarkThemeActive(): boolean {
 }
 
 export function ProceduralCanvas({
+  controlRef,
   width,
   height,
   className,
@@ -166,6 +177,16 @@ export function ProceduralCanvas({
 
   const dprRef = useRef(capabilities.dpr);
   dprRef.current = capabilities.dpr;
+
+  const runs = active && !capabilities.reducedMotion;
+  const runsRef = useRef(runs);
+  runsRef.current = runs;
+  useImperativeHandle(controlRef, () => ({
+    wake: () => {
+      if (runsRef.current && taskRef.current) taskRef.current.setActive(true);
+      else drawStaticRef.current?.();
+    },
+  }), []);
 
   // Sync backing pixel dimensions cleanly without layout reads in RAF
   const syncCanvasBacking = (canvas: HTMLCanvasElement, dprScale: number): { cssW: number; cssH: number; bw: number; bh: number; effectiveDpr: number } => {
@@ -329,7 +350,7 @@ export function ProceduralCanvas({
     const canvas = canvasRef.current;
     if (!canvas || desiredTier === "static") return undefined;
 
-    const renderFrame = (dt: number, now: number, dprScale: number, quality: QualityTier) => {
+    const renderFrame = (dt: number, now: number, dprScale: number, quality: QualityTier): void | boolean => {
       const state = gpuRef.current;
       const { cssW, cssH, bw, bh, effectiveDpr } = syncCanvasBacking(canvas, dprScale);
       const frame: ProceduralCanvasFrame = {
@@ -373,11 +394,12 @@ export function ProceduralCanvas({
       }
       if (state.ctx2d && draw2DRef.current) {
         state.ctx2d.setTransform(effectiveDpr, 0, 0, effectiveDpr, 0, 0);
-        draw2DRef.current(state.ctx2d, frame);
+        const going = draw2DRef.current(state.ctx2d, frame);
         if (firstFrameTierRef.current !== "canvas2d") {
           firstFrameTierRef.current = "canvas2d";
           onFirstFrameRef.current?.("canvas2d");
         }
+        return going;
       }
     };
 
@@ -408,7 +430,7 @@ export function ProceduralCanvas({
       active: active && !capabilities.reducedMotion,
       fpsCap: fpsCapRef.current,
       onFrame: (dt, now, budget) => {
-        renderFrame(dt, now, budget.dprScale, budget.quality);
+        if (renderFrame(dt, now, budget.dprScale, budget.quality) === false) task.setActive(false);
       },
     });
     taskRef.current = task;

@@ -41,7 +41,7 @@ export function ResearchRunRow(props: { run: ResearchRunView; sessionId: string;
   const reported = researchReported(run);
   return (
     <section
-      className="enter-up flex flex-col gap-2.5 rounded-xl bg-raised px-4 py-3.5 shadow-card"
+      className="enter-up flex flex-col gap-2.5 plate rounded-xl px-4 py-3.5"
       aria-label={`Deep research: ${run.question}`}
       data-research-status={run.status}
     >

@@ -165,10 +165,14 @@ describe("M1: HostRuntimeRegistry, Split-Server Reuse/Eviction/Adoption, VRAM At
     const dir = await makeTempDir("ancilla-hostreg-unit-");
     const regPath = join(dir, "state", "ancilla", "runtime-registry.json");
 
+    // The live lease below may be 500 ms old, so the test holds the registry's clock: on the real one a runner that takes
+    // longer than that to write the file finds it expired.
+    const now = Date.now();
     const reg = new HostRuntimeRegistry({
       registryPath: regPath,
       staleLockAgeMs: 200,
       maxLeaseAgeMs: 500,
+      now: () => now,
     });
 
     // 1. Atomic write creates 0o700 parent dir & 0o600 registry file.
@@ -192,14 +196,14 @@ describe("M1: HostRuntimeRegistry, Split-Server Reuse/Eviction/Adoption, VRAM At
       kvCacheType: "q8_0",
       estimatedVramMiB: 20_000,
       borrowers: [
-        { borrowerPid: 999_999_991, leaseId: "dead-borrower", acquiredAt: Date.now() },
-        { borrowerPid: process.pid, leaseId: "expired-lease", acquiredAt: Date.now() - 2_000 },
-        { borrowerPid: process.pid, leaseId: "live-lease", acquiredAt: Date.now() },
+        { borrowerPid: 999_999_991, leaseId: "dead-borrower", acquiredAt: now },
+        { borrowerPid: process.pid, leaseId: "expired-lease", acquiredAt: now - 2_000 },
+        { borrowerPid: process.pid, leaseId: "live-lease", acquiredAt: now },
       ],
       status: "ready",
-      startedAt: Date.now() - 1000,
-      lastUsedAt: Date.now(),
-      lastHeartbeatAt: Date.now(),
+      startedAt: now - 1000,
+      lastUsedAt: now,
+      lastHeartbeatAt: now,
       controlToken: "ctrl-tok-1",
     });
 
@@ -221,7 +225,7 @@ describe("M1: HostRuntimeRegistry, Split-Server Reuse/Eviction/Adoption, VRAM At
     // 3. Stale lockfile with dead PID is broken immediately without waiting 5s.
     writeFileSync(
       reg.lockPath,
-      JSON.stringify({ pid: 999_999_992, createdAt: Date.now(), nonce: "stale-dead" }),
+      JSON.stringify({ pid: 999_999_992, createdAt: now, nonce: "stale-dead" }),
       { mode: 0o600 },
     );
     await reg.releaseBorrowerLease("test/model@65536", "live-lease");
@@ -231,7 +235,7 @@ describe("M1: HostRuntimeRegistry, Split-Server Reuse/Eviction/Adoption, VRAM At
     // 4. Stale lockfile with live PID older than staleLockAgeMs is also recovered.
     writeFileSync(
       reg.lockPath,
-      JSON.stringify({ pid: process.pid, createdAt: Date.now() - 1_000, nonce: "stale-age" }),
+      JSON.stringify({ pid: process.pid, createdAt: now - 1_000, nonce: "stale-age" }),
       { mode: 0o600 },
     );
     await reg.removeInstance("test/model@65536");

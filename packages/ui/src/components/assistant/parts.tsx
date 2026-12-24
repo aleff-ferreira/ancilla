@@ -47,7 +47,7 @@ export function TextField(props: {
     maxLength: props.maxLength,
     disabled: props.disabled,
     onBlur: commit,
-    className: cn("w-full rounded-lg bg-sunken px-2.5 py-1.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50", props.className),
+    className: cn("w-full rounded-lg bg-sunken px-2.5 py-1.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50 shadow-well", props.className),
   };
   return props.multiline ? (
     <textarea {...shared} rows={3} onChange={(e) => setDraft(e.currentTarget.value)} />

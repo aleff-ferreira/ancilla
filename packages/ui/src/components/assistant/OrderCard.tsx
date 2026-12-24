@@ -90,7 +90,7 @@ export function OrderCardView(props: OrderCardProps) {
           onChange={(event) => props.onFallback(event.currentTarget.value)}
           placeholder="No backup network configured"
           autoComplete="off"
-          className="h-8 w-full min-w-0 rounded-lg border border-line bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+          className="h-8 w-full min-w-0 rounded-lg border border-line bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
         />
         <datalist id="order-backup-names">
           {props.choices.filter((choice) => !props.kept.includes(choice.name)).map((choice) => (
@@ -106,7 +106,7 @@ export function OrderCardView(props: OrderCardProps) {
 
       {shown?.manifest ? (
         <>
-          <ul aria-label="What it will do" className="space-y-1.5 rounded-lg border border-line bg-sunken/70 px-3 py-2 text-xs text-fg">
+          <ul aria-label="What it will do" className="space-y-1.5 rounded-lg border border-line bg-sunken/70 px-3 py-2 text-xs text-fg shadow-well">
             {shown.summary.map((line, index) => (
               <li key={index} className="[overflow-wrap:anywhere]">
                 {line}
@@ -118,12 +118,12 @@ export function OrderCardView(props: OrderCardProps) {
             <ul aria-label="What it will run" className="space-y-1">
               {commandLines(shown.manifest).map((line) => (
                 <li key={line} className="[overflow-wrap:anywhere]">
-                  <code className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[11px] text-fg">{line}</code>
+                  <code className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[11px] text-fg shadow-tag">{line}</code>
                 </li>
               ))}
             </ul>
           </div>
-          <dl aria-label="Its limits" className="divide-y divide-line/60 rounded-lg border border-line bg-sunken/70 px-3 py-1 text-xs">
+          <dl aria-label="Its limits" className="grooves rounded-lg border border-line bg-sunken/70 px-3 py-1 text-xs shadow-well">
             {limitLines(shown.manifest).map((line) => (
               <div key={line.label} className="grid grid-cols-[minmax(6rem,auto)_1fr] gap-x-3 py-1.5">
                 <dt className="shrink-0 font-medium text-muted">{line.label}</dt>
@@ -157,7 +157,7 @@ export function OrderCardView(props: OrderCardProps) {
         {noNetwork ? <span className="text-xs text-subtle">Pick at least one network.</span> : null}
       </div>
 
-      <div className="flex flex-wrap items-start justify-between gap-3 border-t border-line pt-3">
+      <div className="flex flex-wrap items-start justify-between gap-3 groove-t pt-3">
         <div className="min-w-[13rem] flex-1">
           <p className="text-sm text-fg">Rehearse only</p>
           <p className="mt-0.5 text-xs text-muted">It does everything except run the commands: each one is written to the audit as &quot;would have run&quot;. Off by default; it can only make the order do less.</p>
@@ -198,7 +198,7 @@ function AddNetwork(props: { disabled: boolean; onAdd(name: string): void }) {
         }}
         placeholder="Add a network by name"
         autoComplete="off"
-        className="h-8 w-full min-w-0 rounded-lg border border-line bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+        className="h-8 w-full min-w-0 rounded-lg border border-line bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
       />
       <Button size="sm" variant="secondary" disabled={props.disabled || name.trim() === ""} onClick={add}>
         Add

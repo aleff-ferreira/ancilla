@@ -4,6 +4,7 @@ export {
   getRenderCapabilities,
   useRenderCapabilities,
   useReducedMotionPreference,
+  hasSoftwareWebGL,
   type RenderCapabilities,
   type RenderTier,
   type SharedWebGPUContext,
@@ -13,6 +14,15 @@ export {
   type GPUCanvasContextLike,
   type GPULike,
 } from "./capabilities.js";
+
+export {
+  EFFECTS_PREFERENCES,
+  getEffectsPreference,
+  isEffectsPreference,
+  setEffectsPreference,
+  subscribeEffectsPreference,
+  type EffectsPreference,
+} from "./effects.js";
 
 export {
   RenderScheduler,
@@ -28,6 +38,7 @@ export {
 export {
   ProceduralCanvas,
   isDarkThemeActive,
+  type ProceduralCanvasControl,
   type ProceduralCanvasFrame,
   type ProceduralCanvasProps,
   type WebGPUCanvasInitContext,
@@ -44,13 +55,21 @@ export {
   type SynapticFaultLineItem,
   type SynapticConduitItem,
   type SynapticNodeItem,
-  type SynapticBridgeItem,
   type SynapticConvergenceSpec,
   type SynapticConduitSpec,
   type CompanionOpticSpec,
   type PointerGazeState,
   type AcousticRibbonPalette,
 } from "./opticalField.js";
+
+export { SynapticField, type SynapticFieldHandle, type SynapticFieldModel, type SynapticFieldProps } from "./SynapticField.js";
+export { SynapticDynamics, type FieldConduit, type FieldPort, type FieldSpike } from "./photon/dynamics.js";
+export { SubstrateField, type SubstrateFieldProps } from "./SubstrateField.js";
+export { LatticeWave, exciteSubstrate, subscribeSubstrate, type Excitation, type SubstrateTone } from "./substrate.js";
+export { photonStage } from "./photon/stage.js";
+export { paintCompanion, prepareCompanion, type CompanionEyeKind, type CompanionFrame, type CompanionPose } from "./photon/companion.js";
+export { paintSigil, type SigilForm, type SigilFrame } from "./photon/sigil.js";
+export { localFrame, type FieldCard } from "./photon/synaptic.js";
 
 export {
   VOICE_SPECTRUM_BANDS,

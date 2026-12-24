@@ -1,11 +1,8 @@
 import { useEffect, useState } from "react";
+import { AcousticString } from "../voice/VoiceVisuals.js";
 import { useApp, useController } from "../../app/context.js";
 import { errorMessage } from "../../client.js";
 import {
-  drawAcousticRibbon2D,
-  getVoiceTelemetry,
-  isDarkThemeActive,
-  ProceduralCanvas,
   useReducedMotionPreference,
   useVoiceTelemetry,
 } from "../../rendering/index.js";
@@ -258,14 +255,14 @@ export function CompanionHud() {
   const hudMood = busy ? "working" : voice.live ? "working" : waitingCount > 0 ? "attention" : "idle";
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-bg text-fg select-none">
+    <div className="flex h-screen w-screen flex-col ancilla-atmosphere overflow-hidden text-fg select-none">
       <header
         data-tauri-drag-region
-        className="ancilla-surface-glass flex shrink-0 items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-line px-3 py-2"
+        className="ancilla-surface-glass flex shrink-0 items-center justify-between gap-2 rounded-none border-x-0 border-t-0 groove-b px-3 py-2"
       >
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
           {profile ? (
-            <div className="relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-full border border-line-strong/85 bg-sunken shadow-[var(--ao-contact)]">
+            <div className="relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-full border border-transparent bg-sunken shadow-well">
               <Avatar spec={profile.character.avatar} name={companionName} mood={hudMood} size={44} stage look />
             </div>
           ) : null}
@@ -276,7 +273,7 @@ export function CompanionHud() {
                 aria-hidden="true"
                 className={`size-1.5 shrink-0 rounded-full ${
                   voice.live
-                    ? "bg-brand shadow-[0_0_6px_color-mix(in_oklch,var(--brand)_65%,transparent)]"
+                    ? "bg-brand shadow-[0_0_6px_color-mix(in_oklab,var(--brand)_65%,transparent)]"
                     : waitingCount > 0
                       ? "bg-warn"
                       : "bg-ok"
@@ -287,23 +284,7 @@ export function CompanionHud() {
               </p>
               {voice.live || audioLive ? (
                 <span data-live="true" className="voice-hud-frame hidden shrink-0 items-center rounded-md px-1 py-0.5 min-[360px]:inline-flex">
-                  <ProceduralCanvas
-                    width={42}
-                    height={12}
-                    prefer2D
-                    active={!reducedMotion}
-                    className="block h-3 w-[42px]"
-                    onDrawCanvas2D={(ctx, frame) => {
-                      const snap = getVoiceTelemetry();
-                      drawAcousticRibbon2D(ctx, snap.bands, snap.micRms, snap.voiceRms, {
-                        width: frame.width,
-                        height: frame.height,
-                        darkTheme: isDarkThemeActive(),
-                        phaseSec: frame.elapsedSec,
-                        reducedMotion: frame.reducedMotion,
-                      });
-                    }}
-                  />
+                  <AcousticString width={42} height={12} active={!reducedMotion} className="h-3 w-[42px]" />
                 </span>
               ) : null}
             </div>
@@ -346,7 +327,7 @@ export function CompanionHud() {
           className="space-y-2"
         >
           <select aria-label="Quick action" value={taskProject} onChange={e => setTaskProject(e.currentTarget.value)}
-            className="h-7 w-full rounded-lg border border-line bg-sunken px-2 text-xs text-fg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus">
+            className="h-7 w-full rounded-lg border border-line bg-sunken px-2 text-xs text-fg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus shadow-well">
             <option value="">Save a general note</option>
             {projects.map(p => <option key={p.cwd} value={p.cwd}>Delegate a task in {p.displayName}</option>)}
           </select>
@@ -356,7 +337,7 @@ export function CompanionHud() {
               value={command}
               onChange={(e) => setCommand(e.currentTarget.value)}
               placeholder={taskProject ? "Describe the task..." : "Write a note to remember..."}
-              className="h-8 min-w-[140px] flex-1 rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+              className="h-8 min-w-[140px] flex-1 rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
             />
             <div className="flex shrink-0 items-center gap-1.5">
               <Button size="xs" variant="secondary" type="button" disabled={busy} onClick={() => void lookAtWindow()} title="Explicitly capture current window title with pre-capture secret redaction">
@@ -368,7 +349,7 @@ export function CompanionHud() {
             </div>
           </div>
           {shutterActive || windowContext ? (
-            <div role="status" aria-live="polite" className="flex items-center justify-between gap-2 rounded-lg border border-line bg-sunken/90 px-2.5 py-1.5 text-[11px] shadow-[var(--rim-top)]">
+            <div role="status" aria-live="polite" className="flex items-center justify-between gap-2 rounded-lg border border-transparent bg-sunken/90 px-2.5 py-1.5 text-[11px] shadow-well">
               <span className="truncate text-fg">
                 {shutterActive
                   ? "Shutter active: reading focused window metadata..."

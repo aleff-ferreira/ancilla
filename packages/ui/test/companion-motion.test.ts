@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { drawAcousticRibbon2D } from "../src/rendering/index.js";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -85,19 +86,25 @@ describe("M2 companion stage, optical surfaces, and motion language", () => {
     assert.match(reducedSection, /\.pop,[\s\S]*?\.toast-in,[\s\S]*?\.enter-up,[\s\S]*?animation:\s*none;/);
   });
 
-  it("VoicePanel.tsx and CallDock.tsx render real 8-band spectrum bars coupled to voice telemetry", () => {
-    for (const relPath of [
-      "packages/ui/src/components/voice/VoicePanel.tsx",
-      "packages/ui/src/components/voice/CallDock.tsx",
-    ]) {
+  it("shows the voice only from telemetry: bands as rods and a string that is flat and asleep in silence", () => {
+    const visuals = readRepoFile("packages/ui/src/components/voice/VoiceVisuals.tsx");
+    for (const wanted of [/VOICE_SPECTRUM_BANDS/, /useVoiceTelemetry/, /data-voice-spectrum="8"/, /voice-spectrum-bar/, /telemetry\.active\s*\?/, /subscribeVoiceTelemetry/, /return drawAcousticRibbon2D\(/]) assert.match(visuals, wanted);
+    for (const relPath of ["packages/ui/src/components/voice/VoicePanel.tsx", "packages/ui/src/components/voice/CallDock.tsx"]) {
       const src = readRepoFile(relPath);
-      assert.match(src, /VOICE_SPECTRUM_BANDS/);
-      assert.match(src, /useVoiceTelemetry/);
-      assert.match(src, /data-voice-spectrum="8"/);
-      assert.match(src, /voice-spectrum-bar/);
+      assert.match(src, /<VoiceSpectrumBars/);
+      assert.match(src, /<AcousticString/);
       assert.match(src, /voice-hud-frame/);
-      assert.match(src, /telemetry\.active\s*\?/);
     }
+
+    const drawn: [string, number, number][] = [];
+    const ctx = new Proxy({}, { get: (_, name) => (name === "lineTo" || name === "moveTo" ? (x: number, y: number) => drawn.push([String(name), x, y]) : () => {}), set: () => true }) as unknown as CanvasRenderingContext2D;
+    const frame = { width: 120, height: 20, phaseSec: 2.4 };
+    assert.equal(drawAcousticRibbon2D(ctx, new Float32Array(8), 0, 0, frame), false, "silence asks for no more frames");
+    assert.deepEqual(drawn, [["moveTo", 0, 10], ["lineTo", 120, 10]], "and is a straight line whatever the clock says");
+    drawn.length = 0;
+    assert.equal(drawAcousticRibbon2D(ctx, [0.6, 0.4, 0.2, 0.1, 0, 0, 0, 0], 0, 0.5, frame), true);
+    assert.ok(drawn.every(([, , y]) => y >= 0 && y <= 20), "a loud voice stays inside its frame");
+    assert.ok(drawn.some(([, , y]) => Math.abs(y - 10) > 2), "and is seen to move the string");
   });
 
   it("uses only valid CSS tokens and avoids banned surface class names across M2 UI files", () => {

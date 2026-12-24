@@ -1,5 +1,6 @@
 import { useEffect, useRef, type RefObject } from "react";
 import { useReducedMotionPreference } from "./capabilities.js";
+import { controlPoints, pointAt, sampleConduit } from "./photon/dynamics.js";
 import { renderScheduler } from "./scheduler.js";
 import { hueToSigilPalette, oklchToCss, type SdfMood } from "./shaders.js";
 
@@ -19,38 +20,53 @@ export interface SynapticFaultLineItem {
 }
 
 export interface SynapticConduitItem {
+  /** Names the conduit across updates, so it keeps its light when the layout moves. */
+  readonly id?: string;
   readonly from: SynapticPoint;
   readonly to: SynapticPoint;
   readonly c1?: SynapticPoint;
   readonly c2?: SynapticPoint;
+  /** Which way it leaves its card: "x" sideways (the default), "y" downwards. */
+  readonly axis?: "x" | "y";
+  /** Runs along a shared lane at this height between its ends, for a conduit that passes whole columns by. */
+  readonly lane?: number;
   readonly tone?: ConduitTone;
+  /** The colour at the source end, where it differs from the far end (brand by default). */
+  readonly sourceTone?: ConduitTone;
   readonly kind?: SynapticEdgeKind;
+  /** The ports a spike charges when it arrives at either end. */
+  readonly fromPort?: string;
+  readonly toPort?: string;
+  /** How open it is at rest, 0..1, when its tone does not say. */
+  readonly level?: number;
+  /** For a verification: 1 the claim held, 0 it was contradicted, 0.5 not known yet. */
+  readonly phase?: number;
   readonly active?: boolean;
   readonly abortedStale?: boolean;
   readonly bidirectional?: boolean;
   readonly weight?: number; // 0.5 .. 2.0
   readonly phaseOffset?: number;
   readonly gateAt?: number; // 0..1 parametric position of transistor gate diamond
-  readonly pulseTrigger?: number; // optional burst intensity 0..1 driven by real toolCalls/token updates
-  readonly burstEnergy?: number; // optional discrete delta burst 0..1
+  /** Light left by a recent runtime event, 0..1: it brightens the conduit and moves nothing. */
+  readonly burstEnergy?: number;
+  /** Spikes in flight: how far along each is (0..1 from the source), how strong, and whether it runs back. */
+  readonly spikes?: readonly { readonly t: number; readonly energy: number; readonly reverse?: boolean }[];
+  /** How much of it has grown, 0..1 from the source. */
+  readonly grown?: number;
 }
 
 export interface SynapticNodeItem {
+  readonly id?: string;
   readonly x: number;
   readonly y: number;
   readonly r?: number;
   readonly tone?: ConduitTone;
   readonly active?: boolean;
   readonly halo?: boolean;
-}
-
-export interface SynapticBridgeItem {
-  readonly x1: number;
-  readonly y1: number;
-  readonly x2: number;
-  readonly y2: number;
-  readonly active?: boolean;
-  readonly tone?: ConduitTone;
+  /** A small port on a specialist, drawn a little under the two cores' own. */
+  readonly quiet?: boolean;
+  /** Light still held from a spike that arrived, 0..1. */
+  readonly charge?: number;
 }
 
 export interface SynapticConvergenceSpec {
@@ -72,7 +88,6 @@ export interface SynapticConduitSpec {
   readonly timeSec: number;
   readonly conduits: readonly SynapticConduitItem[];
   readonly nodes?: readonly SynapticNodeItem[];
-  readonly bridges?: readonly SynapticBridgeItem[];
   readonly faultLines?: readonly SynapticFaultLineItem[];
   readonly harborAlert?: boolean;
   readonly convergence?: SynapticConvergenceSpec | null;
@@ -80,6 +95,10 @@ export interface SynapticConduitSpec {
   readonly reducedMotion?: boolean;
   readonly showGrid?: boolean;
   readonly quality?: "high" | "medium" | "low";
+  /** Cards the field passes behind, css px. */
+  readonly cards?: readonly { readonly x: number; readonly y: number; readonly w: number; readonly h: number; readonly r?: number }[];
+  /** Where the field's own zero sits in the canvas. */
+  readonly origin?: SynapticPoint;
 }
 
 function clamp01(v: number): number {
@@ -129,27 +148,10 @@ function cubicPoint(
   };
 }
 
-function resolveControlPoints(c: SynapticConduitItem): [SynapticPoint, SynapticPoint] {
-  if (c.c1 && c.c2) return [c.c1, c.c2];
-  const mx = (c.from.x + c.to.x) * 0.5;
-  const my = (c.from.y + c.to.y) * 0.5;
-  const dx = Math.abs(c.to.x - c.from.x);
-  const dy = Math.abs(c.to.y - c.from.y);
-  if (dx >= dy) {
-    return [
-      c.c1 ?? { x: mx, y: c.from.y },
-      c.c2 ?? { x: mx, y: c.to.y },
-    ];
-  }
-  return [
-    c.c1 ?? { x: c.from.x, y: my },
-    c.c2 ?? { x: c.to.x, y: my },
-  ];
-}
-
 /**
- * Renders anti-aliased Bezier synaptic conduits, micro-transistor gate diamonds, Fresnel node halos,
- * phase-locked action-potential packets, and convergence crest arcs on Canvas2D without SVG blur filters.
+ * The synaptic field on Canvas2D: what is drawn where WebGL is missing or emulated, and in the same language as the GPU
+ * version (glass sheath, guided core, gates, ports). A packet is drawn only for a spike it is given, so a conduit that is
+ * merely open is lit and still.
  */
 export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: SynapticConduitSpec): void {
   const { width, height, timeSec, conduits } = state;
@@ -161,6 +163,15 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
 
   ctx.save();
   ctx.clearRect(0, 0, width, height);
+  if (state.origin) ctx.translate(state.origin.x, state.origin.y);
+  const cards = state.cards ?? [];
+  if (cards.length > 0 && typeof ctx.clip === "function") {
+    // Everything but the cards: the field runs behind them.
+    ctx.beginPath();
+    ctx.rect(-(state.origin?.x ?? 0), -(state.origin?.y ?? 0), width, height);
+    for (const card of cards) ctx.rect(card.x + 1, card.y + 1, Math.max(0, card.w - 2), Math.max(0, card.h - 2));
+    ctx.clip("evenodd");
+  }
 
   if (state.showGrid) {
     const step = 18;
@@ -172,56 +183,51 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
     }
   }
 
-  // Cross-family verification bridges
-  if (state.bridges) {
-    for (const bridge of state.bridges) {
-      const rgb = toneRgb(bridge.tone ?? "ok", dark);
-      ctx.save();
-      ctx.strokeStyle = rgba(rgb, bridge.active ? 0.58 : 0.28);
-      ctx.lineWidth = 1.25;
-      ctx.setLineDash([2.5, 3]);
-      if (bridge.active && !reduced) {
-        ctx.lineDashOffset = -timeSec * 14;
-      }
-      ctx.beginPath();
-      ctx.moveTo(bridge.x1, bridge.y1);
-      ctx.lineTo(bridge.x2, bridge.y2);
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      const mx = (bridge.x1 + bridge.x2) * 0.5;
-      const my = (bridge.y1 + bridge.y2) * 0.5;
-      ctx.fillStyle = rgba(rgb, bridge.active ? 0.9 : 0.45);
-      ctx.beginPath();
-      ctx.arc(mx, my, bridge.active ? 2 : 1.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    }
-  }
-
   // Primary synaptic conduits
   for (let i = 0; i < conduits.length; i++) {
     const conduit = conduits[i]!;
-    const [c1, c2] = resolveControlPoints(conduit);
+    const [c1, c2] = controlPoints(conduit);
+    const sampled = conduit.lane === undefined ? null : sampleConduit(conduit);
+    const at = (t: number): SynapticPoint => (sampled ? pointAt(sampled, t) : cubicPoint(conduit.from, c1, c2, conduit.to, t));
     const aborted = Boolean(conduit.abortedStale);
     const kind = conduit.kind ?? "data";
     const tone = aborted ? "warn" : (conduit.tone ?? "cyber");
     const rgb = toneRgb(tone, dark);
     const active = Boolean(conduit.active) && !aborted;
     const weight = conduit.weight ?? 1;
-
-    // Soft under-trace (zero blur filter cost)
-    if ((quality !== "low" || active) && !aborted) {
-      ctx.strokeStyle = rgba(rgb, active ? (dark ? 0.2 : 0.16) : 0.07);
-      ctx.lineWidth = (active ? 4.4 : 2.8) * weight;
-      ctx.lineCap = "round";
+    const lift = clamp01(conduit.burstEnergy ?? 0);
+    const grown = clamp01(conduit.grown ?? 1);
+    const settled = tone === "ok" || tone === "brand";
+    const trace = () => {
       ctx.beginPath();
       ctx.moveTo(conduit.from.x, conduit.from.y);
-      ctx.bezierCurveTo(c1.x, c1.y, c2.x, c2.y, conduit.to.x, conduit.to.y);
+      if (grown >= 0.999 && !sampled) {
+        ctx.bezierCurveTo(c1.x, c1.y, c2.x, c2.y, conduit.to.x, conduit.to.y);
+        return;
+      }
+      const steps = sampled ? 48 : 20;
+      for (let k = 1; k <= steps; k++) {
+        const p = at((grown * k) / steps);
+        ctx.lineTo(p.x, p.y);
+      }
+    };
+
+    // The glass sheath, and a haze round it only while it carries work
+    if (!aborted) {
+      ctx.lineCap = "round";
+      if (active && quality !== "low") {
+        ctx.strokeStyle = rgba(rgb, (dark ? 0.09 : 0.08) + lift * 0.07);
+        ctx.lineWidth = 9 * weight;
+        trace();
+        ctx.stroke();
+      }
+      ctx.strokeStyle = rgba(rgb, active ? 0.24 : 0.15);
+      ctx.lineWidth = 4 * weight;
+      trace();
       ctx.stroke();
     }
 
-    // Core conductive axon (with semantic edge-kind cadence)
+    // The core, with the dash of its edge kind
     ctx.save();
     if (aborted) {
       ctx.setLineDash([4, 3]);
@@ -233,64 +239,58 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
         ctx.setLineDash([3, 2]);
       }
       const grad = ctx.createLinearGradient(conduit.from.x, conduit.from.y, conduit.to.x, conduit.to.y);
-      const brandRgb = toneRgb("brand", dark);
-      grad.addColorStop(0, rgba(brandRgb, active ? 0.78 : 0.32));
-      grad.addColorStop(0.5, rgba(rgb, active ? 0.88 : 0.38));
-      grad.addColorStop(1, rgba(rgb, active ? 0.92 : 0.34));
+      const brandRgb = toneRgb(conduit.sourceTone ?? "brand", dark);
+      const near = (active ? 0.7 : settled ? 0.42 : 0.28) + lift * 0.25;
+      const far = (active ? 0.86 : settled ? 0.5 : 0.32) + lift * 0.14;
+      grad.addColorStop(0, rgba(brandRgb, near));
+      grad.addColorStop(0.5, rgba(rgb, (near + far) / 2));
+      grad.addColorStop(1, rgba(rgb, far));
       ctx.strokeStyle = grad;
     }
-    ctx.lineWidth = (active ? 1.55 : 1.1) * weight;
+    ctx.lineWidth = (active ? 1.35 : 1.05) * weight;
     ctx.lineCap = "round";
-    ctx.beginPath();
-    ctx.moveTo(conduit.from.x, conduit.from.y);
-    ctx.bezierCurveTo(c1.x, c1.y, c2.x, c2.y, conduit.to.x, conduit.to.y);
+    trace();
     ctx.stroke();
     ctx.restore();
 
     // Secondary verification/repair/debate edge-kind signature (zero noise)
-    if (!aborted && (kind === "verify" || kind === "repair" || kind === "debate")) {
-      const mid = cubicPoint(conduit.from, c1, c2, conduit.to, 0.5);
-      const prev = cubicPoint(conduit.from, c1, c2, conduit.to, 0.45);
-      const dx = mid.x - prev.x;
-      const dy = mid.y - prev.y;
-      const angle = Math.atan2(dy, dx);
+    if (!aborted && grown > 0.6 && (kind === "verify" || kind === "repair" || kind === "debate")) {
+      const mid = at(0.5);
+      const prev = at(0.45);
+      const angle = Math.atan2(mid.y - prev.y, mid.x - prev.x);
       ctx.save();
       ctx.translate(mid.x, mid.y);
       ctx.rotate(angle);
       ctx.strokeStyle = rgba(rgb, active ? 0.85 : 0.48);
       ctx.lineWidth = 1.15;
+      ctx.beginPath();
       if (kind === "verify") {
         // Double cross-check bars perpendicular to verification beam
-        ctx.beginPath();
         ctx.moveTo(-2.2, -3.2);
         ctx.lineTo(-2.2, 3.2);
         ctx.moveTo(2.2, -3.2);
         ctx.lineTo(2.2, 3.2);
-        ctx.stroke();
       } else if (kind === "repair") {
         // Mend chevron
-        ctx.beginPath();
         ctx.moveTo(-3, -2.8);
         ctx.lineTo(1.5, 0);
         ctx.lineTo(-3, 2.8);
-        ctx.stroke();
       } else {
         // Opposing phase chevrons for debate
-        ctx.beginPath();
         ctx.moveTo(-2.5, -2.6);
         ctx.lineTo(-0.5, 0);
         ctx.lineTo(-2.5, 2.6);
         ctx.moveTo(2.5, -2.6);
         ctx.lineTo(0.5, 0);
         ctx.lineTo(2.5, 2.6);
-        ctx.stroke();
       }
+      ctx.stroke();
       ctx.restore();
     }
 
     // Distinct amber/slate slashed stall marker for abortedStale dispatches
     if (aborted) {
-      const sp = cubicPoint(conduit.from, c1, c2, conduit.to, 0.5);
+      const sp = at(0.5);
       ctx.save();
       ctx.translate(sp.x, sp.y);
       ctx.fillStyle = dark ? "#0f1716" : "#ffffff";
@@ -307,10 +307,10 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
       ctx.restore();
     }
 
-    // Micro-transistor switching gate diamond
-    if (conduit.gateAt !== undefined && !aborted) {
-      const gp = cubicPoint(conduit.from, c1, c2, conduit.to, clamp01(conduit.gateAt));
-      const r = active ? 2.8 : 2.2;
+    // Micro-transistor switching gate diamond: its channel is open while the conduit carries work
+    if (conduit.gateAt !== undefined && !aborted && grown > conduit.gateAt) {
+      const gp = at(clamp01(conduit.gateAt));
+      const r = 2.5;
       ctx.save();
       ctx.translate(gp.x, gp.y);
       ctx.rotate(Math.PI / 4);
@@ -321,58 +321,44 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
       ctx.rect(-r, -r, r * 2, r * 2);
       ctx.fill();
       ctx.stroke();
-      ctx.restore();
-
       if (active) {
-        const pulse = reduced ? 0.85 : 0.65 + 0.35 * Math.sin(timeSec * 3.2 + (conduit.phaseOffset ?? i * 0.4));
-        ctx.fillStyle = dark ? rgba([255, 255, 255], pulse) : rgba(rgb, pulse);
-        ctx.beginPath();
-        ctx.arc(gp.x, gp.y, 1.15, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.fillStyle = rgba(rgb, 0.7 + lift * 0.3);
+        ctx.fillRect(-1.1, -1.1, 2.2, 2.2);
       }
+      ctx.restore();
     }
 
-    // Phase-locked neural/photon packet pulses (strictly only when active, non-stale & motion allowed)
-    if (active && !reduced) {
-      const phase = conduit.phaseOffset ?? i * 0.27;
-      const burst = Math.max(clamp01(conduit.pulseTrigger ?? 0), clamp01(conduit.burstEnergy ?? 0));
-      const speed = 0.56 + burst * 0.35;
-      const t = (timeSec * speed + phase) % 1;
-      const pt = cubicPoint(conduit.from, c1, c2, conduit.to, t);
-      const wakeT = Math.max(0, t - (0.08 + burst * 0.04));
-      const wakePt = cubicPoint(conduit.from, c1, c2, conduit.to, wakeT);
-
-      const envelope = Math.sin(Math.min(1, t / 0.14) * (Math.PI / 2)) * Math.sin(Math.min(1, (1 - t) / 0.14) * (Math.PI / 2));
-
-      // Tapered wake
-      const wakeGrad = ctx.createLinearGradient(wakePt.x, wakePt.y, pt.x, pt.y);
-      wakeGrad.addColorStop(0, rgba(rgb, 0));
-      wakeGrad.addColorStop(1, rgba(rgb, (0.68 + burst * 0.22) * envelope));
-      ctx.strokeStyle = wakeGrad;
-      ctx.lineWidth = (2.3 + burst * 0.8) * weight;
-      ctx.lineCap = "round";
-      ctx.beginPath();
-      ctx.moveTo(wakePt.x, wakePt.y);
-      ctx.lineTo(pt.x, pt.y);
-      ctx.stroke();
-
-      // Photon core
-      const haloR = 5.2 + burst * 3.0;
-      const glowGrad = ctx.createRadialGradient(pt.x, pt.y, 0.4, pt.x, pt.y, haloR);
-      glowGrad.addColorStop(0, rgba([255, 255, 255], 0.95 * envelope));
-      glowGrad.addColorStop(0.42, rgba(rgb, 0.65 * envelope));
-      glowGrad.addColorStop(1, rgba(rgb, 0));
-      ctx.fillStyle = glowGrad;
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, haloR, 0, Math.PI * 2);
-      ctx.fill();
-
-      if (conduit.bidirectional || kind === "debate") {
-        const revT = 1 - ((timeSec * 0.42 + phase + 0.5) % 1);
-        const revPt = cubicPoint(conduit.from, c1, c2, conduit.to, revT);
-        ctx.fillStyle = rgba(rgb, 0.75);
+    // Spikes: a hot crest with a wake that thins out behind it. Reduced motion holds the field still and draws none.
+    if (!reduced && !aborted && conduit.spikes) {
+      for (const spike of conduit.spikes) {
+        const head = spike.reverse ? 1 - spike.t : spike.t;
+        const wake = 0.3;
+        const steps = 9;
+        ctx.lineCap = "round";
+        for (let k = steps; k >= 1; k--) {
+          const a = spike.reverse ? head + (wake * k) / steps : head - (wake * k) / steps;
+          const b = spike.reverse ? head + (wake * (k - 1)) / steps : head - (wake * (k - 1)) / steps;
+          if (Math.min(a, b) < 0 || Math.max(a, b) > 1) continue;
+          const pa = at(a);
+          const pb = at(b);
+          const f = 1 - k / (steps + 1);
+          ctx.strokeStyle = rgba(rgb, 0.85 * f * f * Math.min(1, spike.energy));
+          ctx.lineWidth = (1.2 + 1.3 * f) * weight;
+          ctx.beginPath();
+          ctx.moveTo(pa.x, pa.y);
+          ctx.lineTo(pb.x, pb.y);
+          ctx.stroke();
+        }
+        if (head < 0 || head > 1) continue;
+        const pt = at(head);
+        const haloR = 4.2 + Math.min(1.4, spike.energy) * 2.4;
+        const glow = ctx.createRadialGradient(pt.x, pt.y, 0.3, pt.x, pt.y, haloR);
+        glow.addColorStop(0, dark ? "rgba(255, 255, 255, 0.95)" : rgba(rgb, 1));
+        glow.addColorStop(0.34, rgba(rgb, 0.6 * Math.min(1, spike.energy)));
+        glow.addColorStop(1, rgba(rgb, 0));
+        ctx.fillStyle = glow;
         ctx.beginPath();
-        ctx.arc(revPt.x, revPt.y, 1.4, 0, Math.PI * 2);
+        ctx.arc(pt.x, pt.y, haloR, 0, Math.PI * 2);
         ctx.fill();
       }
     }
@@ -403,9 +389,6 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
       ctx.strokeStyle = rgba(flRgb, isFalsified ? 0.82 : 0.68);
       ctx.lineWidth = isFalsified ? 1.5 : 1.25;
       ctx.setLineDash(isFalsified ? [4, 2.5] : [3, 3]);
-      if (!reduced) {
-        ctx.lineDashOffset = -timeSec * 10;
-      }
       ctx.beginPath();
       ctx.moveTo(fl.from.x, fl.from.y);
       ctx.quadraticCurveTo(ctrl.x, ctrl.y, fl.to.x, fl.to.y);
@@ -433,12 +416,12 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
       const r = node.r ?? 4;
       const rgb = toneRgb(node.tone ?? "cyber", dark);
       const active = node.active ?? false;
-      const breathe = active && !reduced ? 0.8 + 0.2 * Math.sin(timeSec * 2.8 + i * 0.6) : 1;
+      const charge = clamp01(node.charge ?? 0);
 
       if (node.halo !== false) {
-        const haloR = r * (active ? 3.2 : 2.1);
+        const haloR = r * ((active ? 2.6 : 2) + charge * 1.6);
         const grad = ctx.createRadialGradient(node.x, node.y, r * 0.3, node.x, node.y, haloR);
-        grad.addColorStop(0, rgba(rgb, (active ? 0.38 : 0.14) * breathe));
+        grad.addColorStop(0, rgba(rgb, (active ? 0.3 : 0.12) + charge * 0.4));
         grad.addColorStop(1, rgba(rgb, 0));
         ctx.fillStyle = grad;
         ctx.beginPath();
@@ -446,7 +429,7 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
         ctx.fill();
       }
 
-      ctx.fillStyle = active ? rgba([255, 255, 255], 0.92) : rgba(rgb, 0.55);
+      ctx.fillStyle = active ? (dark ? "rgba(255, 255, 255, 0.92)" : rgba(rgb, 0.92)) : rgba(rgb, 0.55);
       ctx.strokeStyle = rgba(rgb, active ? 0.95 : 0.6);
       ctx.lineWidth = 1.25;
       ctx.beginPath();
@@ -936,9 +919,14 @@ export interface AcousticRibbonPalette {
   readonly reducedMotion?: boolean;
 }
 
+const RIBBON_MODES = 8;
+const ribbonAmps = new Float32Array(RIBBON_MODES);
+
 /**
- * Draws a crisp 24-band interpolated acoustic resonance ribbon driven strictly by live mic & voice FFT/RMS energy.
- * Renders a calm hairline baseline when silent (`0` fabricated waves).
+ * The voice as a string held at both ends. Each of the eight bands drives one of its modes, the low ones long and slow,
+ * the high ones short and quick, so a vowel and a consonant bend it differently. What is drawn is what an eye would see
+ * of a moving string: its last few positions, and the room it swings through. With nobody speaking it is a still line;
+ * no movement is made up. Returns whether it is moving.
  */
 export function drawAcousticRibbon2D(
   ctx: CanvasRenderingContext2D,
@@ -946,125 +934,114 @@ export function drawAcousticRibbon2D(
   micRms: number,
   voiceRms: number,
   palette: AcousticRibbonPalette,
-): void {
+): boolean {
   const { width, height } = palette;
-  if (width <= 0 || height <= 0) return;
-
+  if (width <= 0 || height <= 0) return false;
   const dark = palette.darkTheme ?? true;
   const mic = clamp01(micRms);
   const voice = clamp01(voiceRms);
-  const midY = height * 0.5;
+  const middle = height * 0.5;
 
-  let bandPeak = 0;
-  const nIn = bands.length;
-  for (let i = 0; i < nIn; i++) {
-    const v = clamp01(bands[i] ?? 0);
-    if (v > bandPeak) bandPeak = v;
+  let peak = 0;
+  let sum = 0;
+  for (let k = 0; k < RIBBON_MODES; k += 1) {
+    const at = bands.length > 1 ? (k / (RIBBON_MODES - 1)) * (bands.length - 1) : 0;
+    const i = Math.floor(at);
+    const low = clamp01(bands[i] ?? 0);
+    const level = low + (clamp01(bands[Math.min(bands.length - 1, i + 1)] ?? low) - low) * (at - i);
+    peak = Math.max(peak, level);
+    const amp = level / (1 + 0.24 * k);
+    ribbonAmps[k] = amp;
+    sum += amp;
   }
-
-  const totalEnergy = Math.max(mic, voice, bandPeak);
-  const baseLine = palette.baselineColor ?? (dark ? "rgba(255, 255, 255, 0.14)" : "rgba(0, 0, 0, 0.14)");
+  const energy = Math.max(mic, voice, peak);
 
   ctx.save();
   ctx.clearRect(0, 0, width, height);
-
-  // When silent, render only the calm precision hairline baseline (strictly 0 fabricated activity)
-  if (totalEnergy <= 0.004) {
-    ctx.strokeStyle = baseLine;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  if (energy <= 0.004) {
+    ctx.strokeStyle = palette.baselineColor ?? (dark ? "rgba(255, 255, 255, 0.16)" : "rgba(0, 0, 0, 0.15)");
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(0, midY);
-    ctx.lineTo(width, midY);
+    ctx.moveTo(0, middle);
+    ctx.lineTo(width, middle);
     ctx.stroke();
     ctx.restore();
-    return;
+    return false;
+  }
+  if (sum <= 0) {
+    // Loudness without a spectrum moves the first mode alone.
+    ribbonAmps[0] = energy;
+    sum = energy;
   }
 
-  const bins = 24;
-  const samples = new Float32Array(bins);
-  for (let i = 0; i < bins; i++) {
-    const u = i / (bins - 1);
-    const windowWeight = Math.sin(Math.PI * u); // smooth taper at edges
-    let energy = totalEnergy * 0.45;
-    if (nIn > 0) {
-      const fIdx = u * (nIn - 1);
-      const i0 = Math.floor(fIdx);
-      const i1 = Math.min(nIn - 1, i0 + 1);
-      const frac = fIdx - i0;
-      const b0 = clamp01(bands[i0] ?? 0);
-      const b1 = clamp01(bands[i1] ?? 0);
-      const interp = b0 + (b1 - b0) * frac;
-      energy = Math.max(interp, totalEnergy * 0.25);
+  const speaking = voice >= mic;
+  // One color for each speaker, the same as the lamp and the rods beside it: the assistant's accent, the person's brand.
+  const ink = speaking ? (palette.voiceColor ?? (dark ? "rgb(122, 178, 250)" : "rgb(0, 88, 196)")) : (palette.micColor ?? (dark ? "rgb(52, 211, 153)" : "rgb(10, 128, 92)"));
+  // Quiet speech should still be seen to move, and a shout should not leave the frame.
+  const swing = (height * 0.46 * Math.min(1, 0.22 + 0.95 * Math.sqrt(energy))) / Math.max(sum * 0.62, 0.05);
+  const still = Boolean(palette.reducedMotion);
+  const time = still ? 0 : (palette.phaseSec ?? 0);
+  const points = Math.max(20, Math.round(width / 2.5));
+
+  const trace = (at: number) => {
+    ctx.beginPath();
+    for (let i = 0; i <= points; i += 1) {
+      const u = i / points;
+      let y = 0;
+      for (let k = 0; k < RIBBON_MODES; k += 1) {
+        const amp = ribbonAmps[k] as number;
+        if (amp > 0.002) y += amp * Math.sin((k + 1) * Math.PI * u) * Math.cos(2 * Math.PI * (1.7 + 1.1 * k) * at + k * 1.9);
+      }
+      const limit = height * 0.47;
+      const place = middle - limit * Math.tanh((y * swing) / limit);
+      if (i === 0) ctx.moveTo(0, place);
+      else ctx.lineTo(u * width, place);
     }
-    const harmonic = palette.reducedMotion ? 1 : 0.88 + 0.12 * Math.sin((palette.phaseSec ?? 0) * 5.2 + i * 0.55);
-    samples[i] = Math.min(1, energy * harmonic) * windowWeight;
-  }
+  };
 
-  const maxAmp = Math.max(2, height * 0.42);
-  const voiceDominant = voice >= mic;
-  const primaryColor = voiceDominant
-    ? (palette.voiceColor ?? (dark ? "rgba(52, 211, 153, 0.92)" : "rgba(16, 152, 110, 0.92)"))
-    : (palette.micColor ?? (dark ? "rgba(56, 206, 232, 0.92)" : "rgba(14, 148, 178, 0.92)"));
-  const fillGrad = ctx.createLinearGradient(0, midY - maxAmp, 0, midY + maxAmp);
-  if (voiceDominant) {
-    fillGrad.addColorStop(0, dark ? "rgba(52, 211, 153, 0.34)" : "rgba(16, 152, 110, 0.28)");
-    fillGrad.addColorStop(0.5, dark ? "rgba(56, 206, 232, 0.16)" : "rgba(14, 148, 178, 0.14)");
-    fillGrad.addColorStop(1, dark ? "rgba(52, 211, 153, 0.34)" : "rgba(16, 152, 110, 0.28)");
-  } else {
-    fillGrad.addColorStop(0, dark ? "rgba(56, 206, 232, 0.36)" : "rgba(14, 148, 178, 0.30)");
-    fillGrad.addColorStop(0.5, dark ? "rgba(52, 211, 153, 0.14)" : "rgba(16, 152, 110, 0.12)");
-    fillGrad.addColorStop(1, dark ? "rgba(56, 206, 232, 0.36)" : "rgba(14, 148, 178, 0.30)");
-  }
-
-  // Bilateral symmetric acoustic ribbon body
-  const stepX = width / (bins - 1);
+  // The room it swings through.
+  ctx.fillStyle = ink;
+  ctx.globalAlpha = dark ? 0.13 : 0.09;
   ctx.beginPath();
-  ctx.moveTo(0, midY);
-  for (let i = 0; i < bins; i++) {
-    const x = i * stepX;
-    const y = midY - samples[i]! * maxAmp;
-    if (i === 0) ctx.lineTo(x, y);
-    else {
-      const px = (i - 1) * stepX;
-      const py = midY - samples[i - 1]! * maxAmp;
-      const cx = (px + x) * 0.5;
-      ctx.quadraticCurveTo(px, py, cx, (py + y) * 0.5);
-    }
-  }
-  ctx.lineTo(width, midY);
-  for (let i = bins - 1; i >= 0; i--) {
-    const x = i * stepX;
-    const y = midY + samples[i]! * maxAmp * 0.85;
-    if (i === bins - 1) ctx.lineTo(x, y);
-    else {
-      const nx = (i + 1) * stepX;
-      const ny = midY + samples[i + 1]! * maxAmp * 0.85;
-      const cx = (nx + x) * 0.5;
-      ctx.quadraticCurveTo(nx, ny, cx, (ny + y) * 0.5);
+  for (const side of [1, -1]) {
+    for (let n = 0; n <= points; n += 1) {
+      const i = side > 0 ? n : points - n;
+      const u = i / points;
+      let power = 0;
+      for (let k = 0; k < RIBBON_MODES; k += 1) power += ((ribbonAmps[k] as number) * Math.sin((k + 1) * Math.PI * u)) ** 2;
+      const reach = height * 0.47 * Math.tanh((Math.sqrt(power) * swing * 1.15) / (height * 0.47));
+      const x = u * width;
+      if (side > 0 && n === 0) ctx.moveTo(x, middle - reach);
+      else ctx.lineTo(x, middle - side * reach);
     }
   }
   ctx.closePath();
-  ctx.fillStyle = fillGrad;
   ctx.fill();
 
-  // Crisp upper resonance crest
-  ctx.strokeStyle = primaryColor;
-  ctx.lineWidth = 1.35;
-  ctx.lineCap = "round";
-  ctx.beginPath();
-  for (let i = 0; i < bins; i++) {
-    const x = i * stepX;
-    const y = midY - samples[i]! * maxAmp;
-    if (i === 0) ctx.moveTo(x, y);
-    else {
-      const px = (i - 1) * stepX;
-      const py = midY - samples[i - 1]! * maxAmp;
-      const cx = (px + x) * 0.5;
-      ctx.quadraticCurveTo(px, py, cx, (py + y) * 0.5);
+  ctx.strokeStyle = ink;
+  if (!still) {
+    ctx.lineWidth = 1;
+    for (let past = 3; past >= 1; past -= 1) {
+      ctx.globalAlpha = 0.34 / past;
+      trace(time - past * 0.012);
+      ctx.stroke();
     }
   }
-  ctx.lineTo(width, midY);
+  trace(time);
+  ctx.globalAlpha = dark ? 0.2 : 0.12;
+  ctx.lineWidth = 3.6;
   ctx.stroke();
-
+  ctx.globalAlpha = 0.95;
+  ctx.lineWidth = 1.3;
+  ctx.stroke();
+  if (dark) {
+    ctx.strokeStyle = speaking ? "rgb(236, 245, 255)" : "rgb(235, 255, 248)";
+    ctx.globalAlpha = 0.55 * Math.min(1, energy * 2);
+    ctx.lineWidth = 0.6;
+    ctx.stroke();
+  }
   ctx.restore();
+  return true;
 }

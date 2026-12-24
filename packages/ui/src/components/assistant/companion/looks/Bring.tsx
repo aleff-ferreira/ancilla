@@ -35,7 +35,7 @@ function NumberBox(props: { label: string; value: number; min: number; max: numb
         step={props.step ?? 1}
         value={props.value}
         onChange={(e) => props.onChange(clampInt(e.currentTarget.value, props.min, props.max, props.value))}
-        className="h-7 w-16 rounded-md bg-raised px-2 text-sm text-fg shadow-[0_0_0_1px_var(--border)] outline-none focus-visible:ring-2 focus-visible:ring-focus"
+        className="h-7 w-16 rounded-md bg-raised px-2 text-sm text-fg shadow-plate outline-none focus-visible:ring-2 focus-visible:ring-focus"
       />
     </label>
   );
@@ -274,7 +274,7 @@ export function BringTab(props: { draft: Draft; name: string; onWear: (patch: Pa
                 </div>
                 <ul className="space-y-1.5">
                   {plan.map((p, r) => (
-                    <li key={r} className="flex flex-wrap items-center gap-2 rounded-lg bg-sunken px-2.5 py-1.5 shadow-[0_0_0_1px_var(--border)]">
+                    <li key={r} className="flex flex-wrap items-center gap-2 rounded-lg bg-sunken px-2.5 py-1.5 shadow-well">
                       <span className="w-12 text-xs text-muted">Row {r + 1}</span>
                       {p.frames === 0 ? (
                         <span className="text-xs text-subtle">Nothing is drawn in this row.</span>
@@ -287,7 +287,7 @@ export function BringTab(props: { draft: Draft; name: string; onWear: (patch: Pa
                               const next = (e.currentTarget.value || null) as AvatarMoodId | null;
                               setPlan((all) => all.map((q, i) => (i === r ? { ...q, mood: next } : next && q.mood === next ? { ...q, mood: null } : q)));
                             }}
-                            className="h-7 rounded-md bg-raised px-2 text-sm text-fg shadow-[0_0_0_1px_var(--border)] outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                            className="h-7 rounded-md bg-raised px-2 text-sm text-fg shadow-plate outline-none focus-visible:ring-2 focus-visible:ring-focus"
                           >
                             <option value="">Not used</option>
                             {SHEET_MOODS.map((m) => (
@@ -317,7 +317,7 @@ export function BringTab(props: { draft: Draft; name: string; onWear: (patch: Pa
           <div className="flex flex-wrap items-end gap-2">
             <div className="min-w-0 flex-1 @min-[420px]:max-w-64">
               <label htmlFor={titleId} className="mb-1 block text-xs text-muted">Name</label>
-              <input id={titleId} type="text" maxLength={40} value={title} placeholder="My picture" onChange={(e) => setTitle(e.currentTarget.value)} className="h-8 w-full rounded-lg bg-sunken px-3 text-sm text-fg shadow-[0_0_0_1px_var(--border)] outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus" />
+              <input id={titleId} type="text" maxLength={40} value={title} placeholder="My picture" onChange={(e) => setTitle(e.currentTarget.value)} className="h-8 w-full rounded-lg bg-sunken px-3 text-sm text-fg shadow-well outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus" />
             </div>
             <Button size="md" variant="accent" loading={busy} onClick={() => void save()}>
               Save and wear

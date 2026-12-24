@@ -17,7 +17,7 @@ import { Button, Spinner, cn } from "../ui/primitives.js";
 import { Pick, Row, Section } from "./layout.js";
 
 const INPUT_CLASS =
-  "h-9 w-full rounded-lg border border-line bg-sunken px-3 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus";
+  "h-9 w-full rounded-lg border border-line bg-sunken px-3 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well";
 
 export const API_PRESETS: readonly {
   id: string;
@@ -224,7 +224,7 @@ function AddCliProfileModal(props: {
             className={INPUT_CLASS}
           />
         </div>
-        <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-line bg-sunken/50 p-2.5 text-xs text-muted">
+        <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-line bg-sunken/50 p-2.5 text-xs text-muted shadow-well">
           <input
             type="checkbox"
             checked={allowAmbientKeys}
@@ -418,7 +418,7 @@ export function ApiEndpointModal(props: {
             </div>
             {scanError ? <p className="text-xs text-danger-text">{scanError}</p> : null}
             {discovery ? (
-              <div className="space-y-1.5 rounded-lg border border-line bg-sunken/50 p-2.5 text-xs">
+              <div className="space-y-1.5 rounded-lg border border-line bg-sunken/50 p-2.5 text-xs shadow-well">
                 {discovery.hardware.gpus.length > 0 ? (
                   <p className="font-mono text-2xs text-muted">
                     Hardware: {discovery.hardware.gpus.map((g) => `${g.name} (${Math.round(g.memoryTotalMiB / 1024)} GiB)`).join(" + ")}
@@ -518,7 +518,7 @@ export function ApiEndpointModal(props: {
             <p className="text-2xs leading-4 text-muted">
               Unsloth Studio (:8888/v1) requires a Bearer API key. For zero-config local routing with no manual key, use{" "}
               <span className="font-medium text-fg">Scan local &amp; tailnet servers</span> or Ancilla&apos;s built-in mesh at{" "}
-              <code className="rounded bg-sunken px-1 py-0.5 font-mono">http://127.0.0.1:8787/api/mesh/v1</code> (<code className="font-mono">api-mesh-local</code>).
+              <code className="rounded bg-sunken px-1 py-0.5 font-mono shadow-tag">http://127.0.0.1:8787/api/mesh/v1</code> (<code className="font-mono">api-mesh-local</code>).
             </p>
           ) : null}
         </div>
@@ -549,7 +549,7 @@ export function ApiEndpointModal(props: {
           />
         </div>
         {activeProject ? (
-          <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-line bg-sunken/50 p-2.5 text-xs text-muted">
+          <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-line bg-sunken/50 p-2.5 text-xs text-muted shadow-well">
             <input
               type="checkbox"
               checked={useForProject}
@@ -763,7 +763,7 @@ export function ProviderLoginBody() {
           {login.code ? (
             <div className="flex flex-col gap-1.5">
               <span className="text-xs font-medium text-muted">Verification code</span>
-              <div className="flex w-fit max-w-full items-center gap-3 rounded-lg border border-line bg-sunken py-2 pr-2 pl-3">
+              <div className="flex w-fit max-w-full items-center gap-3 rounded-lg border border-line bg-sunken py-2 pr-2 pl-3 shadow-well">
                 <code className="break-all font-mono text-lg tracking-wide text-fg">{login.code}</code>
                 <CopyButton text={login.code} label="Copy sign-in code" />
               </div>
@@ -772,7 +772,7 @@ export function ProviderLoginBody() {
           {login.url ? (
             <div className="flex flex-col gap-1.5">
               <span className="text-xs font-medium text-muted">Browser sign-in link</span>
-              <div className="flex items-center gap-2 rounded-lg border border-line bg-sunken py-1.5 pr-1.5 pl-3 font-mono text-xs text-muted">
+              <div className="flex items-center gap-2 rounded-lg border border-line bg-sunken py-1.5 pr-1.5 pl-3 font-mono text-xs text-muted shadow-well">
                 <span className="min-w-0 flex-1 truncate">{login.url}</span>
                 <CopyButton text={login.url} label="Copy sign-in link" />
               </div>
@@ -780,7 +780,7 @@ export function ProviderLoginBody() {
           ) : null}
           {login.needsCodeInput && login.status === "waiting" ? (
             <form
-              className="flex flex-col gap-2 rounded-lg border border-line bg-sunken/50 p-3"
+              className="flex flex-col gap-2 rounded-lg border border-line bg-sunken/50 p-3 shadow-well"
               onSubmit={(event) => {
                 event.preventDefault();
                 submitCode();
@@ -819,7 +819,7 @@ export function ProviderLoginBody() {
           {login.terminalCommand && login.status === "interactive" ? (
             <div className="flex flex-col gap-1.5">
               <span className="text-xs font-medium text-muted">Terminal sign-in command</span>
-              <div className="flex items-center gap-2 rounded-lg border border-line bg-sunken py-1.5 pr-1.5 pl-3 font-mono text-xs text-fg">
+              <div className="flex items-center gap-2 rounded-lg border border-line bg-sunken py-1.5 pr-1.5 pl-3 font-mono text-xs text-fg shadow-well">
                 <span className="min-w-0 flex-1 break-all">{login.terminalCommand}</span>
                 <CopyButton text={login.terminalCommand} label="Copy command" />
               </div>
@@ -1029,7 +1029,7 @@ export function LocalRuntimeSection({
         />
       </Row>
       {localRt.config.channel === "custom" || Boolean(localRt.config.llamaServerPath) ? (
-        <div className="flex flex-wrap items-center gap-2 border-t border-line bg-sunken/30 px-5 py-2.5">
+        <div className="flex flex-wrap items-center gap-2 groove-t bg-sunken/30 px-5 py-2.5">
           <input
             type="text"
             aria-label="Custom llama-server binary path"
@@ -1049,7 +1049,7 @@ export function LocalRuntimeSection({
         </div>
       ) : null}
       {localRt.instances.length > 0 ? (
-        <div className="border-t border-line bg-sunken/40 px-5 py-2.5">
+        <div className="groove-t bg-sunken/40 px-5 py-2.5">
           <p className="mb-1.5 text-2xs font-semibold uppercase tracking-wide text-muted">Resident GPU instances</p>
           <div className="flex flex-col gap-1.5">
             {localRt.instances.map((inst) => {
@@ -1182,7 +1182,7 @@ export function LocalRuntimeSection({
         );
       })}
       {updateInfo?.recommendedAssetUrl && updateInfo.updateAvailable ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-sunken/30 px-6 py-2.5 text-xs text-muted">
+        <div className="flex flex-wrap items-center justify-between gap-2 groove-t bg-sunken/30 px-6 py-2.5 text-xs text-muted">
           <span>
             Available llama.cpp release:{" "}
             <a className="underline" href={updateInfo.releaseUrl ?? updateInfo.recommendedAssetUrl} target="_blank" rel="noreferrer">
@@ -1197,7 +1197,7 @@ export function LocalRuntimeSection({
         </div>
       ) : null}
       {note ? (
-        <div className="border-t border-line px-6 py-2.5 text-xs text-muted">{note}</div>
+        <div className="groove-t px-6 py-2.5 text-xs text-muted">{note}</div>
       ) : null}
     </Section>
   );
@@ -1553,7 +1553,7 @@ export function ProvidersSettings() {
           </Button>
         </Row>
         {ambientVars.length > 0 ? (
-          <div className="border-t border-line px-4 py-3">
+          <div className="groove-t px-4 py-3">
             <div className="rounded-lg border border-line bg-warn-soft p-3 text-xs leading-relaxed text-warn-text">
               <p className="flex items-center gap-2 font-medium">
                 <WarningIcon size={14} /> Ambient API keys detected ({ambientVars.join(", ")})
@@ -1582,7 +1582,7 @@ export function ProvidersSettings() {
               ? `${provider.subscriptionSummary}. Sign in with ${provider.vendorName} — Ancilla sets up everything automatically.`
               : `${provider.subscriptionSummary}.`;
           return (
-            <div key={provider.id} className="border-t border-line">
+            <div key={provider.id} className="groove-t">
               <Row
                 label={
                   <span className="inline-flex flex-wrap items-center gap-2">
@@ -1612,7 +1612,7 @@ export function ProvidersSettings() {
                       href={provider.installDocsUrl}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-sunken px-2.5 text-xs font-medium text-fg transition-colors hover:bg-hover"
+                      className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-sunken px-2.5 text-xs font-medium text-fg transition-colors hover:bg-hover shadow-well"
                     >
                       Setup guide <ArrowSquareOutIcon size={12} />
                     </a>
@@ -1622,7 +1622,7 @@ export function ProvidersSettings() {
               {accounts.map((acct) => {
                 const acctBadge = authBadge(acct.auth, provider.binary.available, canAutoProvision);
                 return (
-                  <div key={acct.id} className="flex flex-wrap items-center justify-between gap-2 border-t border-line/60 bg-sunken/40 px-5 py-2.5">
+                  <div key={acct.id} className="flex flex-wrap items-center justify-between gap-2 groove-t bg-sunken/40 px-5 py-2.5">
                     <div className="min-w-0 flex-1">
                       <p className="flex items-center gap-2 text-xs font-medium text-fg">
                         <span>{acct.name}</span>
@@ -1780,7 +1780,7 @@ export function ProvidersSettings() {
             );
           })}
           {fleetStatus ? (
-            <div className="border-t border-line px-6 py-2.5 text-xs text-muted">{fleetStatus}</div>
+            <div className="groove-t px-6 py-2.5 text-xs text-muted">{fleetStatus}</div>
           ) : null}
         </Section>
       ) : null}

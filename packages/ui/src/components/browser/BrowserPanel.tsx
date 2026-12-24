@@ -283,7 +283,7 @@ export function BrowserPanel() {
       style={{ width }}
       className={cn(
         "@container flex h-full shrink-0 flex-col outline-none",
-        overlay ? "absolute inset-y-0 right-0 z-[var(--z-overlay)] bg-raised shadow-pop" : "relative border-l border-line bg-bg",
+        overlay ? "absolute inset-y-0 right-0 z-[var(--z-overlay)] bg-raised shadow-pop" : "ancilla-dock relative border-l border-line",
       )}
     >
       {overlay ? null : <PanelResize label="Resize the Browser panel" />}
@@ -387,7 +387,7 @@ export function BrowserPanel() {
 
 export function TabStrip(props: { tabs: PaneTab[]; active: string | null; onNew(): void; onSwitch(id: string): void; onClose(id: string): void; onHide(): void }) {
   return (
-    <div role="tablist" aria-label="Browser tabs" className="flex h-10 shrink-0 items-center gap-1 border-b border-line bg-sunken/45 px-2">
+    <div role="tablist" aria-label="Browser tabs" className="flex h-10 shrink-0 items-center gap-1 groove-b bg-sunken/45 px-2">
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none]">
         {props.tabs.map((tab) => {
           const selected = tab.id === props.active;
@@ -399,7 +399,7 @@ export function TabStrip(props: { tabs: PaneTab[]; active: string | null; onNew(
                 selected ? "bg-raised font-medium text-fg shadow-btn" : "text-muted hover:bg-hover/70 hover:text-fg",
               )}
             >
-              {tab.loading ? <span aria-hidden="true" className="attention-pulse size-1.5 shrink-0 rounded-full bg-accent shadow-[0_0_0_2px_color-mix(in_oklch,var(--accent)_18%,transparent),0_0_6px_color-mix(in_oklch,var(--accent)_55%,transparent)]" /> : null}
+              {tab.loading ? <span aria-hidden="true" className="attention-pulse size-1.5 shrink-0 rounded-full bg-accent shadow-[0_0_0_2px_color-mix(in_oklab,var(--accent)_18%,transparent),0_0_6px_color-mix(in_oklab,var(--accent)_55%,transparent)]" /> : null}
               <button type="button" role="tab" aria-selected={selected} title={tabLabel(tab)} onClick={() => props.onSwitch(tab.id)} className="min-w-0 flex-1 truncate text-left">
                 {tabLabel(tab)}
               </button>
@@ -432,7 +432,7 @@ export function Toolbar(props: { tab: PaneTab | undefined; disabled: boolean; on
     if (!editing) setText(shown);
   }, [shown, editing]);
   return (
-    <div className="relative flex h-10 shrink-0 items-center gap-1 border-b border-line bg-raised/60 px-2">
+    <div className="relative flex h-10 shrink-0 items-center gap-1 groove-b bg-raised/60 px-2">
       <IconButton label="Back" disabled={props.disabled} onClick={props.onBack}>
         <ArrowLeftIcon size={14} />
       </IconButton>
@@ -469,7 +469,7 @@ export function Toolbar(props: { tab: PaneTab | undefined; disabled: boolean; on
               e.currentTarget.blur();
             }
           }}
-          className="h-7 w-full rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50"
+          className="h-7 w-full rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50 shadow-well"
         />
       </form>
       <Tip label="Open in my browser">
@@ -528,11 +528,11 @@ export function DialogBox(props: { dialog: PaneDialog; onAnswer(accept: boolean,
   const leave = dialog.kind === "beforeunload";
   return (
     <div role="alertdialog" aria-modal="true" aria-label={DIALOG_TITLE[dialog.kind] ?? "This page says"} className="absolute inset-0 z-30 flex items-center justify-center bg-bg/65 p-4 backdrop-blur-[2px]">
-      <div className="w-full max-w-sm rounded-xl border border-line-strong/80 bg-raised p-4 text-sm shadow-card">
+      <div className="w-full max-w-sm plate rounded-xl p-4 text-sm">
         <h2 className="mb-1 text-xs font-semibold tracking-[0.02em] text-muted uppercase">{DIALOG_TITLE[dialog.kind] ?? "This page says"}</h2>
         <p className="mb-3 break-words whitespace-pre-wrap text-fg">{dialog.message || (leave ? "Changes you made may not be saved." : "")}</p>
         {dialog.kind === "prompt" ? (
-          <input autoFocus aria-label="Answer" value={value} onChange={(e) => setValue(e.target.value)} onKeyDown={(e) => e.key === "Enter" && props.onAnswer(true, value)} className="mb-3 h-8 w-full rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+          <input autoFocus aria-label="Answer" value={value} onChange={(e) => setValue(e.target.value)} onKeyDown={(e) => e.key === "Enter" && props.onAnswer(true, value)} className="mb-3 h-8 w-full rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
         ) : null}
         <div className="flex justify-end gap-2">
           {dialog.kind !== "alert" ? (

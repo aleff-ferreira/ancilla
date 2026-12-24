@@ -104,7 +104,7 @@ function CostPanel({ sessionId }: { sessionId: string }) {
       )}
 
       {modelEntries.length > 0 && (
-        <div className="grid gap-1.5 border-t border-line pt-3">
+        <div className="grid gap-1.5 groove-t pt-3">
           {modelEntries.map((m) => (
             <ModelUsageItem
               key={m.modelId}

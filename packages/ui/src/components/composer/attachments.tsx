@@ -139,7 +139,7 @@ function Lightbox({ name, url, onClose }: { name: string; url: string; onClose: 
 
 function StagedImageThumbnail({ file, onOpen }: { file: PendingFile; onOpen: () => void }) {
   return (
-    <button type="button" onClick={onOpen} aria-label={`Open ${file.name}`} className="block size-16 overflow-hidden rounded-xl bg-sunken shadow-[0_0_0_1px_var(--border)] transition-transform duration-150 ease-out active:scale-[0.97]">
+    <button type="button" onClick={onOpen} aria-label={`Open ${file.name}`} className="block size-16 overflow-hidden rounded-xl bg-sunken shadow-well transition-transform duration-150 ease-out active:scale-[0.97]">
       <img src={file.url ?? ""} alt={file.name} className="size-full object-cover" />
     </button>
   );
@@ -148,7 +148,7 @@ function StagedImageThumbnail({ file, onOpen }: { file: PendingFile; onOpen: () 
 function StagedFileDocCard({ file }: { file: PendingFile }) {
   const sizeLabel = formatSize(file.size);
   return (
-    <div className="flex h-16 max-w-[220px] items-center gap-2.5 rounded-xl bg-sunken px-3 shadow-[0_0_0_1px_var(--border)]">
+    <div className="flex h-16 max-w-[220px] items-center gap-2.5 rounded-xl bg-sunken px-3 shadow-well">
       <FileTextIcon size={15} className="text-subtle shrink-0" />
       <div className="min-w-0 flex-1">
         <span className="block truncate text-xs font-medium text-fg">{file.name}</span>
@@ -199,7 +199,7 @@ export function AttachmentTray({ files, onRemove }: AttachmentTrayProps): JSX.El
 
 function SentImageThumbnail({ name, url, onOpen }: { name: string; url: string; onOpen: () => void }) {
   return (
-    <button type="button" onClick={onOpen} aria-label={`Open ${name}`} className="block max-h-44 overflow-hidden rounded-xl bg-sunken shadow-[0_0_0_1px_var(--border)] transition-transform duration-150 ease-out active:scale-[0.98]">
+    <button type="button" onClick={onOpen} aria-label={`Open ${name}`} className="block max-h-44 overflow-hidden rounded-xl bg-sunken shadow-well transition-transform duration-150 ease-out active:scale-[0.98]">
       <img src={url} alt={name} className="max-h-44 w-auto object-contain" />
     </button>
   );
@@ -207,7 +207,7 @@ function SentImageThumbnail({ name, url, onOpen }: { name: string; url: string; 
 
 function SentFileBadge({ name }: { name: string }) {
   return (
-    <span className="inline-flex items-center gap-2 rounded-lg bg-sunken px-2.5 py-1.5 text-xs text-muted shadow-[0_0_0_1px_var(--border)]">
+    <span className="inline-flex items-center gap-2 rounded-lg bg-sunken px-2.5 py-1.5 text-xs text-muted shadow-well">
       <FileTextIcon size={13} className="text-subtle shrink-0" />
       {name}
     </span>

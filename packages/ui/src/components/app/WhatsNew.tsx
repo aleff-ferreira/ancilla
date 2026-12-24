@@ -7,7 +7,7 @@ import { Button, cn } from "../ui/primitives.js";
 
 function ReleaseItem({ note, displayHeading }: { note: ChangelogEntry; displayHeading: boolean }): JSX.Element {
   return (
-    <article key={note.version} className="flex flex-col gap-2 border-t border-line/70 pt-4 first:border-t-0 first:pt-0">
+    <article key={note.version} className="flex flex-col gap-2 groove-t pt-4 first:border-t-0 first:shadow-none first:pt-0">
       {displayHeading ? (
         <h3 className="font-mono text-[13px] font-semibold text-fg tabular-nums">{note.version}</h3>
       ) : null}

@@ -16,7 +16,7 @@ function computeSparkHeight(frequency: number, maximumFrequency: number): number
 
 /**
  * 16px mini sparkline visualization depicting activity distribution across time bins.
- * Highlights the most recent bin with the active accent color.
+ * The most recent bin takes the working colour, at full strength only when something happened in it.
  */
 export function Pulse({ bins, className }: PulseProps): ReactElement {
   const peakFrequency = bins.reduce((accumMax, val) => (val > accumMax ? val : accumMax), 1);
@@ -33,10 +33,8 @@ export function Pulse({ bins, className }: PulseProps): ReactElement {
           <span
             key={position}
             className={cn(
-              "block w-1 rounded-[1.5px]",
-              isActiveBin
-                ? "bg-cyber shadow-[0_0_6px_color-mix(in_oklch,var(--cyber)_65%,transparent)]"
-                : "bg-subtle/40",
+              "block w-1 crew-pulse-bin rounded-[2px]",
+              isActiveBin && val > 0 ? "bg-cyber" : isActiveBin ? "bg-cyber/55" : val > 0 ? "bg-subtle/60" : "bg-subtle/30",
             )}
             style={inlineDimension}
           />

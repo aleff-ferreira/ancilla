@@ -56,13 +56,13 @@ export function AssistantBarView(props: AssistantBarViewProps) {
   }, [siteQuestionOrigin]);
 
   return (
-    <section aria-label="The assistant's browsing" className="shrink-0 border-t border-line bg-raised">
+    <section aria-label="The assistant's browsing" className="shrink-0 groove-t bg-raised">
       {job ? (
         <div className="space-y-2.5 px-3 py-2.5">
           <div className="flex items-start gap-2.5">
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
-                <span aria-hidden="true" className="attention-pulse size-1.5 shrink-0 rounded-full bg-accent shadow-[0_0_0_2px_color-mix(in_oklch,var(--accent)_18%,transparent),0_0_6px_color-mix(in_oklch,var(--accent)_55%,transparent)]" />
+                <span aria-hidden="true" className="attention-pulse size-1.5 shrink-0 rounded-full bg-accent shadow-[0_0_0_2px_color-mix(in_oklab,var(--accent)_18%,transparent),0_0_6px_color-mix(in_oklab,var(--accent)_55%,transparent)]" />
                 <p className="text-xs font-semibold text-fg">The assistant is browsing</p>
               </div>
               <p className="mt-0.5 truncate text-xs text-muted" title={job.goal}>
@@ -75,7 +75,7 @@ export function AssistantBarView(props: AssistantBarViewProps) {
           </div>
           {watch.tab ? <canvas ref={props.canvasRef} role="img" aria-label="What the assistant sees" className="aspect-[16/10] max-h-52 w-full rounded-lg border border-line bg-sunken object-contain shadow-sm" /> : null}
           {job.steps.length > 0 ? (
-            <ol aria-label="What it did" className="space-y-0.5 rounded-lg bg-sunken/55 px-2.5 py-1.5 text-xs text-muted">
+            <ol aria-label="What it did" className="space-y-0.5 rounded-lg bg-sunken/55 px-2.5 py-1.5 text-xs text-muted shadow-well">
               {job.steps.slice(-4).map((step, i) => (
                 <li key={`${i}-${step}`} className="truncate">
                   {step}
@@ -85,7 +85,7 @@ export function AssistantBarView(props: AssistantBarViewProps) {
           ) : null}
           {job.question && isActionQuestion(job.question) ? <ActionQuestionCard question={job.question} busy={props.busy} onPickNative={props.onPickNative} onPickNativeFiles={props.onPickNativeFiles} onAnswer={props.onAction} /> : null}
           {job.question && !isActionQuestion(job.question) ? (
-            <div role="group" aria-label="A site the assistant wants to open" className="space-y-2 rounded-xl border border-line-strong/80 bg-bg p-3 shadow-card">
+            <div role="group" aria-label="A site the assistant wants to open" className="space-y-2 plate rounded-xl p-3">
               <p className="text-xs leading-relaxed text-fg [overflow-wrap:anywhere]">
                 It wants to open <span className="font-semibold">{job.question.origin}</span>
                 {job.question.kind === "local" ? " (a page on this computer or your network)" : ""}. Allow it?
@@ -124,7 +124,7 @@ export function AssistantBarView(props: AssistantBarViewProps) {
             placeholder="Ask the assistant to look something up…"
             value={props.draft}
             onChange={(event) => props.onDraft(event.target.value)}
-            className="h-7 min-w-0 flex-1 rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+            className="h-7 min-w-0 flex-1 rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
           />
           <Button size="xs" variant="accent" type="submit" disabled={props.busy || props.draft.trim().length < 3}>
             Ask
@@ -137,7 +137,7 @@ export function AssistantBarView(props: AssistantBarViewProps) {
         </div>
       ) : null}
       {!job ? (
-        <div className="border-t border-line px-3 py-2">
+        <div className="groove-t px-3 py-2">
           <button type="button" aria-expanded={props.sitesOpen} onClick={props.onToggleSites} className="text-xs font-medium text-muted transition-colors hover:text-fg">
             Sites it may open{sites ? ` (${sites.length})` : ""}
           </button>
@@ -149,7 +149,7 @@ export function AssistantBarView(props: AssistantBarViewProps) {
             ) : (
               <ul className="mt-2 space-y-1.5">
                 {sites.map((rule) => (
-                  <li key={rule.origin} className="flex items-center gap-2 rounded-lg bg-sunken/55 px-2 py-1 text-xs">
+                  <li key={rule.origin} className="flex items-center gap-2 rounded-lg bg-sunken/55 px-2 py-1 text-xs shadow-well">
                     <Chip tone={rule.decision === "block" ? "warn" : undefined}>{rule.decision === "allow" ? "Always allowed" : "Blocked"}</Chip>
                     {rule.decision === "allow" && rule.useSignIn ? <Chip>Sign-in shared</Chip> : null}
                     <span className="min-w-0 flex-1 truncate text-fg" title={rule.origin}>

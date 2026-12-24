@@ -386,7 +386,7 @@ function PanelHeaderBar({
     <header
       data-drag-region
       {...overlayDragAttrs}
-      className="flex h-12 shrink-0 items-center gap-2 border-b border-line pr-2.5 pl-4 shadow-[var(--rim-top)]"
+      className="flex h-12 shrink-0 items-center gap-2 groove-b pr-2.5 pl-4"
     >
       {isCrumbView && selectedAgent ? (
         <PanelBreadcrumbNav
@@ -579,7 +579,7 @@ function OrchestratorEnsembleStrip({
 
   return (
     <div
-      className="mt-2 flex flex-col gap-1.5 rounded-lg border border-line/65 bg-sunken/45 px-2.5 py-2 shadow-[var(--ao-contact)]"
+      className="mt-2 flex flex-col gap-1.5 rounded-lg border border-transparent bg-sunken/45 px-2.5 py-2 shadow-well"
       data-monitor-ensemble="true"
       data-monitor-executor-total={meta.executorCount}
       data-harbor-alert={harborAlert ? "true" : undefined}
@@ -674,7 +674,7 @@ function SummaryKpiBanner({ runViewModel }: SummaryKpiBannerProps): ReactElement
   const partsList = summaryParts(runViewModel);
 
   return (
-    <div className="shrink-0 border-b border-line/75 px-4 pt-2 pb-2.5">
+    <div className="shrink-0 groove-b px-4 pt-2 pb-2.5">
       <p
         className="m-0 flex items-center gap-2 truncate text-xs leading-5 whitespace-nowrap text-muted"
         data-summary=""
@@ -725,7 +725,7 @@ function ShortcutFooterTray({
   const isNarrowInspector = isInspectorMode && !isSplitLayout;
 
   return (
-    <footer className="flex h-7 shrink-0 items-center gap-2 overflow-hidden border-t border-line/70 bg-sunken/30 px-3 text-[10.5px] whitespace-nowrap text-subtle/80 transition-opacity hover:text-subtle">
+    <footer className="flex h-7 shrink-0 items-center gap-2 overflow-hidden groove-t bg-sunken/30 px-3 text-[10.5px] whitespace-nowrap text-subtle/80 transition-opacity hover:text-subtle">
       {isNarrowInspector ? (
         <>
           <ShortcutKeyHint keys={["esc"]}>back to the run</ShortcutKeyHint>
@@ -1495,7 +1495,7 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
         "@container flex h-full shrink-0 flex-col outline-none",
         isOverlayMode
           ? "overlay absolute inset-y-0 right-0 z-[var(--z-overlay)] bg-raised shadow-[var(--shadow-float)]"
-          : "relative border-l border-line bg-bg",
+          : "ancilla-dock relative border-l border-line bg-bg",
         isNarrowLayout && "narrow",
         isSplitLayout && "split",
       )}

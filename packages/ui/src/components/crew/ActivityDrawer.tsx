@@ -124,7 +124,7 @@ export function stopAllQuestion(stopAll: NonNullable<ActivityVM["stopAll"]>): st
 
 function DrawerHeader({ onClose }: { onClose: () => void }) {
   return (
-    <header className={cn("flex h-12 shrink-0 items-center gap-2 border-b border-line pr-2.5 pl-4")}>
+    <header className={cn("flex h-12 shrink-0 items-center gap-2 groove-b pr-2.5 pl-4")}>
       <RDialog.Title asChild>
         <h2 className={cn("flex min-w-0 flex-1 items-center gap-2 text-sm font-semibold tracking-[-0.01em]")}>
           <PulseIcon size={16} className={cn("shrink-0 text-subtle")} aria-hidden />
@@ -194,7 +194,7 @@ function DrawerEmptyNotice() {
 
 function AdvisoryBanner({ text }: { text: string }) {
   return (
-    <div className={cn("mx-2 mt-1.5 mb-0.5 flex items-start gap-2 rounded-[10px] bg-sunken px-2.5 py-2 text-xs leading-[18px] text-muted shadow-[inset_0_0_0_1px_var(--border)]")}>
+    <div className={cn("mx-2 mt-1.5 mb-0.5 flex items-start gap-2 rounded-[10px] bg-sunken px-2.5 py-2 text-xs leading-[18px] text-muted shadow-well")}>
       <InfoIcon size={13} className={cn("mt-0.5 shrink-0 text-subtle")} aria-hidden />
       <span>{text}</span>
     </div>
@@ -331,7 +331,7 @@ export function ActivityDrawer(props: ActivityDrawerProps) {
   const effectiveWidth = `${sidebarWidth ?? 284}px`;
 
   const drawerPanelClasses = cn(
-    "fixed inset-y-0 left-0 z-[var(--z-modal)] flex w-[min(520px,100vw)] flex-col bg-raised text-fg shadow-pop outline-none transition-[transform,opacity] duration-200 ease-drawer starting:-translate-x-4 starting:opacity-0 motion-reduce:transition-opacity motion-reduce:duration-[120ms] max-[899px]:w-[min(100vw,calc(var(--sb)+200px))]"
+    "fixed inset-y-0 left-0 z-[var(--z-modal)] flex w-[min(520px,100vw)] slab-left flex-col text-fg outline-none transition-[translate,opacity] duration-[460ms] ease-[var(--spring-settle)] starting:-translate-x-11 starting:opacity-0 motion-reduce:transition-opacity motion-reduce:duration-[120ms] max-[899px]:w-[min(100vw,calc(var(--sb)+200px))]"
   );
 
   return (
@@ -426,7 +426,7 @@ export function ActivityDrawer(props: ActivityDrawerProps) {
           )}
           {!view.empty && notePlacement === "end" && noteElement}
         </div>
-        <footer className={cn("flex min-h-11 shrink-0 items-center gap-3 border-t border-line px-4 py-2 text-xs leading-4 text-subtle")}>
+        <footer className={cn("flex min-h-11 shrink-0 items-center gap-3 groove-t px-4 py-2 text-xs leading-4 text-subtle")}>
           {confirmingAll && view.stopAll ? (
             <ConfirmAllFooterContent
               view={view}

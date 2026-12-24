@@ -2,11 +2,13 @@ import { ArrowClockwiseIcon, ArrowUpIcon, ArrowsClockwiseIcon, ArrowsInIcon, Bin
 import { OrchestratorBar } from "../orchestrator/OrchestratorBar.js";
 import { orchestratorLive } from "../../model/orchestrator.js";
 import { forwardRef, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLAttributes, type KeyboardEvent, type ReactNode } from "react";
+import { exciteSubstrate } from "../../rendering/index.js";
 import { AttachButton, AttachmentTray, readFiles, restoreFiles, toOutgoing, toPreview, type PendingFile } from "./attachments.js";
 import { CostMeter } from "./CostPanel.js";
 import { Popover, Slider, Switch } from "radix-ui";
 import { shallowEqual, useApp, useController } from "../../app/context.js";
 import { useSampled } from "../../app/sampled.js";
+import { departWith } from "../../app/travel.js";
 import { loadDraft, saveDraft } from "../../model/controller.js";
 import { basename, formatDuration, formatSpeed, formatTokens } from "../../model/format.js";
 import { MODEL_COPY, activeModel, anyWorkRunning, applyModelChoice, choiceDetail, choiceValue, effortLabel, effortNote, effortView, isLocalOrPrivateEndpointUrl, modelButtonLabel, modelCompletions, modelIdError, modelMenu, modelReadinessPills, modelsKey, modelsStanding, providerBadgeName, restartAction, scopeProviderLabel, selectedValue, sessionProviderDisplayName, tryTypedModel, type ModelChoice, type ModelCompletion, type ModelMenu, type ModelsScope, type ModelsState } from "../../model/models.js";
@@ -328,8 +330,8 @@ function ComposerActionTrigger({
           canStopTurn
             ? "bg-inverse text-inverse-fg shadow-sm"
             : isOrchestratorActive
-              ? "bg-gradient-to-br from-brand to-cyber text-brand-fg enabled:shadow-[inset_0_1px_0_oklch(1_0_0/0.28),0_2px_16px_-2px_color-mix(in_oklch,var(--cyber)_62%,transparent)] disabled:bg-cyber-soft/50 disabled:from-transparent disabled:to-transparent disabled:text-cyber-text/65 disabled:ring-1 disabled:ring-cyber-line/45"
-              : "bg-brand text-brand-fg hover:bg-brand-hover enabled:shadow-[inset_0_1px_0_oklch(1_0_0/0.24),0_2px_12px_-2px_color-mix(in_oklch,var(--brand)_58%,transparent)] disabled:bg-active disabled:text-subtle disabled:ring-1 disabled:ring-line/70",
+              ? "bg-gradient-to-br from-brand to-cyber text-brand-fg enabled:shadow-[inset_0_1px_0_oklch(1_0_0/0.28),0_2px_16px_-2px_color-mix(in_oklab,var(--cyber)_62%,transparent)] disabled:bg-cyber-soft/50 disabled:from-transparent disabled:to-transparent disabled:text-cyber-text/65 disabled:ring-1 disabled:ring-cyber-line/45"
+              : "bg-brand text-brand-fg hover:bg-brand-hover enabled:shadow-[inset_0_1px_0_oklch(1_0_0/0.24),0_2px_12px_-2px_color-mix(in_oklab,var(--brand)_58%,transparent)] disabled:bg-active disabled:text-subtle disabled:ring-1 disabled:ring-line/70",
         )}>
         <SwapIcon value={iconState}>
           {isExecuting || isStopping ? <Spinner size={13} /> : canStopTurn ? <SquareIcon weight="fill" size={11} /> : isOrchestratorActive ? <TreeStructureIcon size={15} /> : isResearchActive ? <BinocularsIcon size={15} /> : <ArrowUpIcon size={16} />}
@@ -478,6 +480,10 @@ export function Composer(props: ComposerProps) {
     const outgoingAttachments = stagedFiles;
 
     if (!verifyFreshSubmission(outgoingText, outgoingAttachments)) return;
+    const surface = textAreaRef.current?.closest(".composer-surface") ?? null;
+    const slab = surface?.getBoundingClientRect();
+    departWith(surface);
+    if (slab) exciteSubstrate({ x: slab.right - 28, y: slab.bottom - 28, tone: isOrchestratorTurn ? "cyber" : "brand", energy: 1 });
 
     try {
       if (isOrchestratorTurn) {
@@ -736,7 +742,7 @@ export function Composer(props: ComposerProps) {
           />
         </div>
 
-        <div className="composer-toolbar flex items-center justify-between gap-1.5 border-t border-line/50 bg-sunken/30 px-3 py-2">
+        <div className="composer-toolbar flex items-center justify-between gap-1.5 groove-t bg-sunken/30 px-3 py-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-0.5">
             <AttachButton disabled={props.readOnly || stagedFiles.length >= MAX_FILES} onFiles={handleIncomingFiles} />
             {!isOrchestratorEnabled ? (
@@ -953,7 +959,7 @@ export function ModelIdForm(props: {
           spellCheck={false}
           autoComplete="off"
           aria-invalid={formatError !== null}
-          className="h-8 min-w-0 flex-1 rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus" />
+          className="h-8 min-w-0 flex-1 rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
         {props.onCancel ? (
           <Button size="sm" variant="ghost" onClick={props.onCancel}>
             Cancel
@@ -1073,7 +1079,7 @@ function ModelMenuBody(props: { menu: ModelMenu; scope: ModelsScope; onOther: ()
         </MenuItem>
       ) : null}
       {menu.footer.line || menu.footer.builtIn || menu.footer.hint ? (
-        <div className="mt-1 flex flex-col gap-1 border-t border-line px-2 pt-2 pb-1.5 text-xs text-subtle">
+        <div className="mt-1 flex flex-col gap-1 groove-t px-2 pt-2 pb-1.5 text-xs text-subtle">
           {menu.footer.line ? <p>{menu.footer.line}</p> : null}
           {menu.footer.builtIn ? <p>{menu.footer.builtIn}</p> : null}
           {menu.footer.hint ? <p>{menu.footer.hint}</p> : null}
@@ -1330,7 +1336,7 @@ function AccountPicker(props: { sessionId: string | null; cwd: string | null; va
   );
 }
 
-const RESEARCH_FIELD = "h-7 w-14 rounded-md bg-sunken px-2 text-right text-xs text-fg tabular-nums outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus";
+const RESEARCH_FIELD = "h-7 w-14 rounded-md bg-sunken px-2 text-right text-xs text-fg tabular-nums outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well";
 
 /** Trigger and configuration popover for deep research execution. */
 function ResearchTrigger(props: { sessionId: string | null; side: PickerSide; disabled: boolean }) {
@@ -1517,7 +1523,7 @@ function OrchestratorTrigger(props: { sessionId: string | null; disabled: boolea
       className={cn(
         "inline-flex shrink-0 items-stretch whitespace-nowrap rounded-lg border shadow-[var(--rim-top)] transition-[background-color,border-color,box-shadow] duration-150 ease-out",
         isModeArmed
-          ? "border-cyber/65 bg-cyber-soft shadow-[var(--rim-top),0_0_14px_-4px_color-mix(in_oklch,var(--cyber)_55%,transparent)]"
+          ? "border-cyber/65 bg-cyber-soft shadow-[var(--rim-top),0_0_14px_-4px_color-mix(in_oklab,var(--cyber)_55%,transparent)]"
           : "border-line/70 bg-raised/75 hover:border-line-strong/85 hover:bg-raised",
       )}
     >
@@ -1668,7 +1674,7 @@ export function EffortPicker(props: { sessionId: string | null; cwd: string | nu
                 if (idx !== undefined) handleLevelSelect(idx);
               }}
               className="relative flex h-5 w-full touch-none select-none items-center">
-              <Slider.Track className="relative h-1.5 w-full grow rounded-full bg-sunken">
+              <Slider.Track className="relative h-1.5 w-full grow rounded-full bg-sunken shadow-well">
                 <Slider.Range className={cn("absolute h-full rounded-full", auto ? "bg-subtle" : "bg-brand")} />
               </Slider.Track>
               <Slider.Thumb
@@ -1682,7 +1688,7 @@ export function EffortPicker(props: { sessionId: string | null; cwd: string | nu
             </div>
           </div>
 
-          <div className="rounded-lg bg-sunken p-2">
+          <div className="rounded-lg bg-sunken p-2 shadow-well">
             <div className="font-medium text-fg">
               {auto ? `Auto (Let ${providerName} decide)` : levels[position]?.label}
             </div>
@@ -1695,7 +1701,7 @@ export function EffortPicker(props: { sessionId: string | null; cwd: string | nu
 
           {explanationNote ? <p className="mt-1 text-xs text-subtle">{explanationNote}</p> : null}
 
-          <div className="mt-3 flex items-center justify-between border-t border-line pt-2.5">
+          <div className="mt-3 flex items-center justify-between groove-t pt-2.5">
             <label htmlFor={switchElemId} className="text-xs text-muted">
               Let {providerName} decide
             </label>

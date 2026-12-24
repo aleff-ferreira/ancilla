@@ -1,6 +1,7 @@
 // The README images: 1440x950 at device scale 1 (the size of the images in docs/assets), dark theme, rendered from the
 // browser demo (`npm run demo --workspace @ancilla/web`) and named as they are in docs/assets.
 // Usage: node scripts/media/readme-shots.mjs <out-folder> [scene|all]
+// Without a GPU the demo draws its plain fallback; DEMO_QUERY=effects=full makes it draw what a GPU would, slowly.
 import { mkdirSync } from "node:fs";
 import { launch, sleep } from "./cdp.mjs";
 
@@ -10,7 +11,7 @@ mkdirSync(out, { recursive: true });
 const base = `http://127.0.0.1:${process.env.DEMO_PORT ?? "5299"}/demo.html`;
 const W = 1440;
 const H = 950;
-const q = "theme=dark";
+const q = `theme=dark${process.env.DEMO_QUERY ? `&${process.env.DEMO_QUERY}` : ""}`;
 
 const clickButton = (b, text) =>
   b.eval(`(() => { const el = Array.from(document.querySelectorAll('button, [role="tab"], [role="radio"]')).find((e) => !e.closest('aside') && ((e.getAttribute('aria-label') || e.textContent || '').trim() === ${JSON.stringify(text)})); if (!el) return false; el.click(); return true; })()`);

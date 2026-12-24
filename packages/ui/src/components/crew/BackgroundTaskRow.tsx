@@ -125,7 +125,7 @@ function SettledSubtitleContent({
 
 function TaskOutputDrawer({ text }: { text: string }) {
   return (
-    <pre className="col-span-3 mt-1 max-h-44 overflow-auto rounded-lg bg-sunken px-3 py-2 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-fg shadow-[0_0_0_1px_var(--border)] [overflow-wrap:anywhere]">
+    <pre className="col-span-3 mt-1 max-h-44 overflow-auto rounded-lg bg-sunken px-3 py-2 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-fg shadow-well [overflow-wrap:anywhere]">
       {text}
     </pre>
   );

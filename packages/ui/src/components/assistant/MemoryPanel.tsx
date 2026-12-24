@@ -107,7 +107,7 @@ export function MemoryPanel(props: { profile: AssistantProfileView; changed: () 
       {error ? <div className="mt-3"><Notice tone="error">{error}</Notice></div> : null}
 
       <Section title="Notes">
-        <div className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-3">
+        <div className="flex flex-wrap items-center gap-2 groove-b px-4 py-3">
           <Pick<View>
             value={view}
             options={VIEWS.map((v) => ({ ...v, label: v.value === "attention" && needs > 0 ? `${v.label} (${needs})` : v.label }))}
@@ -121,7 +121,7 @@ export function MemoryPanel(props: { profile: AssistantProfileView; changed: () 
             aria-label="Kind"
             value={kind}
             onChange={(e) => setKind(e.currentTarget.value as MemoryKind | "")}
-            className="h-7 rounded-md border border-line/80 bg-sunken px-2 text-xs text-fg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus"
+            className="h-7 rounded-md border border-line/80 bg-sunken px-2 text-xs text-fg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus shadow-well"
           >
             <option value="">All kinds</option>
             {KINDS.map((k) => (
@@ -136,7 +136,7 @@ export function MemoryPanel(props: { profile: AssistantProfileView; changed: () 
             placeholder="Search notes"
             value={query}
             onChange={(e) => setQuery(e.currentTarget.value)}
-            className="h-7 min-w-32 flex-1 rounded-md border border-line/80 bg-sunken px-2.5 text-xs text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+            className="h-7 min-w-32 flex-1 rounded-md border border-line/80 bg-sunken px-2.5 text-xs text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
           />
         </div>
         {list.error ? <div className="p-4"><Notice tone="error">{list.error}</Notice></div> : null}
@@ -149,7 +149,7 @@ export function MemoryPanel(props: { profile: AssistantProfileView; changed: () 
           <NoteRow key={item.id} item={item} now={now} open={open === item.id} onToggle={() => setOpen(open === item.id ? null : item.id)} changed={props.changed} bump={props.bump} />
         ))}
         {list.data && list.data.total > list.data.items.length ? (
-          <div className="border-t border-line px-4 py-3">
+          <div className="groove-t px-4 py-3">
             <Button size="sm" variant="ghost" onClick={() => setLimit((n) => n + 30)}>
               Show more ({list.data.total - list.data.items.length} more)
             </Button>
@@ -209,7 +209,7 @@ function UserModelSection(props: { bump: number; changed: () => void }) {
   return (
     <Section title="Learned Working Habits">
       {blocks.map((b) => (
-        <div key={b.blockKey} className="flex flex-wrap items-start justify-between gap-3 border-t border-line px-4 py-3 first:border-t-0">
+        <div key={b.blockKey} className="flex flex-wrap items-start justify-between gap-3 groove-t px-4 py-3 first:border-t-0 first:shadow-none">
           <div className="min-w-0 flex-1">
             <p className="flex items-center gap-2 text-xs font-medium text-fg">
               <span>{b.title}</span>
@@ -256,7 +256,7 @@ function AddNote(props: { onDone: () => void }) {
     }
   };
   return (
-    <div className="space-y-2 border-t border-line px-4 py-3">
+    <div className="space-y-2 groove-t px-4 py-3">
       <textarea
         aria-label="The note"
         rows={2}
@@ -264,7 +264,7 @@ function AddNote(props: { onDone: () => void }) {
         maxLength={2000}
         placeholder="never push to main without a review"
         onChange={(e) => setText(e.currentTarget.value)}
-        className="w-full rounded-lg bg-sunken px-2.5 py-1.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+        className="w-full rounded-lg bg-sunken px-2.5 py-1.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
       />
       <div className="flex flex-wrap items-center gap-3">
         <label className="flex items-center gap-2 text-xs text-muted">
@@ -284,7 +284,7 @@ function NoteRow(props: { item: MemoryItemView; now: number; open: boolean; onTo
   const { item } = props;
   const stale = item.revalidateAfterMs !== null && props.now - item.lastConfirmedAt > item.revalidateAfterMs;
   return (
-    <div className="border-t border-line first:border-t-0">
+    <div className="groove-t first:border-t-0 first:shadow-none">
       <button type="button" aria-expanded={props.open} onClick={props.onToggle} className="flex w-full items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-hover">
         <Chip tone={item.kind === "constraint" ? "accent" : "plain"} className="@min-[520px]:w-20 @min-[520px]:justify-center">
           {KIND_LABEL[item.kind]}
@@ -344,7 +344,7 @@ function NoteDetail(props: { id: string; now: number; changed: () => void; bump:
             value={text}
             maxLength={2000}
             onChange={(e) => setDraft(e.currentTarget.value)}
-            className="w-full rounded-lg bg-sunken px-2.5 py-1.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus"
+            className="w-full rounded-lg bg-sunken px-2.5 py-1.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well"
           />
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="accent" disabled={draft === null || draft.trim() === item.text || draft.trim().length < 3} onClick={() => void act(() => call("PATCH", base, { text: (draft ?? "").trim(), rev: item.rev }))}>
@@ -384,7 +384,7 @@ function NoteDetail(props: { id: string; now: number; changed: () => void; bump:
         <div className="space-y-2">
           <p className="text-xs font-medium text-muted">This could replace one of these. Which one?</p>
           {d.mayCorrect.map((c) => (
-            <div key={c.id} className="flex flex-wrap items-center gap-2 rounded-lg bg-sunken px-3 py-2">
+            <div key={c.id} className="flex flex-wrap items-center gap-2 rounded-lg bg-sunken px-3 py-2 shadow-well">
               <span className="min-w-0 flex-1 text-sm [overflow-wrap:anywhere]">{c.text}</span>
               <Button size="xs" variant="accent" onClick={() => void act(() => call("POST", `${base}/approve`, { replaces: c.id }))}>
                 Replace this one
@@ -402,7 +402,7 @@ function NoteDetail(props: { id: string; now: number; changed: () => void; bump:
         <h3 className="mb-1 text-xs font-medium text-muted">Where it came from</h3>
         <ul className="space-y-1.5">
           {d.sources.map((s) => (
-            <li key={s.id} className="rounded-lg bg-sunken px-3 py-2 text-xs">
+            <li key={s.id} className="rounded-lg bg-sunken px-3 py-2 text-xs shadow-well">
               <span className="text-muted">
                 {s.kind.replace("_", " ")}, {day(s.observedAt)}, {s.trust === "user" ? "you" : s.trust}
               </span>
@@ -507,7 +507,7 @@ function Preview() {
               if (e.key === "Enter" && text.trim()) void show();
             }}
             placeholder="where do the release notes go?"
-            className="h-8 min-w-0 flex-1 rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+            className="h-8 min-w-0 flex-1 rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
           />
           <Button size="md" variant="secondary" disabled={!text.trim()} onClick={() => void show()}>
             Show
@@ -534,7 +534,7 @@ function Preview() {
             {out.wouldAdd ? (
               <details className="text-xs">
                 <summary className="cursor-pointer text-muted">The exact block</summary>
-                <pre className="mt-1 max-h-72 overflow-auto rounded-lg bg-sunken p-3 font-mono text-2xs whitespace-pre-wrap text-fg">{out.text}</pre>
+                <pre className="mt-1 max-h-72 overflow-auto rounded-lg bg-sunken p-3 font-mono text-2xs whitespace-pre-wrap text-fg shadow-well">{out.text}</pre>
               </details>
             ) : null}
           </div>

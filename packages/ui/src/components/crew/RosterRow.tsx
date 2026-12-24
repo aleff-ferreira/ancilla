@@ -496,7 +496,7 @@ export const NeedRow = forwardRef<HTMLDivElement, NeedRowProps>(function NeedRow
         {need.command ? (
           <span
             className={cn(
-              "inline-flex h-5 min-w-0 items-center truncate rounded-[5px] bg-sunken px-1.5 text-[11.5px] text-fg shadow-[0_0_0_1px_var(--border)]",
+              "inline-flex h-5 min-w-0 items-center truncate rounded-[5px] bg-sunken px-1.5 text-[11.5px] text-fg shadow-well",
               !isInputQuery && "font-mono",
             )}
           >

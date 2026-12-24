@@ -55,7 +55,7 @@ function ItemDisclosureRow({ icon, label, chip, mono, detail, trailing, body, pr
         {canExpand && <CaretRightIcon size={13} className={cn("absolute text-subtle opacity-0 transition-[opacity,transform] duration-150 ease-out group-hover/row:opacity-100 group-focus-visible/row:opacity-100", expanded && "rotate-90 opacity-100")} />}
       </span>
       <span className={cn("shrink-0 text-sm font-medium", tone === "danger" ? "text-danger-text" : "text-fg")}>{label}</span>
-      {chip && <span className={cn("min-w-0 truncate rounded-md bg-sunken px-1.5 py-[3px] text-xs leading-4 text-muted shadow-[0_0_0_1px_var(--border)]", mono && "font-mono text-[11.5px]")}>{chip}</span>}
+      {chip && <span className={cn("min-w-0 truncate rounded-md bg-sunken px-1.5 py-[3px] text-xs leading-4 text-muted shadow-well", mono && "font-mono text-[11.5px]")}>{chip}</span>}
       {detail && <span className="min-w-0 truncate text-sm text-subtle">{detail}</span>}
       <span className="min-w-2 flex-1" />
       {trailing}
@@ -111,7 +111,7 @@ export function OutputBlock(props: { text: string; truncated?: boolean; label?: 
 
   const totalByteLength = validStored?.ref.byteLen;
 
-  return <div className="overflow-hidden rounded-xl border border-line/80 bg-sunken/90 shadow-[var(--rim-top)]">{props.label && <div className="px-3 pt-2 font-sans text-2xs font-medium text-subtle">{props.label}</div>}<pre className="max-h-72 overflow-x-hidden overflow-y-auto px-3 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap text-muted [overflow-wrap:anywhere]">{sanitized}</pre>{props.truncated && !paginated?.eof && (<div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line px-3 py-1.5"><p className="min-w-0 flex-1 text-2xs text-subtle">{err ? <span className="text-danger-text">{err}</span> : paginated ? `Showing the first ${prettyBytes(paginated.next)}${totalByteLength ? ` of ${prettyBytes(totalByteLength)}` : ""}.` : validStored ? `Output was trimmed here${totalByteLength ? `; the full log is ${prettyBytes(totalByteLength)}` : ""}.` : "Output was trimmed here; the full log is in the session."}</p>{validStored && <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" loading={loading} onClick={() => void handleFetchMore()}>{paginated ? "Show more" : "Show full output"}</Button>}</div>)}</div>;
+  return <div className="overflow-hidden rounded-xl border border-transparent bg-sunken/90 shadow-well">{props.label && <div className="px-3 pt-2 font-sans text-2xs font-medium text-subtle">{props.label}</div>}<pre className="max-h-72 overflow-x-hidden overflow-y-auto px-3 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap text-muted [overflow-wrap:anywhere]">{sanitized}</pre>{props.truncated && !paginated?.eof && (<div className="flex flex-wrap items-center gap-x-3 gap-y-1 groove-t px-3 py-1.5"><p className="min-w-0 flex-1 text-2xs text-subtle">{err ? <span className="text-danger-text">{err}</span> : paginated ? `Showing the first ${prettyBytes(paginated.next)}${totalByteLength ? ` of ${prettyBytes(totalByteLength)}` : ""}.` : validStored ? `Output was trimmed here${totalByteLength ? `; the full log is ${prettyBytes(totalByteLength)}` : ""}.` : "Output was trimmed here; the full log is in the session."}</p>{validStored && <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" loading={loading} onClick={() => void handleFetchMore()}>{paginated ? "Show more" : "Show full output"}</Button>}</div>)}</div>;
 }
 
 function resolveStoredOutput(item: MspItem, sid?: string): StoredOutput | null {
@@ -170,7 +170,7 @@ const HighlightedDiffLine = memo(function HighlightedDiffLine({ text, language }
 });
 
 function DiffDisplayContainer({ lines, language }: { lines: DiffLine[]; language: string | null }) {
-  return <div className="overflow-hidden rounded-xl border border-line/80 bg-sunken/90 shadow-[var(--rim-top)]"><div className="max-h-80 overflow-x-hidden overflow-y-auto py-1 font-mono text-xs leading-[1.65]">{lines.map((line, idx) => (<div key={idx} className={cn("flex pr-3", line.kind === "add" && "bg-diff-add", line.kind === "del" && "bg-diff-del", line.kind === "meta" && "text-subtle")}><span className={cn("w-6 shrink-0 text-center select-none", line.kind === "add" ? "text-ok-text" : line.kind === "del" ? "text-danger-text" : "text-subtle")} aria-hidden="true">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}</span><span className={cn("min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]", line.kind === "ctx" || line.kind === "meta" ? "text-muted" : "text-fg")}>{line.kind === "meta" ? (line.text || " ") : <HighlightedDiffLine text={line.text} language={language} />}</span></div>))}</div></div>;
+  return <div className="overflow-hidden rounded-xl border border-transparent bg-sunken/90 shadow-well"><div className="max-h-80 overflow-x-hidden overflow-y-auto py-1 font-mono text-xs leading-[1.65]">{lines.map((line, idx) => (<div key={idx} className={cn("flex pr-3", line.kind === "add" && "bg-diff-add", line.kind === "del" && "bg-diff-del", line.kind === "meta" && "text-subtle")}><span className={cn("w-6 shrink-0 text-center select-none", line.kind === "add" ? "text-ok-text" : line.kind === "del" ? "text-danger-text" : "text-subtle")} aria-hidden="true">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}</span><span className={cn("min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]", line.kind === "ctx" || line.kind === "meta" ? "text-muted" : "text-fg")}>{line.kind === "meta" ? (line.text || " ") : <HighlightedDiffLine text={line.text} language={language} />}</span></div>))}</div></div>;
 }
 
 export function DiffBlock(props: { diff: DiffView }) {
@@ -315,13 +315,13 @@ export function MachineToolBody({
             </span>
           ) : null}
           {receiptElapsedMs !== null ? (
-            <span className="rounded-md bg-sunken px-1.5 py-0.5 font-mono text-muted">
+            <span className="rounded-md bg-sunken px-1.5 py-0.5 font-mono text-muted shadow-tag">
               {formatDuration(receiptElapsedMs) || `${Math.round(receiptElapsedMs)}ms`}
             </span>
           ) : null}
           {activeWindow ? (
             <span
-              className="max-w-[260px] truncate rounded-md bg-sunken px-1.5 py-0.5 text-muted"
+              className="max-w-[260px] truncate rounded-md bg-sunken px-1.5 py-0.5 text-muted shadow-tag"
               title={`${activeWindow.appName} — ${activeWindow.title}${activeWindowPid !== null ? ` (pid ${activeWindowPid})` : ""}`}
             >
               {activeWindow.appName}
@@ -329,19 +329,19 @@ export function MachineToolBody({
             </span>
           ) : null}
           {focusedElement ? (
-            <span className="max-w-[220px] truncate rounded-md bg-sunken px-1.5 py-0.5 font-mono text-muted">
+            <span className="max-w-[220px] truncate rounded-md bg-sunken px-1.5 py-0.5 font-mono text-muted shadow-tag">
               #{focusedElement.ref} {focusedElement.role}
               {focusedElement.name ? ` "${focusedElement.name}"` : ""}
             </span>
           ) : null}
           {changedRect ? (
-            <span className="rounded-md bg-sunken px-1.5 py-0.5 font-mono text-muted">
+            <span className="rounded-md bg-sunken px-1.5 py-0.5 font-mono text-muted shadow-tag">
               Δ {Math.round(changedRect.width)}×{Math.round(changedRect.height)} @{" "}
               {Math.round(changedRect.x)},{Math.round(changedRect.y)}
             </span>
           ) : null}
           {targetBound ? (
-            <span className="rounded-md bg-sunken px-1.5 py-0.5 font-mono text-muted">
+            <span className="rounded-md bg-sunken px-1.5 py-0.5 font-mono text-muted shadow-tag">
               pid {targetBound.pid}
             </span>
           ) : null}
@@ -349,7 +349,7 @@ export function MachineToolBody({
       ) : null}
 
       {timingsEntries.length > 0 ? (
-        <details className="rounded-lg border border-line/70 bg-sunken/70 px-2.5 py-1.5 text-2xs">
+        <details className="rounded-lg border border-line/70 bg-sunken/70 px-2.5 py-1.5 text-2xs shadow-well">
           <summary className="cursor-pointer font-medium text-muted select-none">
             Timings ({timingsEntries.length} clocks)
           </summary>
@@ -374,7 +374,7 @@ export function MachineToolBody({
       ) : null}
 
       {summaryText ? (
-        <pre className="max-h-52 overflow-x-hidden overflow-y-auto rounded-xl border border-line/80 bg-sunken/90 px-3 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap text-fg/90 [overflow-wrap:anywhere]">
+        <pre className="max-h-52 overflow-x-hidden overflow-y-auto rounded-xl border border-line/80 bg-sunken/90 px-3 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap text-fg/90 [overflow-wrap:anywhere] shadow-well">
           {summaryText}
         </pre>
       ) : null}
@@ -393,7 +393,7 @@ export function MachineToolBody({
               return (
                 <span
                   key={idx}
-                  className="inline-flex items-center gap-1 rounded-md border border-line bg-sunken px-2 py-0.5 font-mono text-2xs text-muted"
+                  className="inline-flex items-center gap-1 rounded-md border border-line bg-sunken px-2 py-0.5 font-mono text-2xs text-muted shadow-tag"
                 >
                   <FileImageIcon size={11} />
                   <span>{dims}</span>
@@ -404,7 +404,7 @@ export function MachineToolBody({
               );
             })}
             {images.length === 0 && imagesCount > 0 ? (
-              <span className="inline-flex items-center gap-1 rounded-md border border-line bg-sunken px-2 py-0.5 font-mono text-2xs text-muted">
+              <span className="inline-flex items-center gap-1 rounded-md border border-line bg-sunken px-2 py-0.5 font-mono text-2xs text-muted shadow-tag">
                 <FileImageIcon size={11} />
                 {imagesCount} capture{imagesCount === 1 ? "" : "s"}
               </span>
@@ -436,7 +436,7 @@ export function MachineToolBody({
         </div>
       ) : null}
 
-      <details className="rounded-lg border border-line/60 bg-sunken/50 px-2.5 py-1.5 text-2xs">
+      <details className="rounded-lg border border-line/60 bg-sunken/50 px-2.5 py-1.5 text-2xs shadow-well">
         <summary className="cursor-pointer font-medium text-subtle select-none">
           Raw payload
         </summary>
@@ -486,7 +486,7 @@ export const ToolRow = memo(function ToolRow({ item, gate, answers, sessionId }:
   } else if (machineParsed?.receipt) {
     statusOrnament = (
       <span className="flex shrink-0 items-center gap-1.5 font-mono text-2xs text-subtle tabular-nums">
-        <span className="rounded bg-sunken px-1 py-0.5 uppercase text-muted">{machineParsed.receipt.tier}</span>
+        <span className="rounded bg-sunken px-1 py-0.5 uppercase text-muted shadow-tag">{machineParsed.receipt.tier}</span>
         <span>{formatDuration(machineParsed.receipt.elapsedMs) || `${machineParsed.receipt.elapsedMs}ms`}</span>
       </span>
     );
@@ -659,7 +659,7 @@ function SubagentActionControls({ item, sessionId, subagentId }: { item: MspItem
 
   return (
     <div className="flex flex-col gap-2">
-      <form className="flex items-center gap-1.5" onSubmit={(evt) => { evt.preventDefault(); handleFormSubmit(); }}><input value={promptMessage} onChange={(evt) => setPromptMessage(evt.target.value)} disabled={operationBusy} aria-label={isActive ? "Message this subagent" : "Give this subagent a follow-up task"} placeholder={isActive ? "Tell this subagent something" : "Give it a follow-up task"} className="h-7 min-w-0 flex-1 rounded-md bg-sunken px-2 text-sm text-fg shadow-[0_0_0_1px_var(--border)] outline-none placeholder:text-subtle focus-visible:shadow-[0_0_0_1px_var(--focus-ring)]" /><Button type="submit" size="sm" variant="secondary" disabled={!promptMessage.trim()} loading={operationBusy}><PaperPlaneRightIcon size={12} /> Send</Button></form><div className="flex flex-wrap items-center gap-1">{isActive && (<><Button size="sm" variant="ghost" disabled={operationBusy} onClick={() => dispatchSubagentCommand("interrupt")}>Pause at next step</Button><Button size="sm" variant="ghost" disabled={operationBusy} onClick={() => dispatchSubagentCommand("stop")}><StopCircleIcon size={13} /> Stop</Button></>)}{childStatus === "resultReady" && <Button size="sm" variant="ghost" disabled={operationBusy} onClick={() => dispatchSubagentCommand("readResult")}>Take the result</Button>}{childStatus === "recoveryPending" && <Button size="sm" variant="ghost" disabled={operationBusy} onClick={() => dispatchSubagentCommand("resume")}>Resume</Button>}{!isActive && (childStatus === "closed" || FAILURE_STATUS_KEYS.has(item.status)) && <Button size="sm" variant="ghost" disabled={operationBusy} onClick={() => dispatchSubagentCommand("reopen")}>Reopen</Button>}{!isActive && childStatus !== "closed" && childStatus !== "closing" && <Button size="sm" variant="ghost" disabled={operationBusy} onClick={() => dispatchSubagentCommand("close")}>Close</Button>}</div>
+      <form className="flex items-center gap-1.5" onSubmit={(evt) => { evt.preventDefault(); handleFormSubmit(); }}><input value={promptMessage} onChange={(evt) => setPromptMessage(evt.target.value)} disabled={operationBusy} aria-label={isActive ? "Message this subagent" : "Give this subagent a follow-up task"} placeholder={isActive ? "Tell this subagent something" : "Give it a follow-up task"} className="h-7 min-w-0 flex-1 rounded-md bg-sunken px-2 text-sm text-fg shadow-well outline-none placeholder:text-subtle focus-visible:shadow-[0_0_0_1px_var(--focus-ring)]" /><Button type="submit" size="sm" variant="secondary" disabled={!promptMessage.trim()} loading={operationBusy}><PaperPlaneRightIcon size={12} /> Send</Button></form><div className="flex flex-wrap items-center gap-1">{isActive && (<><Button size="sm" variant="ghost" disabled={operationBusy} onClick={() => dispatchSubagentCommand("interrupt")}>Pause at next step</Button><Button size="sm" variant="ghost" disabled={operationBusy} onClick={() => dispatchSubagentCommand("stop")}><StopCircleIcon size={13} /> Stop</Button></>)}{childStatus === "resultReady" && <Button size="sm" variant="ghost" disabled={operationBusy} onClick={() => dispatchSubagentCommand("readResult")}>Take the result</Button>}{childStatus === "recoveryPending" && <Button size="sm" variant="ghost" disabled={operationBusy} onClick={() => dispatchSubagentCommand("resume")}>Resume</Button>}{!isActive && (childStatus === "closed" || FAILURE_STATUS_KEYS.has(item.status)) && <Button size="sm" variant="ghost" disabled={operationBusy} onClick={() => dispatchSubagentCommand("reopen")}>Reopen</Button>}{!isActive && childStatus !== "closed" && childStatus !== "closing" && <Button size="sm" variant="ghost" disabled={operationBusy} onClick={() => dispatchSubagentCommand("close")}>Close</Button>}</div>
     </div>
   );
 }

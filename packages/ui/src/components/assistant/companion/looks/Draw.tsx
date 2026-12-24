@@ -72,7 +72,7 @@ export function DrawTab(props: DrawProps) {
   }
 
   return (
-    <div className="rounded-xl bg-sunken p-4 shadow-[0_0_0_1px_var(--border)]">
+    <div className="rounded-xl bg-sunken p-4 shadow-well">
       <p className="text-sm font-medium text-fg">Draw it in pixels</p>
       <p className="mt-1 text-xs text-muted text-pretty">
         Paint a small picture cell by cell, with the tools you would expect: a pencil, a fill, mirroring, undo. Give each mood its own frames, or leave a mood out and it wears the resting picture and moves in its own way. You can start from a picture too.

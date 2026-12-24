@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useApp, useController, useNow } from "../../app/context.js";
 import { durationText } from "../../model/crew.js";
 import { formatTokens } from "../../model/format.js";
@@ -6,8 +6,6 @@ import { providerBadgeName } from "../../model/models.js";
 import {
   ORCHESTRATOR_PHASE_LABEL,
   ORCHESTRATOR_STATUS_LABEL,
-  TELEMETRY_BURST_DECAY_MS,
-  computeTelemetryBurstEnergy,
   extractActiveFaultLines,
   formatDispatchPlacementLabel,
   hasHarborIntegrityAlert,
@@ -19,17 +17,18 @@ import {
   summarizeRunParticipation,
   waveKindToSynapticEdgeKind,
 } from "../../model/orchestrator.js";
+import { fieldEventsBetween, fieldIds, verdictPhase } from "../../model/orchestratorField.js";
 import {
-  ProceduralCanvas,
-  drawSynapticField2D,
-  isDarkThemeActive,
+  SynapticField,
+  localFrame,
   useReducedMotionPreference,
   useRenderCapabilities,
   type ConduitTone,
-  type ProceduralCanvasFrame,
+  type FieldCard,
   type SynapticConduitItem,
   type SynapticConvergenceSpec,
   type SynapticFaultLineItem,
+  type SynapticFieldHandle,
   type SynapticNodeItem,
   type SynapticPoint,
 } from "../../rendering/index.js";
@@ -168,7 +167,7 @@ export function OrchestratorLiveChangeComposer({
           ...(kind === "permission" ? { newWorkspaceAccess } : {}),
         });
       }}
-      className="flex flex-col gap-2 rounded-xl border border-cyber-line/45 bg-sunken/60 p-3 text-xs"
+      className="flex flex-col gap-2 rounded-xl border border-cyber-line/45 bg-sunken/60 p-3 text-xs shadow-well"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="font-mono text-[10px] font-semibold tracking-wider text-cyber-text uppercase">
@@ -324,8 +323,8 @@ export function ArtifactInspector({
   const hasPlacementMeta = Boolean(placementLabel || dispatch.placementReason || overheadMs !== null);
 
   return (
-    <div className="mt-2.5 flex flex-col gap-3 rounded-xl border border-cyber/35 bg-sunken/75 p-4 text-xs shadow-[var(--ao-contact)]">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/60 pb-2.5">
+    <div className="mt-2.5 flex flex-col gap-3 rounded-xl border border-cyber/35 bg-sunken/75 p-4 text-xs shadow-well">
+      <div className="flex flex-wrap items-center justify-between gap-2 groove-b pb-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <span className="rounded bg-cyber-soft px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-cyber-text">
             {artifact?.artifactId ?? dispatch.dispatchId}
@@ -452,7 +451,7 @@ export function ArtifactInspector({
               </div>
             ) : null}
             {artifact?.evidenceSources?.length ? (
-              <div className="flex flex-wrap gap-1.5 border-t border-line/40 pt-1.5">
+              <div className="flex flex-wrap gap-1.5 groove-t pt-1.5">
                 {artifact.evidenceSources.map((src) => (
                   <code
                     key={src.sourceId}
@@ -535,7 +534,7 @@ function WaveSection({
                   : "Execute";
 
   return (
-    <div className="flex flex-col gap-2.5 rounded-xl border border-line/70 bg-sunken/35 p-3 shadow-[var(--rim-top)]">
+    <div className="flex flex-col gap-2.5 rounded-xl border border-transparent bg-sunken/35 p-3 shadow-well">
       <button
         type="button"
         aria-expanded={isOpen}
@@ -593,18 +592,17 @@ function WaveSection({
               onClick={() => onSelectDispatch(d.dispatchId)}
               data-dispatch-status={d.status}
               data-aborted-stale={d.abortedStale ? "true" : undefined}
-              className={cn(
-                "orchestrator-node group flex flex-col gap-2 rounded-xl border p-3 text-left shadow-[var(--rim-top)] transition-[border-color,background-color,box-shadow] duration-150",
-                isSelected
-                  ? "border-cyber bg-raised shadow-[var(--shadow-soft)]"
-                  : d.abortedStale
-                    ? "border-warn-line/75 bg-raised/85"
-                    : d.status === "running" && runLive
-                      ? "border-cyber/55 bg-raised/90"
-                      : d.status === "failed" || d.status === "timed_out"
-                        ? "border-danger/40 bg-danger-soft/35"
-                        : "border-line/75 bg-raised/70 hover:border-line-strong hover:bg-raised",
-              )}
+              data-tone={
+                d.abortedStale
+                  ? "warn"
+                  : d.status === "running" && runLive
+                    ? "cyber"
+                    : d.status === "failed" || d.status === "timed_out"
+                      ? "danger"
+                      : undefined
+              }
+              aria-current={isSelected || undefined}
+              className="orchestrator-node plate plate-press group flex flex-col gap-2 rounded-xl p-3 text-left"
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -617,7 +615,7 @@ function WaveSection({
                   </span>
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
-                  <span className="rounded bg-sunken px-1.5 py-px font-mono text-[10px] text-subtle">
+                  <span className="rounded bg-sunken px-1.5 py-px font-mono text-[10px] text-subtle shadow-tag">
                     {providerBadgeName(d.providerId)}
                   </span>
                   <span
@@ -674,7 +672,7 @@ function WaveSection({
                       </span>
                     ) : null}
                     {d.perspective ? (
-                      <span className="rounded bg-sunken/90 px-1.5 py-px font-mono text-[9.5px] text-muted">
+                      <span className="rounded bg-sunken/90 px-1.5 py-px font-mono text-[9.5px] text-muted shadow-tag">
                         {d.perspective}
                       </span>
                     ) : null}
@@ -825,19 +823,14 @@ function modeColorVar(mode: OrchestratorDispatchView["mode"]): string {
   }
 }
 
-function dispatchBorderStyle(
-  status: OrchestratorDispatchView["status"],
-  abortedStale: boolean,
-  isSelected: boolean,
-  runLive: boolean,
-): string {
-  if (isSelected) return "border-cyber bg-raised shadow-[var(--shadow-soft)]";
-  if (abortedStale) return "border-warn-line/75 bg-raised/85";
-  if (status === "failed" || status === "timed_out") return "border-danger/60 bg-danger-soft/20";
-  if (status === "completed") return "border-ok/55 bg-raised/95";
-  if (status === "running" && runLive) return "border-cyber/75 bg-raised/95 shadow-[var(--ao-contact)]";
-  if (status === "queued") return "border-dashed border-line-strong/80 bg-raised/75";
-  return "border-line/75 bg-raised/85";
+/** What a dispatch's nucleus is doing, as the stylesheet knows it: the light in its edge and body follows from this alone. */
+function dispatchNodeState(status: OrchestratorDispatchView["status"], abortedStale: boolean, runLive: boolean): string {
+  if (abortedStale) return "warn";
+  if (status === "failed" || status === "timed_out") return "failed";
+  if (status === "completed") return "done";
+  if (status === "running" && runLive) return "running";
+  if (status === "queued") return "queued";
+  return "rest";
 }
 
 function dispatchDotColor(
@@ -857,7 +850,7 @@ function dispatchDotColor(
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export interface FlowCanvasSpec {
-  readonly conduits: readonly (SynapticConduitItem & { readonly burstId?: string })[];
+  readonly conduits: readonly SynapticConduitItem[];
   readonly nodes: readonly SynapticNodeItem[];
   readonly faultLines: readonly SynapticFaultLineItem[];
   readonly harborAlert: boolean;
@@ -885,6 +878,8 @@ export function buildFlowTopologySpec(params: {
   leadActive: boolean;
   synthActive: boolean;
   synthCompleted: boolean;
+  /** Height of the blackboard bus: what passes a whole wave by runs along it instead of behind that wave's cards. */
+  busY?: number;
 }): FlowCanvasSpec {
   const {
     run,
@@ -901,14 +896,17 @@ export function buildFlowTopologySpec(params: {
     leadActive,
     synthActive,
     synthCompleted,
+    busY,
   } = params;
+  const busFor = (fromCol: number, toCol: number): { lane?: number } => (busY !== undefined && toCol - fromCol > 1 ? { lane: busY } : {});
 
   const hasWaves = shownWaves.length > 0;
   const harborAlert = hasHarborIntegrityAlert(run.harborSummary);
-  const conduits: Array<SynapticConduitItem & { readonly burstId?: string }> = [];
+  const conduits: SynapticConduitItem[] = [];
   const nodes: SynapticNodeItem[] = [
-    { x: leadPort.x, y: leadPort.y, r: 2.7, tone: "brand", active: leadActive, halo: leadActive },
+    { id: fieldIds.lead, x: leadPort.x, y: leadPort.y, r: 2.7, tone: "brand", active: leadActive, halo: leadActive },
     {
+      id: fieldIds.synth,
       x: synthPort.x,
       y: synthPort.y,
       r: 2.7,
@@ -953,8 +951,8 @@ export function buildFlowTopologySpec(params: {
               : isEffectiveRunning
                 ? "cyber"
                 : "muted";
-        nodes.push({ x: box.left.x, y: box.left.y, r: 2, tone: nTone, active: isEffectiveRunning, halo: false });
-        nodes.push({ x: box.right.x, y: box.right.y, r: 2, tone: nTone, active: isEffectiveRunning, halo: false });
+        nodes.push({ id: fieldIds.portIn(d.dispatchId), x: box.left.x, y: box.left.y, r: 2, tone: nTone, active: isEffectiveRunning, halo: false, quiet: true });
+        nodes.push({ id: fieldIds.portOut(d.dispatchId), x: box.right.x, y: box.right.y, r: 2, tone: nTone, active: isEffectiveRunning, halo: false, quiet: true });
       }
       placedCols.push(col);
     });
@@ -973,17 +971,17 @@ export function buildFlowTopologySpec(params: {
         if (wIdx === 0) {
           const edgeKind = waveKindToSynapticEdgeKind(waveKind, { fromLead: true });
           conduits.push({
+            id: fieldIds.fromLead(d.dispatchId),
+            fromPort: fieldIds.lead,
+            toPort: fieldIds.portIn(d.dispatchId),
             from: leadPort,
             to: target.left,
             kind: edgeKind,
             tone: isAbortedStale ? "warn" : isFailed ? "danger" : isDone ? "ok" : isEffectiveRunning ? "cyber" : modeConduitTone(d.mode),
             active: isEffectiveRunning,
             abortedStale: isAbortedStale,
-            bidirectional: edgeKind === "debate",
             weight: isSelected ? 1.4 : 1,
-            phaseOffset: idx * 0.25,
-            gateAt: isEffectiveRunning ? 0.52 : undefined,
-            burstId: d.dispatchId,
+            gateAt: 0.52,
           });
           return;
         }
@@ -994,7 +992,13 @@ export function buildFlowTopologySpec(params: {
           const verifySrc = placedByArtifact.get(d.verifyArtifactId);
           if (verifySrc && verifySrc.waveIdx < wIdx) {
             linkedFromPriorWave = true;
+            const verdict = d.artifactId ? artifactsById.get(d.artifactId)?.verdict : null;
             conduits.push({
+              id: fieldIds.between(verifySrc.dispatch.dispatchId, d.dispatchId),
+              fromPort: fieldIds.portOut(verifySrc.dispatch.dispatchId),
+              toPort: fieldIds.portIn(d.dispatchId),
+              phase: verdictPhase(verdict),
+              ...busFor(verifySrc.waveIdx, wIdx),
               from: verifySrc.right,
               to: target.left,
               kind: "verify",
@@ -1002,9 +1006,6 @@ export function buildFlowTopologySpec(params: {
               active: isEffectiveRunning,
               abortedStale: isAbortedStale,
               weight: isSelected || selectedDispatchId === verifySrc.dispatch.dispatchId ? 1.45 : 1,
-              phaseOffset: idx * 0.22,
-              gateAt: 0.5,
-              burstId: d.dispatchId,
             });
           }
         }
@@ -1016,6 +1017,10 @@ export function buildFlowTopologySpec(params: {
           linkedFromPriorWave = true;
           const depKind = waveKindToSynapticEdgeKind(waveKind, { isVerify: false });
           conduits.push({
+            id: fieldIds.between(src.dispatch.dispatchId, d.dispatchId),
+            fromPort: fieldIds.portOut(src.dispatch.dispatchId),
+            toPort: fieldIds.portIn(d.dispatchId),
+            ...busFor(src.waveIdx, wIdx),
             from: src.right,
             to: target.left,
             kind: depKind,
@@ -1030,11 +1035,8 @@ export function buildFlowTopologySpec(params: {
                     : "muted",
             active: isEffectiveRunning,
             abortedStale: isAbortedStale,
-            bidirectional: depKind === "debate",
             weight: isSelected || selectedDispatchId === src.dispatch.dispatchId ? 1.45 : 1,
-            phaseOffset: idx * 0.22,
-            gateAt: isEffectiveRunning ? 0.5 : undefined,
-            burstId: d.dispatchId,
+            gateAt: 0.5,
           });
         }
 
@@ -1042,17 +1044,18 @@ export function buildFlowTopologySpec(params: {
         if (!linkedFromPriorWave) {
           const leadEdgeKind = waveKindToSynapticEdgeKind(waveKind, { fromLead: true });
           conduits.push({
+            id: fieldIds.fromLead(d.dispatchId),
+            fromPort: fieldIds.lead,
+            toPort: fieldIds.portIn(d.dispatchId),
+            ...busFor(-1, wIdx),
             from: leadPort,
             to: target.left,
             kind: leadEdgeKind,
             tone: isAbortedStale ? "warn" : isFailed ? "danger" : isDone ? "ok" : isEffectiveRunning ? "cyber" : modeConduitTone(d.mode),
             active: isEffectiveRunning,
             abortedStale: isAbortedStale,
-            bidirectional: leadEdgeKind === "debate",
             weight: isSelected ? 1.4 : 1,
-            phaseOffset: idx * 0.25,
-            gateAt: isEffectiveRunning ? 0.5 : undefined,
-            burstId: d.dispatchId,
+            gateAt: 0.5,
           });
         }
       });
@@ -1066,15 +1069,19 @@ export function buildFlowTopologySpec(params: {
         if (!hasCommittedArtifact) continue;
         const isSelected = selectedDispatchId === d.dispatchId;
         conduits.push({
+          id: fieldIds.toSynth(d.dispatchId),
+          fromPort: fieldIds.portOut(d.dispatchId),
+          toPort: fieldIds.synth,
+          ...busFor(item.waveIdx, placedCols.length),
           from: item.right,
           to: synthPort,
           kind: "synth",
           tone: synthCompleted ? "ok" : synthActive ? "cyber" : "ok",
+          sourceTone: "ok",
           active: synthActive,
           weight: isSelected ? 1.45 : 1,
-          phaseOffset: 0.2,
-          gateAt: synthActive ? 0.55 : undefined,
-          burstId: `synth:${d.dispatchId}`,
+          // On the shared bus the gates of several conduits would fall in arbitrary places.
+          gateAt: synthActive && item.waveIdx === placedCols.length - 1 ? 0.55 : undefined,
         });
       }
     }
@@ -1086,16 +1093,18 @@ export function buildFlowTopologySpec(params: {
         .map((id) => placedByArtifact.get(id))
         .filter((x): x is NonNullable<typeof x> => Boolean(x));
       if (endpoints.length >= 2) {
+        // Between the facing edges, where the gap is: a line from centre to centre would run hidden under the cards.
+        const [a, b] = endpoints[0]!.waveIdx <= endpoints[1]!.waveIdx ? [endpoints[0]!, endpoints[1]!] : [endpoints[1]!, endpoints[0]!];
         faultLines.push({
           claim: fl.claim,
-          from: endpoints[0]!.center,
-          to: endpoints[1]!.center,
+          from: a.right,
+          to: a.waveIdx === b.waveIdx ? b.right : b.left,
           severity: fl.severity,
         });
       } else if (endpoints.length === 1) {
         faultLines.push({
           claim: fl.claim,
-          from: endpoints[0]!.center,
+          from: endpoints[0]!.right,
           to: synthPort,
           severity: fl.severity,
         });
@@ -1109,21 +1118,22 @@ export function buildFlowTopologySpec(params: {
       }
     }
   } else {
-    // Planning / Initializing stage: Lead -> planned executors (no fake Synthesis streams)
-    run.blueprint.executors.forEach((ex, idx) => {
+    // Planning: the Lead is thinking and has asked nobody yet, so the fibres to the planned executors are wired and dark.
+    run.blueprint.executors.forEach((ex) => {
       const box = planBoxes.get(ex.agentKey);
       if (!box) return;
       const tone = modeConduitTone(ex.executionMode);
-      nodes.push({ x: box.left.x, y: box.left.y, r: 2, tone, active: leadActive, halo: false });
+      nodes.push({ id: `${fieldIds.plan(ex.agentKey)}:in`, x: box.left.x, y: box.left.y, r: 2, tone, active: false, halo: false, quiet: true });
       conduits.push({
+        id: fieldIds.plan(ex.agentKey),
+        fromPort: fieldIds.lead,
+        toPort: `${fieldIds.plan(ex.agentKey)}:in`,
         from: leadPort,
         to: box.left,
         kind: "lead",
-        tone: leadActive ? "cyber" : tone,
-        active: leadActive,
-        phaseOffset: idx * 0.22,
-        gateAt: leadActive ? 0.56 : undefined,
-        burstId: "__run__",
+        tone,
+        active: false,
+        gateAt: 0.56,
       });
     });
   }
@@ -1150,20 +1160,13 @@ export function buildFlowTopologySpec(params: {
   return { conduits, nodes, faultLines, harborAlert, convergence };
 }
 
-interface TelemetrySnapshotEntry {
-  readonly toolCalls: number;
-  readonly outputTokens: number;
-  readonly preview: string | null;
-  readonly status: string;
-}
-
 /**
- * Living Neural Intelligence Emergence Flow diagram for OrchestratorRunRow.
- * Uses Hybrid ProceduralCanvas + accessible DOM node cards with strict runtime truthfulness:
- * - Zero SVG <feGaussianBlur> or infinite SMIL <animateMotion> loops
- * - Edges drawn ONLY for real runtime relationships (Lead -> dispatch, dependsOnArtifacts / verifyArtifactId, committed blackboard -> Synthesis)
- * - Packet bursts trigger/accelerate strictly on real toolCalls, outputTokens, preview, harborSummary, or stateEpoch updates
- * - Terminal runs never display active pulsing auras; queued & abortedStale dispatches never appear as executing
+ * The run as light: the cards are the DOM's, what passes between them is the synaptic field's.
+ * - A conduit exists only for a relationship the runtime recorded (Lead to a dispatch, an artifact read or checked, an
+ *   artifact committed towards Synthesis). It is open while that work runs and settles when it ends.
+ * - A spike travels only for an event between two snapshots (`fieldEventsBetween`): a dispatch begun, tokens come back,
+ *   an artifact handed on. A check is an interferometer: its two arms leave light when it held and cancel when it did not.
+ * - A run that is over holds still; queued and aborted dispatches never look as if they were executing.
  */
 function OrchestratorLiveFlow({
   run,
@@ -1252,64 +1255,12 @@ function OrchestratorLiveFlow({
                 ? "MERGING"
                 : "EMERGENCE";
 
-  // Track real runtime telemetry deltas to trigger genuine 600ms burst packets (never simulated chatter)
-  const prevTelemetryRef = useRef<{
-    dispatches: Map<string, TelemetrySnapshotEntry>;
-    stateEpoch: number;
-    runSig: string;
-  }>({ dispatches: new Map(), stateEpoch: run.resilience?.stateEpoch ?? 1, runSig: "" });
-  const burstUntilRef = useRef<Map<string, number>>(new Map());
-
-  useEffect(() => {
-    const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
-    const prevMap = prevTelemetryRef.current.dispatches;
-    const prevEpoch = prevTelemetryRef.current.stateEpoch;
-    const currentEpoch = run.resilience?.stateEpoch ?? 1;
-    const nextMap = new Map<string, TelemetrySnapshotEntry>();
-    const runSig = `${run.phase}|${run.harborSummary?.status ?? ""}|${run.harborSummary?.executedTests ?? ""}|${currentEpoch}|${run.blackboard.length}`;
-    const runChanged = prevTelemetryRef.current.runSig !== "" && prevTelemetryRef.current.runSig !== runSig;
-
-    for (const w of shownWaves) {
-      for (const d of w.dispatches) {
-        const outTokens = d.usage?.outputTokens ?? 0;
-        const prev = prevMap.get(d.dispatchId);
-        nextMap.set(d.dispatchId, {
-          toolCalls: d.toolCalls,
-          outputTokens: outTokens,
-          preview: d.preview,
-          status: d.status,
-        });
-        if (
-          prev &&
-          (d.toolCalls > prev.toolCalls ||
-            outTokens > prev.outputTokens ||
-            currentEpoch > prevEpoch ||
-            (d.preview !== null && d.preview !== prev.preview) ||
-            (d.status !== prev.status && d.status === "completed"))
-        ) {
-          burstUntilRef.current.set(d.dispatchId, nowMs + TELEMETRY_BURST_DECAY_MS);
-          if (d.artifactId) burstUntilRef.current.set(`synth:${d.dispatchId}`, nowMs + TELEMETRY_BURST_DECAY_MS);
-        }
-      }
-    }
-    if (runChanged || currentEpoch > prevEpoch) {
-      burstUntilRef.current.set("__run__", nowMs + TELEMETRY_BURST_DECAY_MS);
-    }
-    prevTelemetryRef.current = { dispatches: nextMap, stateEpoch: currentEpoch, runSig };
-  }, [shownWaves, run.phase, run.harborSummary, run.resilience?.stateEpoch, run.blackboard.length]);
-
   const stageRef = useRef<HTMLDivElement>(null);
   const leadRef = useRef<HTMLDivElement>(null);
   const synthRef = useRef<HTMLDivElement>(null);
   const nodeRefs = useRef<Map<string, HTMLElement>>(new Map());
-  const flowSpecRef = useRef<FlowCanvasSpec>({
-    conduits: [],
-    nodes: [],
-    faultLines: [],
-    harborAlert: false,
-    convergence: null,
-  });
-  const [staticRedrawTick, setStaticRedrawTick] = useState(0);
+  const fieldRef = useRef<SynapticFieldHandle>(null);
+  const seenRunRef = useRef<OrchestratorRunView | null>(null);
 
   const registerNodeRef = useCallback((key: string, el: HTMLElement | null) => {
     if (el) nodeRefs.current.set(key, el);
@@ -1358,35 +1309,24 @@ function OrchestratorLiveFlow({
     const synthEl = synthRef.current;
     if (!stageEl || !leadEl || !synthEl) return;
 
-    const stageBox = stageEl.getBoundingClientRect();
-    if (stageBox.width <= 0 || stageBox.height <= 0) return;
-
-    const leadBox = leadEl.getBoundingClientRect();
-    const synthBox = synthEl.getBoundingClientRect();
-    const leadPort: SynapticPoint = {
-      x: leadBox.right - stageBox.left,
-      y: leadBox.top + leadBox.height * 0.5 - stageBox.top,
-    };
-    const synthPort: SynapticPoint = {
-      x: synthBox.left - stageBox.left,
-      y: synthBox.top + synthBox.height * 0.5 - stageBox.top,
-    };
-    const synthCenter: SynapticPoint = {
-      x: synthBox.left + synthBox.width * 0.5 - stageBox.left,
-      y: synthBox.top + synthBox.height * 0.5 - stageBox.top,
-    };
+    const boxOf = localFrame(stageEl);
+    if (!boxOf) return;
+    const leadCard = boxOf(leadEl, 12);
+    const synthCard = boxOf(synthEl, 12);
+    const cards: FieldCard[] = [leadCard, synthCard];
+    const leadPort: SynapticPoint = { x: leadCard.x + leadCard.w, y: leadCard.y + leadCard.h / 2 };
+    const synthPort: SynapticPoint = { x: synthCard.x, y: synthCard.y + synthCard.h / 2 };
+    const synthCenter: SynapticPoint = { x: synthCard.x + synthCard.w / 2, y: synthPort.y };
 
     const dispatchBoxes = new Map<string, FlowDispatchGeometry>();
     for (const w of shownWaves) {
       for (const d of w.dispatches) {
         const el = nodeRefs.current.get(d.dispatchId);
         if (!el) continue;
-        const r = el.getBoundingClientRect();
-        dispatchBoxes.set(d.dispatchId, {
-          left: { x: r.left - stageBox.left, y: r.top + r.height * 0.5 - stageBox.top },
-          right: { x: r.right - stageBox.left, y: r.top + r.height * 0.5 - stageBox.top },
-          center: { x: r.left + r.width * 0.5 - stageBox.left, y: r.top + r.height * 0.5 - stageBox.top },
-        });
+        const card = boxOf(el, 9);
+        cards.push(card);
+        const y = card.y + card.h / 2;
+        dispatchBoxes.set(d.dispatchId, { left: { x: card.x, y }, right: { x: card.x + card.w, y }, center: { x: card.x + card.w / 2, y } });
       }
     }
 
@@ -1394,13 +1334,13 @@ function OrchestratorLiveFlow({
     for (const ex of run.blueprint.executors) {
       const el = nodeRefs.current.get(`plan:${ex.agentKey}`);
       if (!el) continue;
-      const r = el.getBoundingClientRect();
-      planBoxes.set(ex.agentKey, {
-        left: { x: r.left - stageBox.left, y: r.top + r.height * 0.5 - stageBox.top },
-      });
+      const card = boxOf(el, 9);
+      cards.push(card);
+      planBoxes.set(ex.agentKey, { left: { x: card.x, y: card.y + card.h / 2 } });
     }
 
-    flowSpecRef.current = buildFlowTopologySpec({
+    const floor = Math.max(...cards.map((card) => card.y + card.h));
+    const spec = buildFlowTopologySpec({
       run,
       live,
       artifactsById,
@@ -1409,67 +1349,43 @@ function OrchestratorLiveFlow({
       leadPort,
       synthPort,
       synthCenter,
-      synthSize: { width: synthBox.width, height: synthBox.height },
+      synthSize: { width: synthCard.w, height: synthCard.h },
       dispatchBoxes,
       planBoxes,
       leadActive,
       synthActive,
       synthCompleted,
+      busY: floor + 9,
     });
+    fieldRef.current?.sync({ ...spec, cards, convergenceCard: synthCard, converging: synthActive, live });
   }, [artifactsById, leadActive, live, run, selectedDispatchId, shownWaves, synthActive, synthCompleted]);
 
   useIsomorphicLayoutEffect(() => {
     measureFlowGeometry();
-    if (!live || reducedMotion) {
-      setStaticRedrawTick((n) => (n + 1) % 1000);
-    }
     const stageEl = stageRef.current;
     if (!stageEl || typeof ResizeObserver === "undefined") return undefined;
-    const observer = new ResizeObserver(() => {
-      measureFlowGeometry();
-      if (!live || reducedMotion) {
-        setStaticRedrawTick((n) => (n + 1) % 1000);
-      }
-    });
+    const observer = new ResizeObserver(() => measureFlowGeometry());
     observer.observe(stageEl);
     return () => observer.disconnect();
-  }, [measureFlowGeometry, flowSignature, live, reducedMotion]);
+  }, [measureFlowGeometry, flowSignature]);
 
-  const onDrawCanvas2D = useCallback((ctx: CanvasRenderingContext2D, frame: ProceduralCanvasFrame) => {
-    const { conduits, nodes, faultLines, harborAlert, convergence } = flowSpecRef.current;
-    const nowMs = frame.now;
-    const resolvedConduits: SynapticConduitItem[] = conduits.map((c) => {
-      if (!c.active || !c.burstId) return c;
-      const until = burstUntilRef.current.get(c.burstId) ?? burstUntilRef.current.get("__run__") ?? 0;
-      const burstEnergy = computeTelemetryBurstEnergy(nowMs, until, TELEMETRY_BURST_DECAY_MS);
-      if (burstEnergy <= 0) return c;
-      return { ...c, burstEnergy, pulseTrigger: burstEnergy };
-    });
+  // The light that moves: what the runtime recorded between the snapshot shown last and this one, and nothing else.
+  useEffect(() => {
+    const before = seenRunRef.current;
+    seenRunRef.current = run;
+    for (const event of fieldEventsBetween(before, run)) {
+      if (event.type === "pulse") fieldRef.current?.pulse(event.conduit, event.energy, { reverse: Boolean(event.reverse) });
+      else fieldRef.current?.charge(event.port, event.energy);
+    }
+  }, [run]);
 
-    drawSynapticField2D(ctx, {
-      width: frame.width,
-      height: frame.height,
-      timeSec: frame.elapsedSec,
-      conduits: resolvedConduits,
-      nodes,
-      faultLines: faultLines.length > 0 ? faultLines : undefined,
-      harborAlert,
-      convergence,
-      darkTheme: isDarkThemeActive(),
-      reducedMotion: frame.reducedMotion,
-      showGrid: true,
-      quality: frame.quality,
-    });
-  }, []);
-
-  const isAnimating = live && !reducedMotion;
   const harborAlert = hasHarborIntegrityAlert(run.harborSummary);
   const activeFaultLines = useMemo(() => extractActiveFaultLines(run), [run]);
   const tamperedCount = run.harborSummary?.tamperedPaths?.length ?? 0;
 
   return (
     <div
-      className="orchestrator-topology-stage relative overflow-hidden rounded-xl border border-line/65 px-3 py-2.5 shadow-[var(--ao-contact)]"
+      className="orchestrator-topology-stage relative overflow-hidden rounded-xl px-3 py-2.5 shadow-well"
       data-orchestrator-flow="true"
       data-flow-executor-total={participation.totalSelected}
       data-harbor-alert={harborAlert ? "true" : undefined}
@@ -1548,14 +1464,14 @@ function OrchestratorLiveFlow({
         </span>
       </div>
 
-      <div ref={stageRef} className="relative overflow-x-auto pb-1">
-        <ProceduralCanvas
-          prefer2D
-          active={isAnimating}
-          priority={isAnimating ? 1 : (staticRedrawTick % 2) * 0.001}
+      <div className="-mx-3 -mt-1 -mb-2.5 overflow-x-auto px-3 pt-1 pb-3.5">
+      <div ref={stageRef} className={cn("relative", waveCols >= 3 ? "min-w-[640px]" : "min-w-[540px]")}>
+        <SynapticField
+          ref={fieldRef}
+          lattice
+          bleed={12}
           label={`Orchestrator intelligence flow for ${run.blueprint.topologyName}`}
-          onDrawCanvas2D={onDrawCanvas2D}
-          className="pointer-events-none absolute inset-0 size-full"
+          className="pointer-events-none absolute z-[2]"
         />
 
         {capabilities.tier === "static" ? (
@@ -1570,9 +1486,9 @@ function OrchestratorLiveFlow({
         ) : null}
 
         <div
-          className="relative z-[1] grid min-w-[540px] items-center gap-7"
+          className={cn("relative z-[1] grid items-center", waveCols >= 3 ? "gap-7" : "gap-11", hasWaves && shownWaves.length > 1 && "pb-3")}
           style={{
-            gridTemplateColumns: `122px repeat(${waveCols}, minmax(136px, 1fr)) 122px`,
+            gridTemplateColumns: waveCols >= 3 ? `102px repeat(${waveCols}, minmax(112px, 1fr)) 102px` : `122px repeat(${waveCols}, minmax(136px, 1fr)) 122px`,
           }}
         >
           {/* Left: Sculpted Silicon-Neural Lead Coordinator Nucleus */}
@@ -1580,20 +1496,18 @@ function OrchestratorLiveFlow({
             ref={leadRef}
             title={`Orchestrator Lead: ${run.blueprint.orchestrator.displayLabel}`}
             className={cn(
-              "relative rounded-xl border bg-raised/95 px-2.5 py-2 shadow-[var(--ao-contact)]",
-              leadActive ? "border-brand" : "border-brand-line/70",
+              "nucleus relative rounded-xl px-2.5 py-2",
             )}
+            data-node="lead"
+            data-active={leadActive || undefined}
           >
-            <span
-              aria-hidden="true"
-              className="absolute top-1/2 -right-1 size-2 -translate-y-1/2 rounded-full border border-bg-raised bg-brand"
-            />
+            <span aria-hidden="true" className="synapse-port orch-port-right" style={{ "--port": "var(--brand)" } as CSSProperties} />
             <div className="flex min-w-0 items-center gap-2">
               <span
                 aria-hidden="true"
                 className={cn(
                   "size-2 shrink-0 rounded-full bg-brand",
-                  leadActive && "shadow-[0_0_6px_color-mix(in_oklch,var(--brand)_70%,transparent)]",
+                  leadActive && "shadow-[0_0_6px_color-mix(in_oklab,var(--brand)_70%,transparent)]",
                 )}
               />
               <span className="truncate font-mono text-[8.5px] font-bold tracking-[0.06em] text-brand-text uppercase">
@@ -1601,7 +1515,7 @@ function OrchestratorLiveFlow({
               </span>
             </div>
             <div className="mt-0.5 truncate pl-4 font-mono text-[10px] font-semibold text-fg">
-              {clipFlowLabel(run.blueprint.orchestrator.displayLabel, 15)}
+              {clipFlowLabel(run.blueprint.orchestrator.displayLabel, waveCols >= 3 ? 12 : 15)}
             </div>
           </div>
 
@@ -1631,7 +1545,7 @@ function OrchestratorLiveFlow({
                     const artifactTag = dispatch.artifactId ? clipFlowLabel(dispatch.artifactId, 7) : null;
                     const modeTag = shortExecutionModeLabel(dispatch.mode);
                     const rightBadge = artifactTag ?? modeTag;
-                    const subBudget = waveCols >= 3 ? 18 : waveCols === 2 ? 22 : 28;
+                    const subBudget = waveCols >= 3 ? 16 : waveCols === 2 ? 22 : 28;
                     const statusSubtitle = isAbortedStale
                       ? `${clipFlowLabel(dispatch.displayLabel, Math.max(8, subBudget - 14))} · Aborted stale`
                       : isEffectiveRunning
@@ -1670,21 +1584,14 @@ function OrchestratorLiveFlow({
                         aria-label={`Inspect ${dispatch.callsign} (${isAbortedStale ? "aborted-stale" : dispatch.status})`}
                         title={nodeTooltip}
                         className={cn(
-                          "relative flex min-w-0 cursor-pointer flex-col justify-center rounded-[9px] border px-2.5 text-left shadow-[var(--rim-top)] transition-[border-color,background-color,box-shadow] duration-150",
+                          "nucleus relative flex min-w-0 cursor-pointer flex-col justify-center rounded-[9px] px-2.5 text-left",
                           dense ? "py-1" : "py-1.5",
-                          dispatchBorderStyle(dispatch.status, isAbortedStale, isSelected, live),
                         )}
+                        data-node={dispatchNodeState(dispatch.status, isAbortedStale, live)}
+                        data-selected={isSelected || undefined}
                       >
-                        <span
-                          aria-hidden="true"
-                          className="absolute top-1/2 -left-[3.5px] size-[7px] -translate-y-1/2 rounded-full border border-bg-raised"
-                          style={{ backgroundColor: dotColor }}
-                        />
-                        <span
-                          aria-hidden="true"
-                          className="absolute top-1/2 -right-[3.5px] size-[7px] -translate-y-1/2 rounded-full border border-bg-raised"
-                          style={{ backgroundColor: dotColor }}
-                        />
+                        <span aria-hidden="true" className="synapse-port orch-port-left" style={{ "--port": dotColor } as CSSProperties} />
+                        <span aria-hidden="true" className="synapse-port orch-port-right" style={{ "--port": dotColor } as CSSProperties} />
                         <div className="flex min-w-0 items-center gap-2">
                           {isAbortedStale ? (
                             <span
@@ -1694,11 +1601,7 @@ function OrchestratorLiveFlow({
                               ⊘
                             </span>
                           ) : (
-                            <span
-                              aria-hidden="true"
-                              className="size-2 shrink-0 rounded-full"
-                              style={{ backgroundColor: dotColor }}
-                            />
+                            <span aria-hidden="true" className="orch-exec-dot shrink-0" style={{ "--port": dotColor } as CSSProperties} />
                           )}
                           <span className="min-w-0 flex-1 truncate font-mono text-[9.5px] font-semibold text-fg">
                             {dispatch.callsign}
@@ -1750,23 +1653,15 @@ function OrchestratorLiveFlow({
                       ref={(el) => registerNodeRef(`plan:${ex.agentKey}`, el)}
                       data-flow-callsign={ex.callsign}
                       title={`${ex.callsign} (${ex.displayLabel}) · ${ex.role} · ${shortExecutionModeLabel(ex.executionMode)}`}
-                      className="relative min-w-0 rounded-[9px] border border-line/75 bg-raised/85 px-2.5 py-1.5 shadow-[var(--rim-top)]"
+                      className="nucleus relative min-w-0 rounded-[9px] px-2.5 py-1.5"
                     >
-                      <span
-                        aria-hidden="true"
-                        className="absolute top-1/2 -left-[3.5px] size-[7px] -translate-y-1/2 rounded-full border border-bg-raised"
-                        style={{ backgroundColor: dotColor }}
-                      />
+                      <span aria-hidden="true" className="synapse-port orch-port-left" style={{ "--port": dotColor } as CSSProperties} />
                       <div className="flex min-w-0 items-center gap-2">
-                        <span
-                          aria-hidden="true"
-                          className="size-2 shrink-0 rounded-full"
-                          style={{ backgroundColor: dotColor }}
-                        />
+                        <span aria-hidden="true" className="orch-exec-dot shrink-0" style={{ "--port": dotColor } as CSSProperties} />
                         <span className="min-w-0 flex-1 truncate font-mono text-[9.5px] font-semibold text-fg">
                           {ex.callsign}
                         </span>
-                        <span className="shrink-0 rounded bg-sunken px-1 py-px font-mono text-[8px] font-semibold text-muted">
+                        <span className="shrink-0 rounded bg-sunken px-1 py-px font-mono text-[8px] font-semibold text-muted shadow-tag">
                           {shortExecutionModeLabel(ex.executionMode)}
                         </span>
                       </div>
@@ -1785,30 +1680,18 @@ function OrchestratorLiveFlow({
             ref={synthRef}
             title={`Emergent Synthesis (${synthEyebrow})`}
             className={cn(
-              "relative rounded-xl border px-2.5 py-2 text-center shadow-[var(--ao-contact)]",
-              synthCompleted
-                ? "border-ok/75 bg-raised/95"
-                : synthActive
-                  ? "border-cyber bg-raised/95"
-                  : run.status === "failed"
-                    ? "border-danger/55 bg-raised/90"
-                    : hasUnresolvedConflicts
-                      ? "border-warn-line/75 bg-raised/90"
-                      : "border-dashed border-line-strong bg-raised/75",
+              "nucleus relative rounded-xl px-2.5 py-2 text-center",
             )}
+            data-node={
+              synthCompleted ? "done" : synthActive ? "active" : run.status === "failed" ? "failed" : hasUnresolvedConflicts ? "warn" : "queued"
+            }
           >
             <span
               aria-hidden="true"
-              className={cn(
-                "absolute top-1/2 -left-1 size-2 -translate-y-1/2 rounded-full border border-bg-raised",
-                synthCompleted
-                  ? "bg-ok"
-                  : synthActive
-                    ? "bg-cyber"
-                    : run.status === "failed"
-                      ? "bg-danger"
-                      : "bg-border-strong",
-              )}
+              className="synapse-port orch-port-left"
+              style={{
+                "--port": synthCompleted ? "var(--ok)" : synthActive ? "var(--cyber)" : run.status === "failed" ? "var(--danger)" : hasUnresolvedConflicts ? "var(--warn)" : "var(--fg-subtle)",
+              } as CSSProperties}
             />
             <div
               className={cn(
@@ -1864,12 +1747,13 @@ function OrchestratorLiveFlow({
           </div>
         </div>
       </div>
+      </div>
 
       {/* Truthful Earlier-Wave Roster Strip when >3 waves push an earlier participant off the 3-wave SVG window */}
       {hasWaves && priorWaveOnlyExecutors.length > 0 ? (
         <div
           data-prior-wave-roster="true"
-          className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-line/45 px-1 pt-2 font-mono text-[10px]"
+          className="mt-2 flex flex-wrap items-center gap-1.5 groove-t px-1 pt-2 font-mono text-[10px]"
         >
           <span className="shrink-0 font-semibold tracking-[0.06em] text-ok-text/90 uppercase">
             Participated in earlier wave{hiddenPriorWaves === 1 ? "" : "s"}:
@@ -1893,7 +1777,7 @@ function OrchestratorLiveFlow({
       {hasWaves && participation.standbyExecutors.length > 0 ? (
         <div
           data-standby-roster="true"
-          className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-line/45 px-1 pt-2 font-mono text-[10px]"
+          className="mt-2 flex flex-wrap items-center gap-1.5 groove-t px-1 pt-2 font-mono text-[10px]"
         >
           <span className="shrink-0 font-semibold tracking-[0.06em] text-subtle uppercase">
             {live ? "Standby for later wave:" : "Unscheduled in run:"}
@@ -1907,7 +1791,7 @@ function OrchestratorLiveFlow({
             >
               <span className="font-semibold text-fg/90">{ex.callsign}</span>
               <span className="max-w-[140px] truncate text-subtle">{ex.displayLabel}</span>
-              <span className="rounded bg-sunken px-1 text-[9px] text-subtle">
+              <span className="rounded bg-sunken px-1 text-[9px] text-subtle shadow-tag">
                 {shortExecutionModeLabel(ex.executionMode)}
               </span>
             </span>
@@ -1962,13 +1846,13 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
 
   return (
     <section
-      className="orchestrator-card enter-up flex flex-col gap-4 rounded-2xl border border-line/85 bg-raised/90 p-5 shadow-card backdrop-blur-md"
+      className="orchestrator-card enter-up flex flex-col gap-4 rounded-2xl p-5"
       data-orchestrator-status={run.status}
       data-live={live ? "true" : undefined}
       aria-label={`Orchestrator run: ${run.prompt}`}
     >
       {/* Top Telemetry Strip */}
-      <header className="flex flex-wrap items-center gap-2.5 border-b border-line/65 pb-3">
+      <header className="flex flex-wrap items-center gap-2.5 groove-b pb-3">
         <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-semibold tracking-[0.1em] text-brand-text uppercase">
           {live ? (
             <PixelLoader small />
@@ -1982,12 +1866,12 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
           {run.blueprint.topologyName}
         </span>
 
-        <span className="inline-flex items-center gap-1 rounded-md bg-sunken px-2 py-0.5 text-2xs text-muted">
+        <span className="inline-flex items-center gap-1 rounded-md bg-sunken px-2 py-0.5 text-2xs text-muted shadow-tag">
           <BrainIcon size={11} className="text-brand-text" />
           Lead: <strong className="font-medium text-fg">{run.blueprint.orchestrator.displayLabel}</strong>
         </span>
 
-        <span className="inline-flex items-center gap-1 rounded-md bg-sunken px-2 py-0.5 text-2xs text-muted">
+        <span className="inline-flex items-center gap-1 rounded-md bg-sunken px-2 py-0.5 text-2xs text-muted shadow-tag">
           <CpuIcon size={11} className="text-cyber" />
           {run.blueprint.executors.length} executor{run.blueprint.executors.length === 1 ? "" : "s"}
         </span>
@@ -2183,7 +2067,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
         run.resilience.changeEvents.length > 0 ||
         run.resilience.hedgeDriftSuspended) ? (
         <div
-          className="flex flex-col gap-1.5 rounded-xl border border-line/70 bg-sunken/45 px-3 py-2 font-mono text-[10.5px] shadow-[var(--ao-contact)]"
+          className="flex flex-col gap-1.5 rounded-xl border border-transparent bg-sunken/45 px-3 py-2 font-mono text-[10.5px] shadow-well"
           title={run.resilience.regimeRationale}
         >
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -2232,7 +2116,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
           run.resilience.changeEvents.length > 0 ||
           run.resilience.staleIssues.length > 0 ? (
             <details
-              className="border-t border-line/40 pt-1.5 font-sans text-[11px] text-muted"
+              className="groove-t pt-1.5 font-sans text-[11px] text-muted"
               data-recovery-decisions="true"
             >
               <summary className="cursor-pointer select-none font-mono text-[10px] font-medium text-subtle transition-colors hover:text-fg">
@@ -2313,7 +2197,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
       {/* Epistemic Convergence Telemetry Strip */}
       {run.convergence && run.blackboard.length > 0 ? (
         <div
-          className="flex flex-col gap-2 rounded-xl border border-line/70 bg-sunken/50 px-3 py-2 font-mono text-[10.5px] tabular-nums"
+          className="flex flex-col gap-2 rounded-xl border border-line/70 bg-sunken/50 px-3 py-2 font-mono text-[10.5px] tabular-nums shadow-well"
           title={run.convergence.rationale}
         >
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -2370,7 +2254,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
               return null;
             }
             return (
-              <div className="flex flex-wrap items-center gap-2 border-t border-line/40 pt-1.5 text-[10px]">
+              <div className="flex flex-wrap items-center gap-2 groove-t pt-1.5 text-[10px]">
                 <span className="rounded bg-raised px-1.5 py-0.5 text-muted">
                   Clusters {cpStats.clusterCount}
                 </span>
@@ -2394,7 +2278,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
             );
           })()}
           {((run.missionChecklist && run.missionChecklist.length > 0) || (run.hypotheses && run.hypotheses.length > 0)) ? (
-            <div className="flex flex-wrap gap-1.5 border-t border-line/40 pt-1.5 font-sans text-[10.5px]">
+            <div className="flex flex-wrap gap-1.5 groove-t pt-1.5 font-sans text-[10.5px]">
               {(run.missionChecklist ?? []).slice(0, 6).map((item) => (
                 <span
                   key={item.id}
@@ -2496,7 +2380,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
           ) : null}
         </div>
       ) : live ? (
-        <div className="flex items-center gap-2.5 rounded-xl border border-line/60 bg-sunken/40 px-4 py-3 text-xs text-muted">
+        <div className="flex items-center gap-2.5 rounded-xl border border-line/60 bg-sunken/40 px-4 py-3 text-xs text-muted shadow-well">
           <PixelLoader small />
           <span>
             {run.blueprint.orchestrator.displayLabel} is analyzing your mission against the compiled {run.blueprint.executors.length}-agent Synergy Blueprint…
@@ -2521,7 +2405,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
 
       {/* Final Emergent Synthesis */}
       {run.synthesis ? (
-        <div className="flex flex-col gap-2.5 border-t border-line/70 pt-4">
+        <div className="flex flex-col gap-2.5 groove-t pt-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-semibold tracking-[0.09em] text-brand-text uppercase">
               <ShieldCheckIcon size={13} />
@@ -2598,7 +2482,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
 
       {/* Post-Run Quick Actions */}
       {!live ? (
-        <div className="flex flex-wrap items-center gap-2 border-t border-line/50 pt-3">
+        <div className="flex flex-wrap items-center gap-2 groove-t pt-3">
           <Button
             size="sm"
             variant="ghost"

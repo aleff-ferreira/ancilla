@@ -269,7 +269,7 @@ function Home(props: { status: AssistantStatusView; bump: number; changed: () =>
       {status.profile.enabled && hasAttention ? (
         <Section title="Attention Inbox">
           {pendingThreadApprovals.length > 0 ? (
-            <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-line px-4 py-3 transition-colors duration-150 first:border-t-0 hover:bg-hover/50">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 groove-t px-4 py-3 transition-colors duration-150 first:border-t-0 first:shadow-none hover:bg-hover/50">
               <p className="min-w-0 flex-1 text-xs text-fg [overflow-wrap:anywhere]">
                 {pendingThreadApprovals.length} coding thread{pendingThreadApprovals.length === 1 ? "" : "s"} waiting for tool approval or input ({pendingThreadApprovals[0]?.title || "Open thread"}).
               </p>
@@ -283,7 +283,7 @@ function Home(props: { status: AssistantStatusView; bump: number; changed: () =>
             </div>
           ) : null}
           {disputedCount > 0 ? (
-            <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-line px-4 py-3 transition-colors duration-150 first:border-t-0 hover:bg-hover/50">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 groove-t px-4 py-3 transition-colors duration-150 first:border-t-0 first:shadow-none hover:bg-hover/50">
               <p className="min-w-0 flex-1 text-xs text-fg">{disputedCount} memory item{disputedCount === 1 ? "" : "s"} waiting for your review or dispute resolution.</p>
               <Button size="xs" variant="secondary" onClick={() => props.onTab("memory")}>
                 Review memory [2]
@@ -291,7 +291,7 @@ function Home(props: { status: AssistantStatusView; bump: number; changed: () =>
             </div>
           ) : null}
           {taskNeedsYou > 0 ? (
-            <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-line px-4 py-3 transition-colors duration-150 first:border-t-0 hover:bg-hover/50">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 groove-t px-4 py-3 transition-colors duration-150 first:border-t-0 first:shadow-none hover:bg-hover/50">
               <p className="min-w-0 flex-1 text-xs text-fg">{taskNeedsYou} task{taskNeedsYou === 1 ? "" : "s"} or browser/connector gate{taskNeedsYou === 1 ? "" : "s"} waiting on your decision.</p>
               <Button size="xs" variant="accent" onClick={() => props.onTab("tasks")}>
                 Review tasks [3]
@@ -299,7 +299,7 @@ function Home(props: { status: AssistantStatusView; bump: number; changed: () =>
             </div>
           ) : null}
           {connectorProposals.length > 0 ? (
-            <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-line px-4 py-3 transition-colors duration-150 first:border-t-0 hover:bg-hover/50">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 groove-t px-4 py-3 transition-colors duration-150 first:border-t-0 first:shadow-none hover:bg-hover/50">
               <p className="min-w-0 flex-1 text-xs text-fg">{connectorProposals.length} connector write proposal{connectorProposals.length === 1 ? "" : "s"} queued for signature-bound approval.</p>
               <Button size="xs" variant="secondary" onClick={() => props.onTab("connectors")}>
                 Review connectors [4]
@@ -307,7 +307,7 @@ function Home(props: { status: AssistantStatusView; bump: number; changed: () =>
             </div>
           ) : null}
           {briefings.map((b) => (
-            <div key={b.id} className="flex items-start justify-between gap-3 border-t border-line px-4 py-3 transition-colors duration-150 first:border-t-0 hover:bg-hover/50">
+            <div key={b.id} className="flex items-start justify-between gap-3 groove-t px-4 py-3 transition-colors duration-150 first:border-t-0 first:shadow-none hover:bg-hover/50">
               <div className="min-w-0 flex-1">
                 <p className="text-xs font-medium text-fg [overflow-wrap:anywhere]">{b.title}</p>
                 <p className="mt-0.5 whitespace-pre-wrap text-xs text-muted [overflow-wrap:anywhere]">{b.body}</p>

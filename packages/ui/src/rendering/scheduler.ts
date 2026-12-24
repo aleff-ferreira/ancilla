@@ -1,4 +1,5 @@
 import { getRenderCapabilities } from "./capabilities.js";
+import { getEffectsPreference, subscribeEffectsPreference } from "./effects.js";
 
 export type QualityTier = "high" | "medium" | "low";
 export type RenderQuality = QualityTier;
@@ -43,6 +44,8 @@ export interface RenderSchedulerMetrics {
   readonly idlePausedCount: number;
   readonly batchedGpuDraws: number;
   readonly vramBudgetBytes: number;
+  /** True while a local model is working and drawing keeps out of its way. */
+  readonly yielding: boolean;
 }
 
 interface RegisteredSurface {
@@ -66,6 +69,9 @@ const MULTI_CANVAS_LOW_QUALITY_THRESHOLD = 24;
 const MAX_VRAM_BUDGET_BYTES = 32 * 1024 * 1024;
 const DPR_SCALES: readonly number[] = [2, 1.35, 1];
 const QUALITY_BY_LEVEL: readonly QualityTier[] = ["high", "medium", "low"];
+/** While a local model works, or the window is not the one in use, half the frames say the same thing. */
+const YIELD_INTERVAL_MS = 31;
+const YIELD_QUALITY_LEVEL = 1;
 
 class RenderScheduler {
   private readonly surfaces = new Map<string, RegisteredSurface>();
@@ -85,6 +91,37 @@ class RenderScheduler {
   private envBound = false;
   private reducedMotion = false;
   private hidden = false;
+  private unfocused = false;
+  private yielding = false;
+  private lastDrawnMs = 0;
+  /** True while surfaces draw: one that wakes or sleeps then must not start a second loop beside the one it is in. */
+  private ticking = false;
+  private stopEffects: (() => void) | null = null;
+
+  private readonly qualityListeners = new Set<(quality: QualityTier) => void>();
+  private toldQuality: QualityTier = "high";
+
+  /** Calls back when what this machine can keep up with changes, so that what the stylesheet draws can follow. */
+  subscribeQuality(listener: (quality: QualityTier) => void): () => void {
+    this.qualityListeners.add(listener);
+    listener(this.toldQuality);
+    return () => this.qualityListeners.delete(listener);
+  }
+
+  private tellQuality(): void {
+    const quality = QUALITY_BY_LEVEL[this.qualityLevel] ?? "low";
+    if (quality === this.toldQuality) return;
+    this.toldQuality = quality;
+    for (const listener of this.qualityListeners) listener(quality);
+  }
+
+  private readonly handleFocus = () => {
+    this.unfocused = false;
+  };
+
+  private readonly handleBlur = () => {
+    this.unfocused = true;
+  };
 
   private readonly handleVisibility = () => {
     this.hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
@@ -105,6 +142,9 @@ class RenderScheduler {
     if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
       document.addEventListener("visibilitychange", this.handleVisibility);
     }
+    window.addEventListener?.("focus", this.handleFocus);
+    window.addEventListener?.("blur", this.handleBlur);
+    this.stopEffects = subscribeEffectsPreference(this.handleMotionChange);
     if (typeof window.matchMedia === "function") {
       try {
         const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -206,6 +246,14 @@ class RenderScheduler {
     surface.fpsCap = normalized;
   }
 
+  /**
+   * Steps aside for local inference: while `busy`, surfaces draw at half rate and no better than medium quality, so the
+   * GPU's time goes to the model. Someone who asked for full effects keeps them.
+   */
+  setYielding(busy: boolean): void {
+    this.yielding = busy;
+  }
+
   recordGpuMetrics(batchedDrawsDelta: number, vramBytes?: number): void {
     if (Number.isFinite(batchedDrawsDelta) && batchedDrawsDelta > 0) {
       this.batchedGpuDraws += Math.round(batchedDrawsDelta);
@@ -253,10 +301,11 @@ class RenderScheduler {
   }
 
   private resolveEffectiveBudget(activeVisibleCount: number): RenderBudget {
-    let effectiveLevel = this.qualityLevel;
+    const full = getEffectsPreference() === "full";
+    let effectiveLevel = full ? 0 : Math.max(this.qualityLevel, this.yielding ? YIELD_QUALITY_LEVEL : 0);
     let dprScale = DPR_SCALES[effectiveLevel] ?? 1;
 
-    if (activeVisibleCount > MULTI_CANVAS_DPR_CLAMP_THRESHOLD) {
+    if (!full && activeVisibleCount > MULTI_CANVAS_DPR_CLAMP_THRESHOLD) {
       dprScale = Math.min(dprScale, 1);
       const minLevel = activeVisibleCount > MULTI_CANVAS_LOW_QUALITY_THRESHOLD ? 2 : 1;
       if (effectiveLevel < minLevel) {
@@ -286,7 +335,7 @@ class RenderScheduler {
       this.lastTickMs = 0;
       return;
     }
-    if (this.rafId === null) {
+    if (this.rafId === null && !this.ticking) {
       this.lastTickMs = typeof performance !== "undefined" ? performance.now() : Date.now();
       this.rafId = requestAnimationFrame(this.tick);
     }
@@ -325,7 +374,15 @@ class RenderScheduler {
           this.fastStreak = 0;
         }
       }
+      this.tellQuality();
     }
+
+    if ((this.yielding || this.unfocused) && getEffectsPreference() !== "full" && now - this.lastDrawnMs < YIELD_INTERVAL_MS) {
+      this.rafId = requestAnimationFrame(this.tick);
+      return;
+    }
+    const sinceDrawn = this.lastDrawnMs > 0 ? now - this.lastDrawnMs : rawDt;
+    this.lastDrawnMs = now;
 
     const runnable = this.runnableSurfaces();
     const budget = this.resolveEffectiveBudget(runnable.length);
@@ -336,8 +393,9 @@ class RenderScheduler {
     }
 
     this.totalFrames += 1;
+    this.ticking = true;
     for (const surface of runnable) {
-      let surfaceDt = clampedDt;
+      let surfaceDt = Math.max(clampedDt, Math.min(50, sinceDrawn));
       if (surface.fpsCap !== undefined) {
         const minIntervalMs = (1000 / surface.fpsCap) * 0.92;
         if (surface.lastDrawMs >= 0) {
@@ -363,6 +421,7 @@ class RenderScheduler {
         /* isolate individual surface draw errors so sibling animations stay healthy */
       }
     }
+    this.ticking = false;
 
     if (this.pausedReason() === null) {
       this.rafId = requestAnimationFrame(this.tick);
@@ -402,6 +461,7 @@ class RenderScheduler {
       idlePausedCount,
       batchedGpuDraws: this.batchedGpuDraws,
       vramBudgetBytes: this.vramBudgetBytes,
+      yielding: this.yielding,
     };
   }
 
@@ -414,8 +474,14 @@ class RenderScheduler {
     this.observer = null;
     this.surfaces.clear();
     this.elementToIds.clear();
+    this.stopEffects?.();
+    this.stopEffects = null;
     if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
       document.removeEventListener("visibilitychange", this.handleVisibility);
+    }
+    if (typeof window !== "undefined") {
+      window.removeEventListener?.("focus", this.handleFocus);
+      window.removeEventListener?.("blur", this.handleBlur);
     }
     if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
       try {

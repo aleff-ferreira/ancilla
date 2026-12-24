@@ -55,7 +55,7 @@ export function SlashMenu(props: SlashMenuProps) {
       role="listbox"
       aria-label={ariaLabel}
       onMouseDown={(e) => e.preventDefault()}
-      className={cn("@container ancilla-surface-glass absolute inset-x-0 z-[var(--z-dropdown)] flex max-h-[min(380px,48vh)] flex-col overflow-hidden rounded-xl text-fg shadow-pop", positionClass)}
+      className={cn("@container floats ancilla-surface-glass absolute inset-x-0 z-[var(--z-dropdown)] flex max-h-[min(380px,48vh)] flex-col overflow-hidden rounded-xl text-fg shadow-pop", positionClass)}
     >
       <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
         {state.kind === "list" && (
@@ -219,7 +219,7 @@ function UnknownFallbackRow({ menuId, name, onSend }: { menuId: string; name: st
 
 function MenuFooterShortcuts({ stateKind }: { stateKind: SlashMenuState["kind"] }) {
   return (
-    <footer className="flex shrink-0 items-center gap-3 border-t border-line px-3 py-1.5 text-2xs text-subtle">
+    <footer className="flex shrink-0 items-center gap-3 groove-t px-3 py-1.5 text-2xs text-subtle">
       {stateKind === "list" && (
         <span className="inline-flex items-center gap-3">
           <span className="shrink-0">Enter to run</span>

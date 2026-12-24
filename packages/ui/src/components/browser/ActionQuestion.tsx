@@ -23,7 +23,7 @@ export function ActionQuestionCard(props: {
   if (question.download) {
     const d = question.download;
     return (
-      <div aria-label="A download the assistant started" className="w-full space-y-2 rounded-xl border border-line-strong/80 bg-raised p-3.5 shadow-card">
+      <div aria-label="A download the assistant started" className="w-full space-y-2 plate rounded-xl p-3.5">
         <DownloadForm
           name={d.name}
           size={d.size}
@@ -43,7 +43,7 @@ export function ActionQuestionCard(props: {
   if (question.upload) {
     const u = question.upload;
     return (
-      <div aria-label="A file upload the assistant's page opened" className="w-full space-y-2 rounded-xl border border-line-strong/80 bg-raised p-3.5 shadow-card">
+      <div aria-label="A file upload the assistant's page opened" className="w-full space-y-2 plate rounded-xl p-3.5">
         <UploadForm
           multiple={u.multiple}
           origin={question.origin}
@@ -59,7 +59,7 @@ export function ActionQuestionCard(props: {
     );
   }
   return (
-    <div role="group" aria-label="An action the assistant wants to take" className="w-full space-y-2.5 rounded-xl border border-line-strong/80 bg-raised p-3.5 shadow-card">
+    <div role="group" aria-label="An action the assistant wants to take" className="w-full space-y-2.5 plate rounded-xl p-3.5">
       <div className="space-y-1">
         <p className="text-xs text-muted">The assistant wants to</p>
         <p className="text-sm font-medium text-fg [overflow-wrap:anywhere]">{question.what}</p>
@@ -70,7 +70,7 @@ export function ActionQuestionCard(props: {
         </p>
       </div>
       {question.fields.length > 0 ? (
-        <dl aria-label="What will be sent" className="max-h-40 divide-y divide-line/60 overflow-y-auto rounded-lg border border-line bg-sunken/70 px-3 py-1 text-xs">
+        <dl aria-label="What will be sent" className="max-h-40 grooves overflow-y-auto rounded-lg border border-line bg-sunken/70 px-3 py-1 text-xs shadow-well">
           {question.fields.map((field, i) => (
             <div key={`${i}-${field.name}`} className="grid grid-cols-[minmax(5rem,auto)_1fr] gap-x-3 py-1.5">
               <dt className="shrink-0 font-medium text-muted">{field.name}</dt>

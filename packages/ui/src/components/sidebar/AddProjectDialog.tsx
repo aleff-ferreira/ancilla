@@ -43,6 +43,7 @@ import type {
 } from "../../types.js";
 import { Modal } from "../ui/overlays.js";
 import { Button, Kbd, MOD, Spinner, cn } from "../ui/primitives.js";
+import { GlideList } from "../ui/GlideList.js";
 
 type RemoteProvider = "git" | "github";
 
@@ -475,7 +476,7 @@ function SourceSelectionStep({
           {detectedDriveId ? "Google Drive" : detectedClone ? "Repository" : "Sources"}
         </p>
 
-        <ul id={optionListId} role="listbox" aria-label="Sources" className="list-none p-0 m-0">
+        <GlideList id={optionListId} role="listbox" aria-label="Sources" className="list-none p-0 m-0">
           {selectionRows.map((rowItem, index) => {
             const isQuickRootHeader = !detectedDriveId && !detectedClone && index === KNOWN_SOURCES.length;
             return (
@@ -505,7 +506,7 @@ function SourceSelectionStep({
               </li>
             );
           })}
-        </ul>
+        </GlideList>
 
         {trimmedQuery && !detectedClone && !detectedDriveId && (
           <p className="px-2.5 py-2 text-xs text-muted">
@@ -530,7 +531,7 @@ function SourceSelectionStep({
 function ContextBanner({ title, subtitle }: { title: string; subtitle?: string | null }): JSX.Element | null {
   if (title === "Add a project" && !subtitle) return null;
   return (
-    <div className="border-b border-line bg-sunken/60 px-4 py-2">
+    <div className="groove-b bg-sunken/60 px-4 py-2">
       <p className="truncate text-xs font-medium text-fg">{title}</p>
       {subtitle ? <p className="truncate font-mono text-2xs text-subtle">{subtitle}</p> : null}
     </div>
@@ -628,7 +629,7 @@ function CloudRootsStep({
             </div>
           </div>
         ) : (
-          <ul role="listbox" aria-label="Cloud and WSL drives" className="flex flex-col gap-0.5 list-none p-0 m-0">
+          <GlideList role="listbox" aria-label="Cloud and WSL drives" className="flex flex-col gap-0.5 list-none p-0 m-0">
             {roots.map((root, idx) => (
               <li
                 key={root.id}
@@ -650,7 +651,7 @@ function CloudRootsStep({
                 </div>
               </li>
             ))}
-          </ul>
+          </GlideList>
         )}
       </section>
 
@@ -797,7 +798,7 @@ export function GoogleDriveStep({
 
       <section className="h-[min(22rem,55vh)] overflow-y-auto p-2.5">
         {connected === false ? (
-          <div className="mb-3 rounded-xl border border-line bg-sunken/70 p-4">
+          <div className="mb-3 rounded-xl border border-line bg-sunken/70 p-4 shadow-well">
             <p className="text-sm font-medium text-fg">Connect Google Drive to browse and sync folders</p>
             <p className="mt-1 text-xs leading-relaxed text-muted">
               {error ?? "Sign in with Google Drive in Assistant → Connectors so Ancilla can list and download your Drive folders directly."}
@@ -811,7 +812,7 @@ export function GoogleDriveStep({
         ) : null}
 
         {isUrlInput && directFolderId ? (
-          <div className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-line bg-sunken/70 px-3 py-2 text-xs">
+          <div className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-line bg-sunken/70 px-3 py-2 text-xs shadow-well">
             <span className="truncate text-fg">
               Ready to sync Google Drive folder <strong className="font-mono">{directFolderId}</strong>
             </span>
@@ -860,7 +861,7 @@ export function GoogleDriveStep({
               : "No folders found here."}
           </p>
         ) : connected ? (
-          <ul role="listbox" aria-label="Google Drive folders" className="flex flex-col gap-0.5 list-none p-0 m-0">
+          <GlideList role="listbox" aria-label="Google Drive folders" className="flex flex-col gap-0.5 list-none p-0 m-0">
             {folders.map((folder, idx) => {
               const isSelected = selectedFolderId ? selectedFolderId === folder.id : (!isUrlInput && idx === boundedFolderIdx);
               return (
@@ -915,7 +916,7 @@ export function GoogleDriveStep({
                 </li>
               );
             })}
-          </ul>
+          </GlideList>
         ) : null}
       </section>
 
@@ -1057,7 +1058,7 @@ function RemoteRepositoryStep({
                 <Spinner size={12} /> Loading connected GitHub repositories…
               </div>
             ) : githubConnected && filteredRepos.length > 0 ? (
-              <ul role="listbox" aria-label="Connected GitHub repositories" className="flex flex-col gap-0.5 list-none p-0 m-0">
+              <GlideList role="listbox" aria-label="Connected GitHub repositories" className="flex flex-col gap-0.5 list-none p-0 m-0">
                 {filteredRepos.map((repo, idx) => {
                   const isRepoSelected = !normalizedUrl && idx === boundedRepoIdx;
                   return (
@@ -1086,9 +1087,9 @@ function RemoteRepositoryStep({
                   </li>
                   );
                 })}
-              </ul>
+              </GlideList>
             ) : githubConnected === false ? (
-              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-sunken/60 px-3 py-2.5 text-xs text-muted">
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-sunken/60 px-3 py-2.5 text-xs text-muted shadow-well">
                 <span>Connect GitHub in Connectors to browse your repositories directly.</span>
                 <Button size="sm" variant="ghost" onClick={() => ctrl.openConnectors()}>
                   <PlugsIcon size={13} /> Connect GitHub
@@ -1526,7 +1527,7 @@ function DirectoryBrowserView({
                   : "Folders"}
         </p>
 
-        <ul ref={listboxDomRef} id={listboxElemId} role="listbox" aria-label="Folders" className="list-none p-0 m-0">
+        <GlideList ref={listboxDomRef} id={listboxElemId} role="listbox" aria-label="Folders" className="list-none p-0 m-0">
           {folderRowItems.map((r, i) => (
             <DirectoryBrowserRow
               key={r.kind === "up" ? ".." : r.name}
@@ -1539,7 +1540,7 @@ function DirectoryBrowserView({
               onSelect={() => openSelectedRow(r)}
             />
           ))}
-        </ul>
+        </GlideList>
 
         {footerStatusFeedback && (
           <p className="px-2.5 py-3 text-sm text-muted">{footerStatusFeedback}</p>
@@ -1587,7 +1588,7 @@ interface DialogHeaderProps {
 
 function DialogHeader({ onBack, icon, action, children }: DialogHeaderProps): JSX.Element {
   return (
-    <header className="flex h-14 min-w-0 items-center gap-2 border-b border-line pr-2.5 pl-2 @min-[480px]:pr-3">
+    <header className="flex h-14 min-w-0 items-center gap-2 groove-b pr-2.5 pl-2 @min-[480px]:pr-3">
       {onBack ? (
         <button
           onClick={onBack}
@@ -1650,7 +1651,7 @@ interface DialogFooterProps {
 
 function DialogFooter({ hints, right }: DialogFooterProps): JSX.Element {
   return (
-    <footer className="flex min-h-11 flex-wrap items-center gap-x-4 gap-y-1 border-t border-line bg-sunken px-3 py-2 text-xs text-muted @min-[480px]:px-4">
+    <footer className="flex min-h-11 flex-wrap items-center gap-x-4 gap-y-1 groove-t bg-sunken px-3 py-2 text-xs text-muted @min-[480px]:px-4">
       {hints.map((hint) => (
         <span key={hint.label} className="inline-flex items-center gap-1.5">
           <span className="flex gap-0.5">

@@ -16,6 +16,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useApp, useController, useNow } from "../../app/context.js";
 import { useOverlayDragProps } from "../../app/frame.js";
 import { modelDisplayName } from "../../model/format.js";
+import type { EffectsPreference } from "../../rendering/index.js";
 import type { AncillaController } from "../../model/controller.js";
 import {
   MODEL_COPY,
@@ -83,7 +84,7 @@ const GROUP_OPTIONS: readonly { value: GroupBy; label: string }[] = [
 ];
 
 const DIALOG_INPUT_CLASS =
-  "h-9 w-full rounded-lg border border-line bg-sunken px-3 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus";
+  "h-9 w-full rounded-lg border border-line bg-sunken px-3 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well";
 
 import {
   ModelPick,
@@ -222,7 +223,7 @@ function ResearchRows({ config, scope, controller }: { config: ResearchConfig; s
 
 function Fact({ label, value }: { label: string; value: string }) {
   return (
-    <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 border-t border-line px-5 py-2.5 first:border-t-0">
+    <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 groove-t px-5 py-2.5 first:border-t-0 first:shadow-none">
       <span className="text-sm text-muted">{label}</span>
       <span className="min-w-0 font-mono text-xs tabular-nums [overflow-wrap:anywhere] text-fg">{value}</span>
     </div>
@@ -507,11 +508,17 @@ function ZoomControls({
   );
 }
 
+const EFFECTS_OPTIONS: readonly { value: EffectsPreference; label: string; hint: string }[] = [
+  { value: "auto", label: "Auto", hint: "Quality follows the frame rate; drawing yields to local inference" },
+  { value: "full", label: "Full", hint: "Highest quality, always" },
+  { value: "calm", label: "Calm", hint: "Light and depth, without motion" },
+];
+
 function AppearanceSection({
   prefs,
   controller,
 }: {
-  prefs: { theme: ThemePref; codeTheme: CodeTheme; zoom: number; showTelemetry: boolean };
+  prefs: { theme: ThemePref; visualEffects: EffectsPreference; codeTheme: CodeTheme; zoom: number; showTelemetry: boolean };
   controller: AncillaController;
 }) {
   const TELEMETRY_DESC = "Telemetry pills above the composer: turns, speed and token usage for the open thread. Off by default.";
@@ -519,6 +526,9 @@ function AppearanceSection({
     <Section title="Appearance">
       <Row label="Theme" description="Light, dark, or whatever this device is set to.">
         <Pick value={prefs.theme} options={THEME_OPTIONS} onChange={(val) => controller.setTheme(val)} />
+      </Row>
+      <Row label="Visual effects" description="Auto follows what this machine can spare and steps aside while a local model works. Full always draws everything. Calm keeps the light and stops the motion.">
+        <Pick value={prefs.visualEffects} options={EFFECTS_OPTIONS} onChange={(value) => controller.setPrefs({ visualEffects: value })} />
       </Row>
       <Row label="Code" description="Colours for code and diffs, independent of the app's own theme.">
         <Pick

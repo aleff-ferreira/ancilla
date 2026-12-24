@@ -16,6 +16,7 @@ export * from "./model/notify.js";
 
 export { Avatar, type AvatarProps } from "./components/assistant/companion/Avatar.js";
 export { AvatarGallery } from "./components/assistant/companion/AvatarGallery.js";
+export { isEffectsPreference, setEffectsPreference, type EffectsPreference } from "./rendering/effects.js";
 export { CompanionHud } from "./components/assistant/CompanionHud.js";
 export { AssistantChatPanel } from "./components/assistant/AssistantChatPanel.js";
 export { MachineHaltedBanner, MachineStatusPill, SidebarMachineRow } from "./components/machine/MachineStopControl.js";
