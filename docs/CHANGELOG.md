@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A thread goes to what you send and stays at its end (`packages/ui/src/components/thread/followEnd.ts`, `packages/ui/src/model/controller.ts`).** After a message, a mission for the Orchestrator, a research question, a shell command, or a prompt that you send again, the view goes to the new entry, also if you had scrolled up. While the view is at the end, it stays there when the area below it grows or shrinks, as when the ensemble panel opens or a message gets longer. In the Linux app, that and even a single letter in a message of several lines could move the view away from the end, and new output was then no longer followed. On every system, output was no longer followed after the panel had closed. If you have scrolled up to read, output that arrives on its own still leaves you where you are.
+
 ## 1.2.0
 
 This release includes everything under 1.1.0, which was not published on its own.
