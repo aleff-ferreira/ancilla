@@ -1,0 +1,32 @@
+name: Windows repeat (temporary)
+
+on:
+  push:
+    branches: [windows-repeat]
+
+permissions:
+  contents: read
+
+jobs:
+  repeat:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build --workspace @ancilla/daemon --workspace @ancilla/server
+      - shell: bash
+        working-directory: packages/server
+        run: |
+          git --version
+          failed=0
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            node --test dist/test/apply-changes.test.js dist/test/orchestrator-versions.test.js dist/test/orchestrator-project-runs.test.js dist/test/calm-v-txn-harbor.test.js > "$RUNNER_TEMP/r$i.log" 2>&1 || { failed=$((failed + 1)); echo "round $i:"; grep -A 30 "not ok" "$RUNNER_TEMP/r$i.log" | head -80; }
+            grep -E "^# (pass|fail|duration_ms) " "$RUNNER_TEMP/r$i.log" | tr '\n' ' '; echo
+          done
+          echo "$failed of 10 rounds failed"
+          exit $failed
