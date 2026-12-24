@@ -270,6 +270,8 @@ struct ResidentState {
     linux_camera_consent: AtomicBool,
     tearing_down_webview: AtomicBool,
     suppress_last_window_exit: AtomicBool,
+    /// The main window's page holds a downloaded update (`keep_window_for_update`).
+    update_downloaded: AtomicBool,
     reattached_external: AtomicBool,
     hidden_seq: AtomicU64,
     authenticated_url: Mutex<Option<String>>,
@@ -322,6 +324,22 @@ impl ResidentState {
 
     fn should_hide_main_to_tray(&self, quit: &Quit) -> bool {
         !cfg!(windows) && self.is_tray_ready() && self.has_active_backend() && !quit.allows_destroy() && quit.phase() == QuitPhase::Idle
+    }
+
+    /// Whether a close of this window only hides it: the main window while a tray can bring it back, the companion HUD
+    /// until a quit. The page asks too (`close_hides_window`), because Tauri hands it the same close request.
+    fn close_hides(&self, label: &str, quit: &Quit) -> bool {
+        match label {
+            "main" => self.should_hide_main_to_tray(quit),
+            "companion-hud" => !quit.allows_destroy() && quit.phase() == QuitPhase::Idle,
+            _ => false,
+        }
+    }
+
+    /// Whether the idle teardown leaves the hidden main window's webview alone: a call is going on in it, or it holds
+    /// an update that the close that quits is to install.
+    fn keeps_hidden_webview(&self) -> bool {
+        self.is_voice_call_active() || self.update_downloaded.load(Ordering::SeqCst)
     }
 }
 
@@ -1417,6 +1435,21 @@ fn set_voice_call_active(app: tauri::AppHandle, active: bool) {
     }
 }
 
+/// The page's half of a close request. While the page listens for it, Tauri leaves the decision to the page, which
+/// destroys the window unless it declines: for a close that only hides the window it has to, or the app quits.
+#[tauri::command]
+fn close_hides_window(window: tauri::Window, resident: tauri::State<ResidentState>, quit: tauri::State<Quit>) -> bool {
+    resident.close_hides(window.label(), &quit)
+}
+
+/// The page has downloaded an update, which the close that quits installs. A torn-down webview would lose it.
+#[tauri::command]
+fn keep_window_for_update(window: tauri::Window, resident: tauri::State<ResidentState>) {
+    if window.label() == "main" {
+        resident.update_downloaded.store(true, Ordering::SeqCst);
+    }
+}
+
 #[tauri::command]
 fn set_linux_camera_consent(app: tauri::AppHandle, enabled: bool) {
     if let Some(resident) = app.try_state::<ResidentState>() {
@@ -1700,6 +1733,8 @@ fn main() {
             open_main_workspace,
             set_voice_call_active,
             set_linux_camera_consent,
+            close_hides_window,
+            keep_window_for_update,
             activity::desktop_activity_snapshot,
             activity::capture_active_window_context,
         ]);
@@ -1712,6 +1747,8 @@ fn main() {
             open_main_workspace,
             set_voice_call_active,
             set_linux_camera_consent,
+            close_hides_window,
+            keep_window_for_update,
             activity::desktop_activity_snapshot,
             activity::capture_active_window_context,
         ]);
@@ -1777,7 +1814,7 @@ fn main() {
 
             if win_handle.label() == "companion-hud" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = win_event {
-                    if !quit.allows_destroy() && quit.phase() == QuitPhase::Idle {
+                    if resident.close_hides(win_handle.label(), &quit) {
                         api.prevent_close();
                         let _ = win_handle.hide();
                     }
@@ -1807,7 +1844,7 @@ fn main() {
                                     if quit_state.phase() != QuitPhase::Idle || quit_state.allows_destroy() {
                                         return;
                                     }
-                                    if res_state.current_hidden_seq() != seq || res_state.is_voice_call_active() {
+                                    if res_state.current_hidden_seq() != seq || res_state.keeps_hidden_webview() {
                                         return;
                                     }
                                     if let Some(main_win) = main_thread_app.get_webview_window("main") {
@@ -2438,6 +2475,28 @@ mod tests {
             prepend_to_path(&prepend, None),
             OsString::from("/opt/homebrew/bin:/usr/local/bin")
         );
+    }
+
+    #[test]
+    fn a_close_hides_only_what_can_be_brought_back_and_no_quit_wants_gone() {
+        let resident = ResidentState::default();
+        let quit = Quit::default();
+        assert!(!resident.close_hides("main", &quit), "with no tray the main window's close quits");
+        assert!(resident.close_hides("companion-hud", &quit));
+        resident.set_tray_ready(true);
+        *super::locked(&resident.authenticated_url) = Some("http://127.0.0.1:4100/?token=abc".into());
+        assert_eq!(resident.close_hides("main", &quit), !cfg!(windows));
+        quit.allow_destroy();
+        assert!(!resident.close_hides("main", &quit), "a quit closes the window for good");
+        assert!(!resident.close_hides("companion-hud", &quit));
+    }
+
+    #[test]
+    fn a_hidden_webview_is_kept_while_it_holds_a_downloaded_update() {
+        let resident = ResidentState::default();
+        assert!(!resident.keeps_hidden_webview());
+        resident.update_downloaded.store(true, super::Ordering::SeqCst);
+        assert!(resident.keeps_hidden_webview());
     }
 
     #[test]
