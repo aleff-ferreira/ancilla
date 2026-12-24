@@ -548,6 +548,87 @@ describe("Orchestrator collective reasoning", () => {
     assert.equal(outcome.status, "completed");
   });
 
+  it("asks a checker for a verdict on the files, not on the wording of the report", () => {
+    const { blueprint } = team({ executors: [{ ...TEAM[0]!, executionMode: "workspace-write" }, TEAM[1]!], workspaceAccess: "workspace-write" });
+    const ask = (mode: "workspace-write" | "pure-inference", changed: string[]) =>
+      buildExecutorTaskPrompt({
+        executor: blueprint.executors[0]!,
+        orchestratorLabel: "Lead",
+        topologyName: "Team",
+        mode,
+        objective: "Make the session store safe to share.",
+        taskTitle: "Check A1",
+        instructions: "Check it.",
+        expectedOutput: null,
+        referencedArtifacts: [],
+        verifyArtifact: artifact("A1", 1, finding("Writes in src/store.ts take the lock."), { changed }),
+        isVisual: false,
+      });
+    const onFiles = /something in them has to change[^]*the verdict is `verified`[^]*"Corrections to the report"/;
+    assert.match(ask("workspace-write", ["src/store.ts"]), onFiles);
+    assert.doesNotMatch(ask("workspace-write", []), onFiles, "of an analysis, the text is the work");
+    assert.doesNotMatch(ask("pure-inference", ["src/store.ts"]), onFiles, "who cannot see the files has only the report");
+  });
+
+  for (const corrects of [true, false]) it(`${corrects ? "has the final answer follow a check that corrects a report, instead of passing the report on" : "passes a report on that a check has confirmed"}`, async () => {
+    const config = normalizeOrchestratorConfig(
+      {
+        orchestrator: LEAD,
+        executors: TEAM.slice(0, 2).map((e) => ({ ...e, executionMode: "workspace-write" as const })),
+        executionRegime: "peer-handoff",
+        verificationPolicy: "strict",
+        workspaceAccess: "workspace-write",
+        txnIsolation: "off",
+        harborPolicy: "off",
+      },
+      true,
+    );
+    const correction = "### Corrections to the report\n- src/store.ts:12 changes two functions, not one.";
+    const answers: string[] = [];
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "run-corrects",
+        sessionId: "s-corrects",
+        prompt: "Make the session store safe to share.",
+        config,
+        blueprint: compileTeamBlueprint({ ...config, catalog: CATALOG }),
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: "2026-12-22T00:00:00.000Z",
+        stopWritesSynthesis: false,
+      },
+      {
+        now: () => 1_766_361_600_000,
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "synthesize") answers.push(req.prompt);
+          return { text: "## Answer\nThe store takes a lock in both functions (src/store.ts:12).", usage };
+        },
+        runExecutor: async (req) => {
+          const done = { status: "completed" as const, usage, toolCalls: 1, error: null, filesRead: ["src/store.ts"] };
+          return req.prompt.includes("BLINDED ADVERSARIAL VERIFICATION TARGET")
+            ? { ...done, text: `Verdict: verified${corrects ? `\n\n${correction}` : ""}` }
+            : { ...done, text: `${finding("One function in src/store.ts:12 takes the lock now.")}\n\n## Files Modified\n- src/store.ts`, filesModified: ["src/store.ts"] };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.ok(outcome.view.blackboard.some((a) => a.verdict === "verified"), "there was a check");
+    assert.equal(outcome.status, "completed", outcome.failure ?? "");
+    assert.equal(answers.length > 0, corrects);
+    if (corrects) {
+      assert.match(answers[0]!, /changes two functions, not one/);
+      assert.match(answers[0]!, /do not repeat what the report got wrong/);
+      assert.doesNotMatch(answers[0]!, /worked in copies/, "these agents changed the project itself");
+      assert.match(outcome.synthesis ?? "", /both functions/);
+    } else {
+      assert.match(outcome.synthesis ?? "", /One function in src\/store\.ts/);
+    }
+  });
+
   it("matches findings by meaning when the Lead judged them, and by wording otherwise", () => {
     const { blueprint } = team();
     const pool = (a: string, b: string, judgment?: { same?: boolean; conflict?: boolean }) =>
