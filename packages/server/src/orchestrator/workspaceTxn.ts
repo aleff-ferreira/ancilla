@@ -1133,6 +1133,8 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
           : "";
       useGitWorktree = Boolean(realTop && realTop === repoRoot);
     }
+    // Git that was cut off has not said that this is no repository. Copying the whole folder instead would hold up the end.
+    if (params.signal?.aborted) throw new Error("the run has been stopped");
 
     if (useGitWorktree) {
       const commonDirRes = await execGit(repoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"], {

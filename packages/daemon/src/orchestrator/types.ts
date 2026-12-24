@@ -1105,7 +1105,10 @@ export interface OrchestratorEngineDeps {
    */
   runProgram?(req: ProgramRunRequest): Promise<ProgramRunResult>;
   onUpdate(view: OrchestratorRunView): void;
-  /** `durable`: this state must outlast a power cut, because something outside it has changed with it. */
+  /**
+   * `durable`: this state must outlast a power cut, because something outside it has changed with it. Rejects if it
+   * cannot be stored any more, so that the change goes back.
+   */
   onCheckpoint(view: OrchestratorRunView, options?: { durable?: boolean }): Promise<void>;
   now(): number;
   log?(message: string): void;

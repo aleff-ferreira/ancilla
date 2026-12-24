@@ -806,6 +806,60 @@ describe("AncillaServer Orchestrator HTTP + SSE end-to-end", () => {
     }
   });
 
+  it("interrupts a run that is at work when the server closes, the way the desktop app closes it too, and resumes it after the next start", async () => {
+    for (const freePortFirst of [true, false]) {
+      const dataDir = await mkdtemp(join(tmpdir(), "ancilla-orch-close-"));
+      const projectDir = await mkdtemp(join(tmpdir(), "ancilla-orch-close-proj-"));
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => (release = resolve));
+      let closed = false;
+      const asked: string[] = [];
+      const apiHost = await startMockOrchestratorOpenAi({
+        models: ["qwen4"],
+        onChat: async (body) => {
+          asked.push(String(body["model"]));
+          if (!closed) await released;
+          return { content: "The folder is empty." };
+        },
+      });
+      try {
+        const first = await start(new FakeConnection(), { dataDir });
+        const account = await send(first.base, "/api/providers/accounts", { name: "Host", providerId: "api", apiKind: "openai", apiBaseUrl: apiHost.url, defaultModelId: "qwen4" });
+        const agent = { providerId: "api", accountId: account.json.account.id as string, modelId: "qwen4" };
+        await send(first.base, "/api/projects", { cwd: projectDir });
+        const session = await send(first.base, "/api/sessions", { cwd: projectDir, ...agent });
+        const started = await send(first.base, "/api/orchestrator/runs", {
+          commandId: "cmd-close",
+          sessionId: session.json.session.sessionId,
+          prompt: "What is in this folder?",
+          // An agent with tools: its turn runs inside the server, and the desktop's way to close ends those turns first.
+          config: { orchestrator: agent, executors: [{ ...agent, executionMode: "read-only" }], workspaceAccess: "read-only", executionRegime: "direct-single" },
+        });
+        const path = `/api/orchestrator/runs/${started.json.run.runId}`;
+        await waitFor(() => asked.length > 0, "the agent to be at work", 60_000);
+        await first.server.close({ freePortFirst });
+        closed = true;
+
+        const next = await start(new FakeConnection(), { dataDir });
+        const { run } = await get(next.base, path);
+        assert.deepEqual([run.status, run.failure], ["interrupted", "The Ancilla server shut down while this orchestration run was in flight."]);
+        assert.equal((await send(next.base, `${path}/resume`, {})).status, 200);
+        let last: any = null;
+        await waitFor(async () => {
+          last = (await get(next.base, path)).run;
+          return last.endedAt !== null;
+        }, "the resumed run to end", 60_000);
+        assert.deepEqual([last.status, last.synthesis], ["completed", "The folder is empty."]);
+        await next.server.close();
+      } finally {
+        release();
+        await apiHost.close();
+        await rm(dataDir, { recursive: true, force: true });
+        await rm(projectDir, { recursive: true, force: true });
+      }
+    }
+  });
+
   it("executes non-API CLI provider sessions via runSessionTurn with approval gating, fileChange tracking, and cleanupSession", async () => {
     const subscribers = new Map<string, Set<(method: string, params: Record<string, unknown>) => void>>();
     const cleanedUp: Array<{ sid: string; control: boolean }> = [];
