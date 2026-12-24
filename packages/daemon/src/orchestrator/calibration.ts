@@ -679,8 +679,7 @@ export function foundationsOf(waves: readonly OrchestratorWaveRecord[], artifact
  * The files that the team changed between two findings: after what the earlier agent could see, up to the later one.
  * Changes reach the project when their wave ends; an agent sees its own at once.
  */
-function filesChangedBetween(a: OrchestratorArtifact, b: OrchestratorArtifact, blackboard: readonly OrchestratorArtifact[]): string[] {
-  const [early, late] = a.wave <= b.wave ? [a, b] : [b, a];
+function filesChangedBetween(early: OrchestratorArtifact, late: OrchestratorArtifact, blackboard: readonly OrchestratorArtifact[]): string[] {
   if (early.wave === late.wave) return [];
   return blackboard
     .filter((art) => art !== early && art.wave >= early.wave && (art === late || art.wave < late.wave))
@@ -1197,11 +1196,16 @@ export function poolBlackboardClaims(params: {
   // 3. Close competing hypotheses across distinct artifacts (< 0.15 pooledConfidence delta)
   const faultLines: FaultLineRecord[] = [];
   const seenFaultPairKeys = new Set<string>();
+  const known = { files: new Map<string, string[]>(), movedOn: new Map<string, boolean>() };
+  const remember = <T>(found: Map<string, T>, key: string, find: () => T): T => {
+    if (!found.has(key)) found.set(key, find());
+    return found.get(key)!;
+  };
   const movedOn = (a: CandidateEntry, b: CandidateEntry): boolean => {
-    const files = filesChangedBetween(a.artifact, b.artifact, params.blackboard);
-    if (files.length === 0) return false;
-    const early = a.artifact.wave <= b.artifact.wave ? a : b;
-    return isAbout(early.claim.statement, early.locators, files);
+    const [early, late] = a.artifact.wave <= b.artifact.wave ? [a, b] : [b, a];
+    const [from, to] = [early.artifact.artifactId, late.artifact.artifactId];
+    const files = remember(known.files, `${from} ${to}`, () => filesChangedBetween(early.artifact, late.artifact, params.blackboard));
+    return files.length > 0 && remember(known.movedOn, `${early.claim.claimId} ${to}`, () => isAbout(early.claim.statement, early.locators, files));
   };
 
   for (let i = 0; i < clustersAcc.length; i += 1) {

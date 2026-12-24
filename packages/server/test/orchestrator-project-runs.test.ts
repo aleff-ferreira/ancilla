@@ -373,6 +373,26 @@ describe("Orchestrator runs in a project", () => {
     }
   });
 
+  it("still points an agent to a file that git ignores, which only the project has", async () => {
+    const repo = project({ ".gitignore": "data/\n" });
+    mkdirSync(join(repo, "data"));
+    writeFileSync(join(repo, "data/cases.csv"), "1,2,3\n");
+    const seen: string[] = [];
+    const look: Agent = (root, req) => {
+      const [, cases, source, created] = /cases (\S+), source (\S+), new file (\S+)\./.exec(req.prompt)!;
+      seen.push(readFileSync(cases!, "utf8"));
+      assert.equal(source, `${root}/src/add.mjs`);
+      assert.equal(created, `${root}/data/new.csv`);
+      return "Looked.";
+    };
+    await run({
+      repo,
+      prompt: `Look at them: cases ${repo}/data/cases.csv, source ${repo}/src/add.mjs, new file ${repo}/data/new.csv.`,
+      agents: { small: look, strong: look, third: look },
+    });
+    assert.ok(seen.length >= 3 && seen.every((text) => text === "1,2,3\n"));
+  });
+
   it("lets a check that was planned behind a change see the change", async () => {
     const planned = (): Array<Partial<PlannedDispatch>[]> => [
       [
