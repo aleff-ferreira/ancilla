@@ -20,7 +20,7 @@ export function localInferenceBusy(state: Pick<AppState, "localRuntime" | "threa
   return false;
 }
 
-/** What the stylesheet may spend. A local model at work, or frames that keep coming late, take its blurs and its idle sheen. */
+/** What the stylesheet may spend. A local model at work, or frames that keep coming late, take the blur behind windows and the idle sheen. */
 export function sheetQuality(effects: EffectsPreference, busy: boolean, pace: RenderQuality): RenderQuality {
   if (effects === "full") return "high";
   return busy ? "low" : pace;

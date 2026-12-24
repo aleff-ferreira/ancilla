@@ -66,6 +66,12 @@ const SLOW_FRAME_THRESHOLD_MS = 18;
 const SLOW_STREAK_LIMIT = 10;
 const FAST_FRAME_THRESHOLD_MS = 17.2;
 const FAST_STREAK_RECOVERY = 60;
+/**
+ * A level of quality that was won back is held once it has lasted this many frames. If it is lost before, the machine is not up
+ * to it, and the next try takes twice as many punctual frames: otherwise the picture would change its sharpness every second.
+ */
+const HELD_FRAMES = 600;
+const LONGEST_RECOVERY = 60 * 60;
 /** A display's own pace is read from this many frames. Below 45 a second it looks no different from a machine that is slow. */
 const PACE_FRAMES = 120;
 const SLOWEST_DISPLAY_MS = 1000 / 45;
@@ -90,6 +96,9 @@ class RenderScheduler {
   private frameMsEma = 16.6;
   private slowStreak = 0;
   private fastStreak = 0;
+  /** How many punctual frames in a row win back a level now, and for how many the last one has lasted if it is not held yet. */
+  private recovery = FAST_STREAK_RECOVERY;
+  private onTrial: number | null = null;
   private readonly recentMs: number[] = [];
   private restTimer: ReturnType<typeof setTimeout> | null = null;
   private qualityLevel = 0; // 0: high (scale 2), 1: medium (scale 1.35), 2: low (scale 1.0)
@@ -360,6 +369,7 @@ class RenderScheduler {
     this.restTimer = setTimeout(() => {
       this.restTimer = null;
       this.qualityLevel -= 1;
+      this.onTrial = 0;
       this.tellQuality();
       this.rest();
     }, REST_RECOVERY_MS);
@@ -375,6 +385,8 @@ class RenderScheduler {
   private displayStretch(frameMs: number): number {
     this.recentMs.push(frameMs);
     if (this.recentMs.length > PACE_FRAMES) this.recentMs.shift();
+    // Whatever the display, this frame is punctual.
+    if (frameMs < FAST_FRAME_THRESHOLD_MS) return 1;
     const own = [...this.recentMs].sort((a, b) => a - b)[Math.floor(this.recentMs.length / 10)] as number;
     return own > FRAME_MS && own <= SLOWEST_DISPLAY_MS ? own / FRAME_MS : 1;
   }
@@ -393,6 +405,10 @@ class RenderScheduler {
     if (rawDt > 0 && rawDt < 120) {
       this.frameMsEma = this.frameMsEma * 0.85 + rawDt * 0.15;
       const stretch = this.displayStretch(rawDt);
+      if (this.onTrial !== null && (this.onTrial += 1) >= HELD_FRAMES) {
+        this.onTrial = null;
+        this.recovery = FAST_STREAK_RECOVERY;
+      }
       if (rawDt > SLOW_FRAME_THRESHOLD_MS * stretch) {
         this.droppedFrames += 1;
         this.slowStreak += 1;
@@ -400,14 +416,17 @@ class RenderScheduler {
         if (this.slowStreak >= SLOW_STREAK_LIMIT && this.qualityLevel < DPR_SCALES.length - 1) {
           this.qualityLevel += 1;
           this.slowStreak = 0;
+          if (this.onTrial !== null) this.recovery = Math.min(this.recovery * 2, LONGEST_RECOVERY);
+          this.onTrial = null;
         }
       } else {
         this.slowStreak = 0;
         if (rawDt < FAST_FRAME_THRESHOLD_MS * stretch && this.qualityLevel > 0) {
           this.fastStreak += 1;
-          if (this.fastStreak >= FAST_STREAK_RECOVERY) {
+          if (this.fastStreak >= this.recovery) {
             this.qualityLevel -= 1;
             this.fastStreak = 0;
+            this.onTrial = 0;
           }
         } else {
           this.fastStreak = 0;

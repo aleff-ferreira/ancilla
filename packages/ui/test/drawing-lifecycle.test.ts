@@ -187,9 +187,10 @@ afterEach(async () => {
   for (const unmount of mounted.splice(0)) await unmount();
   Object.assign(gpu, { compiled: true, links: true, refused: false });
   await prefer("auto");
-  // Punctual frames give back what late ones took, so that every test starts at full quality.
+  // Rest gives back what late frames took, and holding it makes up for lost tries, so that every test starts alike.
+  await rest(60_000);
   const surface = renderScheduler.register({ onFrame() {} });
-  await frames(200);
+  await frames(620);
   surface.dispose();
 });
 
@@ -382,7 +383,7 @@ describe("A companion's picture", () => {
     // Its breath is painted in every second frame, so the change is made to fall on either kind.
     for (let shift = 0; shift < 4; shift += 1) {
       await frames(24 + shift, 24, look);
-      await frames(130 + shift, 1000 / 60, look);
+      await frames(730 + shift, 1000 / 60, look);
     }
     assert.deepEqual([...widths].sort((a, b) => a - b), [176, 238, 352]);
   });
@@ -494,6 +495,30 @@ describe("The pace of the frames", () => {
     assert.equal(scheduler.getMetrics().quality, "medium");
     await frames(70, 20);
     assert.equal(scheduler.getMetrics().quality, "high", "and one that has caught up");
+    scheduler.dispose();
+  });
+
+  it("is tried again ever less often where the machine cannot keep up, until it has held for a while", async () => {
+    const { scheduler, told } = loop();
+    /** Every frame at full quality comes late, and none at less, until the machine has caught up. */
+    const work = async (seconds: number, busy: boolean) => {
+      for (let ms = 0; ms < seconds * 1000; ) {
+        const step = busy && told.at(-1) === "high" ? 24 : 1000 / 60;
+        await frames(1, step);
+        ms += step;
+      }
+    };
+    await work(60, true);
+    const tries = told.length;
+    assert.ok(tries > 4 && tries < 16, `${tries} changes in the first minute`);
+    await work(60, true);
+    assert.ok(told.length - tries <= 4, "and hardly any in the next");
+    await work(75, false);
+    assert.equal(told.at(-1), "high", "it still comes back");
+    const before = told.length;
+    await frames(12, 24);
+    await frames(70);
+    assert.deepEqual(told.slice(before), ["medium", "high"], "and is soon tried again now that it has held");
     scheduler.dispose();
   });
 
