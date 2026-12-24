@@ -5,6 +5,8 @@
 ### Fixed
 
 - **Closing the window leaves Ancilla in the tray instead of quitting it (`apps/web/src/{updater.ts,main.tsx}`, `apps/desktop/src-tauri/`).** On the AppImage, with a tray to bring the window back, the close button quit the app and installed a downloaded update on the way: the page closed the window that the app had just hidden. A close that hides the window now does only that. A downloaded update is installed by a close that quits, such as *Quit Ancilla* in the tray, and the hidden window is not unloaded to save memory while one is waiting. Closing the companion HUD also installed the update, while Ancilla kept running; it now only hides the HUD, which no longer downloads updates of its own. macOS shares this code and was not tried.
+- **A test run that passed is no longer counted as an error because it left a process running (`packages/server/src/orchestrator/workspaceTxn.ts`).** When the Orchestrator ran a project's tests on a copy, anything they left behind, such as a server, held the answer until it ended, and past the time limit a passing run read "timed out". Now the test command's own exit decides, at once. What it left running is killed then, before the project's test files are checked for changes. A process that has detached itself, and on Windows whatever the command leaves, cannot be stopped this way; the answer no longer waits for it.
+- **A task's check command is answered when it ends (`packages/server/src/assistant/tasks.ts`).** If it left a process running, the result arrived only after a minute. That process is not stopped.
 
 ## 1.2.0
 
