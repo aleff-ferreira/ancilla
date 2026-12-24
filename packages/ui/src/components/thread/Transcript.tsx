@@ -545,7 +545,7 @@ export function Transcript(props: { sessionId: string; thread: ThreadState }) {
             {isTranscriptBlank && thread.load === "ready" && <FreshThreadCleanSlate sessionId={sessionId} />}
           </div>
         </div>
-        {!isAtBottom && !isTranscriptBlank && (<div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center"><button type="button" onClick={() => void scrollToBottom()} className="enter-up ancilla-surface-glass pointer-events-auto inline-flex h-8 items-center gap-1.5 rounded-full border-brand-line/50 px-3 text-xs font-medium text-muted transition-[border-color,color,transform] duration-[var(--dur-micro)] ease-[var(--ease-out)] hover:border-brand-line hover:text-fg active:scale-[0.98]"><ArrowDownIcon size={13} /> Latest</button></div>)}
+        {!isAtBottom && !isTranscriptBlank && (<div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center"><button type="button" onClick={() => void scrollToBottom()} className="enter-up floats ancilla-surface-glass pointer-events-auto inline-flex h-8 items-center gap-1.5 rounded-full border-brand-line/50 px-3 text-xs font-medium text-muted transition-[border-color,color,transform] duration-[var(--dur-micro)] ease-[var(--ease-out)] hover:border-brand-line hover:text-fg active:scale-[0.98]"><ArrowDownIcon size={13} /> Latest</button></div>)}
       </div>
     </FileLinksContext.Provider>
   );

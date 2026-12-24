@@ -1,16 +1,27 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { localInferenceBusy } from "../src/app/LightGovernor.js";
 import { COMPANIONS } from "../src/components/assistant/companion/companions/catalog.js";
 import { COMPANION_RIG, loadRelief } from "../src/components/assistant/companion/companions/rig.js";
 import { BLINK_MS, CompanionBody, CompanionMind, lidAt, stillPose } from "../src/components/assistant/companion/presence.js";
 import { dispatchSources, fieldEventsBetween, fieldIds, tokenEnergy, verdictPhase, type FieldEvent } from "../src/model/orchestratorField.js";
+import { AncillaController } from "../src/model/controller.js";
 import { defaultPrefs, initialState } from "../src/model/store.js";
 import { getEffectsPreference, isEffectsPreference, setEffectsPreference, subscribeEffectsPreference } from "../src/rendering/effects.js";
 import { SynapticDynamics, travelMs } from "../src/rendering/photon/dynamics.js";
 import { fallbackPalette } from "../src/rendering/photon/palette.js";
+import { renderScheduler } from "../src/rendering/scheduler.js";
 import { LATTICE_PITCH, LatticeWave, exciteSubstrate, subscribeSubstrate } from "../src/rendering/substrate.js";
 import type { OrchestratorArtifactView, OrchestratorDispatchView, OrchestratorRunView } from "../src/types.js";
+
+function repoRoot(): string {
+  let dir = path.dirname(fileURLToPath(import.meta.url));
+  while (!fs.existsSync(path.join(dir, "apps/web/src/theme.css"))) dir = path.dirname(dir);
+  return dir;
+}
 
 // ---------------------------------------------------------------- the user's say, and inference's
 
@@ -267,5 +278,62 @@ describe("Companion presence", () => {
       assert.match((await loadRelief(companion.id)) ?? "", /^data:image\/webp;base64,/);
     }
     assert.equal(await loadRelief("nobody"), null);
+  });
+});
+
+// ---------------------------------------------------------------- one loop for everything that draws
+
+describe("The frame loop", () => {
+  it("asks for one frame at a time, however many surfaces wake and sleep inside it", () => {
+    const g = globalThis as unknown as Record<string, unknown>;
+    const before = { window: g["window"], raf: g["requestAnimationFrame"], cancel: g["cancelAnimationFrame"] };
+    const queue: ((t: number) => void)[] = [];
+    g["window"] = { addEventListener() {}, removeEventListener() {} };
+    g["requestAnimationFrame"] = (f: (t: number) => void) => queue.push(f);
+    g["cancelAnimationFrame"] = () => {};
+    try {
+      let drawn = 0;
+      const sleeper = renderScheduler.register({ active: false, onFrame: () => { drawn += 1; sleeper.setActive(false); } });
+      const waker = renderScheduler.register({ onFrame: () => { drawn += 1; sleeper.setActive(true); renderScheduler.register({ active: false, onFrame: () => {} }).dispose(); } });
+      for (let frame = 1; frame <= 12; frame += 1) {
+        const due = queue.splice(0);
+        assert.equal(due.length, 1, `frame ${frame}`);
+        due[0]?.(frame * 16.7);
+      }
+      assert.ok(drawn > 12);
+      waker.dispose();
+      sleeper.dispose();
+    } finally {
+      g["window"] = before.window;
+      g["requestAnimationFrame"] = before.raf;
+      g["cancelAnimationFrame"] = before.cancel;
+    }
+  });
+});
+
+// ---------------------------------------------------------------- the interface, held to what it says
+
+describe("The motion layer", () => {
+  const src = path.join(repoRoot(), "packages/ui/src");
+  const files = (fs.readdirSync(src, { recursive: true }) as string[]).filter((f) => /\.tsx?$/.test(f)).map((f) => [f, fs.readFileSync(path.join(src, f), "utf8")] as const);
+
+  it("never takes a method off the controller, which would leave it without one when it is pressed", () => {
+    for (const [file, text] of files) {
+      for (const [, taken] of text.matchAll(/const \{([^}]*)\} = useController\(\)/g)) {
+        for (const name of (taken as string).split(",").map((n) => n.trim()).filter(Boolean)) assert.equal(typeof (AncillaController.prototype as unknown as Record<string, unknown>)[name], "undefined", `${file} takes ${name} off the controller`);
+      }
+    }
+  });
+
+  it("gives every exiting overlay and toast the ref its exit is timed by", () => {
+    const text = (name: string) => files.find(([f]) => f.endsWith(name))?.[1] ?? "";
+    assert.match(text("ui/overlays.tsx"), /const ScrimOverlay = forwardRef<HTMLDivElement>/);
+    assert.match(text("ui/Toasts.tsx"), /const ToastNotificationCard = forwardRef<HTMLLIElement/);
+  });
+
+  it("holds animated light inside the thing it lights", () => {
+    const css = fs.readFileSync(path.join(repoRoot(), "apps/web/src/theme.css"), "utf8");
+    const rule = css.slice(css.indexOf("  .monitor-progress-live {"));
+    assert.match(rule.slice(0, rule.indexOf("}")), /position: relative;[\s\S]*overflow: hidden;/);
   });
 });

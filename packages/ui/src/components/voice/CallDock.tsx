@@ -403,7 +403,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
   })();
 
   const bubblePosClass = cn(
-    "ancilla-surface-glass pointer-events-auto absolute z-10 flex flex-col gap-2 rounded-2xl p-3",
+    "floats ancilla-surface-glass pointer-events-auto absolute z-10 flex flex-col gap-2 rounded-2xl p-3",
     narrowViewport
       ? spot.coords.top > spot.viewport.height * 0.45
         ? "bottom-full mb-2.5"
@@ -532,7 +532,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
         <div
           data-no-drag
           style={{ ...OPTICAL_GLASS_STYLE, width: Math.min(284, Math.max(200, spot.viewport.width - 28)) }}
-          className="ancilla-surface-glass pointer-events-auto mb-2 rounded-2xl p-3"
+          className="floats ancilla-surface-glass pointer-events-auto mb-2 rounded-2xl p-3"
         >
           <AvatarSizeControls
             size={avatarSize}
@@ -608,7 +608,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
         <form
           data-no-drag
           style={OPTICAL_PILL_STYLE}
-          className="ancilla-surface-glass pointer-events-auto mt-1 mb-1 flex w-[min(276px,calc(100vw-28px))] items-center gap-1.5 rounded-xl p-1.5"
+          className="floats ancilla-surface-glass pointer-events-auto mt-1 mb-1 flex w-[min(276px,calc(100vw-28px))] items-center gap-1.5 rounded-xl p-1.5"
           onSubmit={(event) => {
             event.preventDefault();
             sendTyped();
@@ -649,7 +649,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
           <div
             data-no-drag
             style={OPTICAL_PILL_STYLE}
-            className="ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] items-center gap-1.5 rounded-full px-3 py-1 text-xs"
+            className="floats ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] items-center gap-1.5 rounded-full px-3 py-1 text-xs"
           >
             <span className="max-w-[160px] truncate text-muted">
               {view.status === "failed" ? "Call did not start" : (view.endedReason ?? "Call ended")}
@@ -713,7 +713,7 @@ function FloatingCallPill(props: {
     <div
       data-no-drag
       style={OPTICAL_PILL_STYLE}
-      className="ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] flex-wrap items-center justify-center gap-1 rounded-full px-2 py-1"
+      className="floats ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] flex-wrap items-center justify-center gap-1 rounded-full px-2 py-1"
     >
       <span
         aria-hidden="true"
@@ -842,7 +842,7 @@ function FloatingIdlePill(props: {
       data-no-drag
       style={OPTICAL_PILL_STYLE}
       className={cn(
-        "ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] items-center gap-1 rounded-full px-2.5 py-1 transition-opacity duration-150 ease-[var(--ease-out)]",
+        "floats ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] items-center gap-1 rounded-full px-2.5 py-1 transition-opacity duration-150 ease-[var(--ease-out)]",
         props.sizeOpen || needs ? "opacity-100" : "opacity-85 group-hover/float:opacity-100",
       )}
     >
@@ -934,7 +934,7 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
       onClickCapture={spot.onClickCapture}
       style={{ ...OPTICAL_GLASS_STYLE, left: spot.coords.left, top: spot.coords.top }}
       className={cn(
-        "ancilla-surface-glass fixed z-[var(--z-toast)] flex flex-col overflow-hidden rounded-2xl",
+        "floats ancilla-surface-glass fixed z-[var(--z-toast)] flex flex-col overflow-hidden rounded-2xl",
         expanded
           ? "h-[min(640px,calc(100dvh-24px))] w-[min(440px,calc(100vw-24px))]"
           : "max-h-[calc(100dvh-24px)] w-[min(368px,calc(100vw-24px))]",

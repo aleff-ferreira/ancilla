@@ -6,11 +6,15 @@ import { useCallback, useRef, type RefCallback } from "react";
  * wherever this never runs, each chosen item draws its own marker, so nothing depends on it.
  */
 
+/** How long the marker remembers where it was while nothing is chosen: the time it takes to cross a gap between two rows. */
+const LINGER = 260;
+
 const CHOSEN = '[aria-current="page"],[aria-selected="true"],[aria-pressed="true"],[aria-checked="true"],[data-selected="true"]';
 
 export function attachGlide(box: HTMLElement, chosen: string = CHOSEN): () => void {
   if (typeof MutationObserver === "undefined" || typeof ResizeObserver === "undefined") return () => {};
   let last: Element | null = null;
+  let left = 0;
   let where = "";
   let frame = 0;
 
@@ -19,7 +23,7 @@ export function attachGlide(box: HTMLElement, chosen: string = CHOSEN): () => vo
     const outer = box.getBoundingClientRect();
     const inner = on?.getBoundingClientRect();
     if (!on || !inner || inner.width === 0 || outer.width === 0) {
-      last = null;
+      if (where !== "") left = performance.now();
       where = "";
       delete box.dataset["glide"];
       return;
@@ -31,7 +35,7 @@ export function attachGlide(box: HTMLElement, chosen: string = CHOSEN): () => vo
     const next = `${x.toFixed(1)} ${y.toFixed(1)} ${(inner.width / scale).toFixed(1)} ${(inner.height / scale).toFixed(1)}`;
     if (next === where) return;
     // It glides when the choice changes. When the same item is only moved by what is around it, it moves with the item.
-    const glides = last !== null && last !== on;
+    const glides = last !== null && last !== on && last.isConnected && (where !== "" || performance.now() - left < LINGER);
     box.dataset["glide"] = glides ? "move" : "with";
     const [gx, gy, gw, gh] = next.split(" ");
     box.style.setProperty("--gx", `${gx}px`);
@@ -51,7 +55,7 @@ export function attachGlide(box: HTMLElement, chosen: string = CHOSEN): () => vo
 
   place();
   const changed = new MutationObserver(soon);
-  changed.observe(box, { subtree: true, childList: true, attributes: true, attributeFilter: ["aria-current", "aria-selected", "aria-pressed", "aria-checked", "data-selected"] });
+  changed.observe(box, { subtree: true, childList: true, attributes: true, attributeFilter: ["aria-current", "aria-selected", "aria-pressed", "aria-checked", "data-selected", "data-highlighted", "data-state"] });
   const resized = new ResizeObserver(soon);
   resized.observe(box);
   if (box.firstElementChild) resized.observe(box.firstElementChild);

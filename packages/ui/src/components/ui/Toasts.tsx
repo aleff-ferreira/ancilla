@@ -1,4 +1,4 @@
-import { useRef, type JSX, type ReactNode } from "react";
+import { forwardRef, useCallback, useRef, type JSX, type ReactNode } from "react";
 import { CheckIcon, InfoIcon, WarningCircleIcon, XIcon } from "./icons.js";
 import { AnimatePresence, motion, useReducedMotion, type Transition } from "motion/react";
 import { useApp, useController } from "../../app/context.js";
@@ -35,7 +35,8 @@ interface ToastNotificationCardProps {
   onDismiss: (id: number) => void;
 }
 
-function ToastNotificationCard({ toast, reducedMotion, onDismiss }: ToastNotificationCardProps): JSX.Element {
+/** Takes a ref: that is how the stack lifts a leaving card out of the way, so the others close the gap while it goes. */
+const ToastNotificationCard = forwardRef<HTMLLIElement, ToastNotificationCardProps>(function ToastNotificationCard({ toast, reducedMotion, onDismiss }, ref) {
   const { glyph, badgeClasses } = resolveToneTheme(toast.tone);
   const isAlertRole = toast.tone === "error";
   const card = useRef<HTMLDivElement>(null);
@@ -63,6 +64,7 @@ function ToastNotificationCard({ toast, reducedMotion, onDismiss }: ToastNotific
 
   return (
     <motion.li
+      ref={ref}
       layout={!reducedMotion}
       initial={spawnPose}
       animate={visiblePose}
@@ -74,7 +76,7 @@ function ToastNotificationCard({ toast, reducedMotion, onDismiss }: ToastNotific
       onDragEnd={onDragRelease}
       className={TOAST_WRAPPER_CLASS}
     >
-      <div ref={card} role={isAlertRole ? "alert" : "status"} data-tone={toast.tone} className="notice-card ancilla-surface-glass lit-edge flex items-start gap-3 rounded-2xl p-3 shadow-pop">
+      <div ref={card} role={isAlertRole ? "alert" : "status"} data-tone={toast.tone} className="notice-card ancilla-surface-glass flex items-start gap-3 rounded-2xl p-3 shadow-pop">
         <span className={cn("mt-px inline-flex size-7 shrink-0 items-center justify-center rounded-full", badgeClasses)}>
           {glyph}
         </span>
@@ -91,10 +93,11 @@ function ToastNotificationCard({ toast, reducedMotion, onDismiss }: ToastNotific
       </div>
     </motion.li>
   );
-}
+});
 
 export function Toasts(): JSX.Element {
-  const { dismissToast } = useController();
+  const controller = useController();
+  const dismiss = useCallback((id: number) => controller.dismissToast(id), [controller]);
   const currentToasts = useApp((state) => state.toasts);
   const isReduced = useReducedMotion();
 
@@ -102,7 +105,7 @@ export function Toasts(): JSX.Element {
     <ol aria-live="polite" aria-atomic="false" className={TOAST_CONTAINER_CLASS}>
       <AnimatePresence initial={false} mode="popLayout">
         {currentToasts.map((item) => (
-          <ToastNotificationCard key={item.id} toast={item} reducedMotion={isReduced} onDismiss={dismissToast} />
+          <ToastNotificationCard key={item.id} toast={item} reducedMotion={isReduced} onDismiss={dismiss} />
         ))}
       </AnimatePresence>
     </ol>

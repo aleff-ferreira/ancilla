@@ -1,6 +1,7 @@
 import { Dialog as RDialog, DropdownMenu, Tooltip as RTooltip } from "radix-ui";
 import { CaretRightIcon, CheckIcon, XIcon } from "./icons.js";
 import { forwardRef, type ReactElement, type ReactNode } from "react";
+import { useGlide } from "./glide.js";
 import { Shortcut, cn } from "./primitives.js";
 
 export const FLOATING = Object.freeze({ collisionPadding: 12, sticky: "always" as const });
@@ -27,7 +28,10 @@ export const MenuTrigger = DropdownMenu.Trigger;
 export const MenuRadioGroup = DropdownMenu.RadioGroup;
 export const MenuSub = DropdownMenu.Sub;
 
-const MENU_BOX_STYLE = "pop ancilla-surface-glass z-[var(--z-dropdown)] max-h-[var(--radix-dropdown-menu-content-available-height)] max-w-[min(420px,calc(100dvw-24px))] min-w-[208px] overflow-y-auto rounded-2xl p-1.5 text-sm text-fg shadow-pop outline-none";
+/** The row the pointer or the arrow keys are on, or the one whose submenu is open. */
+const MENU_ROW_ON = '[data-highlighted],[aria-haspopup="menu"][data-state="open"]';
+
+const MENU_BOX_STYLE = "pop ancilla-surface-glass glide-rows quick menu z-[var(--z-dropdown)] max-h-[var(--radix-dropdown-menu-content-available-height)] max-w-[min(420px,calc(100dvw-24px))] min-w-[208px] overflow-y-auto rounded-2xl p-1.5 text-sm text-fg shadow-pop outline-none";
 const MENU_ROW_STYLE = "relative flex min-h-8 cursor-default items-center gap-2.5 rounded-lg px-2.5 py-1.5 outline-none select-none transition-[background-color,color] duration-120 ease-[var(--ease-out)] data-[highlighted]:bg-hover data-[disabled]:pointer-events-none data-[disabled]:opacity-40";
 
 function guardCloseAutoFocus(evt: Event) {
@@ -43,7 +47,8 @@ function guardCloseAutoFocus(evt: Event) {
 export type MenuContentProps = { children: ReactNode; align?: "start" | "center" | "end"; side?: "top" | "right" | "bottom" | "left"; className?: string; sideOffset?: number };
 
 export function MenuContent({ children, align = "start", side = "bottom", className, sideOffset = 6 }: MenuContentProps) {
-  return <DropdownMenu.Portal><DropdownMenu.Content align={align} side={side} sideOffset={sideOffset} {...FLOATING} onCloseAutoFocus={guardCloseAutoFocus} className={cn(MENU_BOX_STYLE, className)}>{children}</DropdownMenu.Content></DropdownMenu.Portal>;
+  const rows = useGlide<HTMLDivElement>(MENU_ROW_ON);
+  return <DropdownMenu.Portal><DropdownMenu.Content ref={rows} align={align} side={side} sideOffset={sideOffset} {...FLOATING} onCloseAutoFocus={guardCloseAutoFocus} className={cn(MENU_BOX_STYLE, className)}>{children}</DropdownMenu.Content></DropdownMenu.Portal>;
 }
 
 export type MenuItemProps = { icon?: ReactNode; children: ReactNode; hint?: ReactNode; tone?: "default" | "danger"; disabled?: boolean; keepOpen?: boolean; onSelect?: () => void };
@@ -122,16 +127,18 @@ export function MenuSubTrigger({ icon, children, hint, disabled }: MenuSubTrigge
 
 export type MenuSubContentProps = { children: ReactNode; className?: string };
 export function MenuSubContent({ children, className }: MenuSubContentProps) {
-  return <DropdownMenu.Portal><DropdownMenu.SubContent sideOffset={4} alignOffset={-4} {...FLOATING} className={cn(MENU_BOX_STYLE, className)}>{children}</DropdownMenu.SubContent></DropdownMenu.Portal>;
+  const rows = useGlide<HTMLDivElement>(MENU_ROW_ON);
+  return <DropdownMenu.Portal><DropdownMenu.SubContent ref={rows} sideOffset={4} alignOffset={-4} {...FLOATING} className={cn(MENU_BOX_STYLE, className)}>{children}</DropdownMenu.SubContent></DropdownMenu.Portal>;
 }
 
 export function MenuSeparator({ className }: { className?: string } = {}) {
-  return <DropdownMenu.Separator className={cn("mx-1 my-1 h-px bg-line", className)} />;
+  return <DropdownMenu.Separator className={cn("groove-line mx-1 my-1", className)} />;
 }
 
-function ScrimOverlay() {
-  return <RDialog.Overlay className="overlay-fade fixed inset-0 z-[var(--z-overlay)] bg-[oklch(0.08_0.014_182/0.5)] backdrop-blur-[6px]" />;
-}
+/** It takes the ref the dialog gives it, which is how the dialog knows to wait for it to fade before taking it away. */
+const ScrimOverlay = forwardRef<HTMLDivElement>(function ScrimOverlay(props, ref) {
+  return <RDialog.Overlay {...props} ref={ref} className="overlay-fade fixed inset-0 z-[var(--z-overlay)] bg-[oklch(0.08_0.014_182/0.5)] backdrop-blur-[6px]" />;
+});
 
 export type SheetProps = { open: boolean; onOpenChange: (open: boolean) => void; title: string; description?: ReactNode; children: ReactNode; className?: string };
 

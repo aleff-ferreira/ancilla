@@ -43,6 +43,7 @@ import type {
 } from "../../types.js";
 import { Modal } from "../ui/overlays.js";
 import { Button, Kbd, MOD, Spinner, cn } from "../ui/primitives.js";
+import { GlideList } from "../ui/GlideList.js";
 
 type RemoteProvider = "git" | "github";
 
@@ -475,7 +476,7 @@ function SourceSelectionStep({
           {detectedDriveId ? "Google Drive" : detectedClone ? "Repository" : "Sources"}
         </p>
 
-        <ul id={optionListId} role="listbox" aria-label="Sources" className="list-none p-0 m-0">
+        <GlideList id={optionListId} role="listbox" aria-label="Sources" className="list-none p-0 m-0">
           {selectionRows.map((rowItem, index) => {
             const isQuickRootHeader = !detectedDriveId && !detectedClone && index === KNOWN_SOURCES.length;
             return (
@@ -505,7 +506,7 @@ function SourceSelectionStep({
               </li>
             );
           })}
-        </ul>
+        </GlideList>
 
         {trimmedQuery && !detectedClone && !detectedDriveId && (
           <p className="px-2.5 py-2 text-xs text-muted">
@@ -628,7 +629,7 @@ function CloudRootsStep({
             </div>
           </div>
         ) : (
-          <ul role="listbox" aria-label="Cloud and WSL drives" className="flex flex-col gap-0.5 list-none p-0 m-0">
+          <GlideList role="listbox" aria-label="Cloud and WSL drives" className="flex flex-col gap-0.5 list-none p-0 m-0">
             {roots.map((root, idx) => (
               <li
                 key={root.id}
@@ -650,7 +651,7 @@ function CloudRootsStep({
                 </div>
               </li>
             ))}
-          </ul>
+          </GlideList>
         )}
       </section>
 
@@ -860,7 +861,7 @@ export function GoogleDriveStep({
               : "No folders found here."}
           </p>
         ) : connected ? (
-          <ul role="listbox" aria-label="Google Drive folders" className="flex flex-col gap-0.5 list-none p-0 m-0">
+          <GlideList role="listbox" aria-label="Google Drive folders" className="flex flex-col gap-0.5 list-none p-0 m-0">
             {folders.map((folder, idx) => {
               const isSelected = selectedFolderId ? selectedFolderId === folder.id : (!isUrlInput && idx === boundedFolderIdx);
               return (
@@ -915,7 +916,7 @@ export function GoogleDriveStep({
                 </li>
               );
             })}
-          </ul>
+          </GlideList>
         ) : null}
       </section>
 
@@ -1057,7 +1058,7 @@ function RemoteRepositoryStep({
                 <Spinner size={12} /> Loading connected GitHub repositories…
               </div>
             ) : githubConnected && filteredRepos.length > 0 ? (
-              <ul role="listbox" aria-label="Connected GitHub repositories" className="flex flex-col gap-0.5 list-none p-0 m-0">
+              <GlideList role="listbox" aria-label="Connected GitHub repositories" className="flex flex-col gap-0.5 list-none p-0 m-0">
                 {filteredRepos.map((repo, idx) => {
                   const isRepoSelected = !normalizedUrl && idx === boundedRepoIdx;
                   return (
@@ -1086,7 +1087,7 @@ function RemoteRepositoryStep({
                   </li>
                   );
                 })}
-              </ul>
+              </GlideList>
             ) : githubConnected === false ? (
               <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-sunken/60 px-3 py-2.5 text-xs text-muted shadow-well">
                 <span>Connect GitHub in Connectors to browse your repositories directly.</span>
@@ -1526,7 +1527,7 @@ function DirectoryBrowserView({
                   : "Folders"}
         </p>
 
-        <ul ref={listboxDomRef} id={listboxElemId} role="listbox" aria-label="Folders" className="list-none p-0 m-0">
+        <GlideList ref={listboxDomRef} id={listboxElemId} role="listbox" aria-label="Folders" className="list-none p-0 m-0">
           {folderRowItems.map((r, i) => (
             <DirectoryBrowserRow
               key={r.kind === "up" ? ".." : r.name}
@@ -1539,7 +1540,7 @@ function DirectoryBrowserView({
               onSelect={() => openSelectedRow(r)}
             />
           ))}
-        </ul>
+        </GlideList>
 
         {footerStatusFeedback && (
           <p className="px-2.5 py-3 text-sm text-muted">{footerStatusFeedback}</p>

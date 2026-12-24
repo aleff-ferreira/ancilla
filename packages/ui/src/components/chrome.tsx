@@ -16,7 +16,7 @@ const SIDEBAR_SHORTCUT: string[] = [MOD, "B"];
  * Toggles visibility of the sidebar navigation pane when currently collapsed.
  */
 export function SidebarToggle(): JSX.Element | null {
-  const { toggleSidebar } = useController();
+  const controller = useController();
   const isCollapsed = useApp((app) => app.prefs.sidebarCollapsed);
 
   if (!isCollapsed) return null;
@@ -25,7 +25,7 @@ export function SidebarToggle(): JSX.Element | null {
     <Tip label="Show sidebar" shortcut={SIDEBAR_SHORTCUT}>
       <IconButton
         label="Show sidebar"
-        onClick={() => toggleSidebar()}
+        onClick={() => controller.toggleSidebar()}
         children={<SidebarSimpleIcon size={16} />}
       />
     </Tip>

@@ -331,7 +331,7 @@ export function ActivityDrawer(props: ActivityDrawerProps) {
   const effectiveWidth = `${sidebarWidth ?? 284}px`;
 
   const drawerPanelClasses = cn(
-    "fixed inset-y-0 left-0 z-[var(--z-modal)] flex w-[min(520px,100vw)] flex-col bg-raised text-fg shadow-pop outline-none transition-[transform,opacity] duration-200 ease-drawer starting:-translate-x-4 starting:opacity-0 motion-reduce:transition-opacity motion-reduce:duration-[120ms] max-[899px]:w-[min(100vw,calc(var(--sb)+200px))]"
+    "fixed inset-y-0 left-0 z-[var(--z-modal)] flex w-[min(520px,100vw)] slab-left flex-col text-fg outline-none transition-[translate,opacity] duration-[460ms] ease-[var(--spring-settle)] starting:-translate-x-11 starting:opacity-0 motion-reduce:transition-opacity motion-reduce:duration-[120ms] max-[899px]:w-[min(100vw,calc(var(--sb)+200px))]"
   );
 
   return (

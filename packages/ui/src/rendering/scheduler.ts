@@ -94,6 +94,8 @@ class RenderScheduler {
   private unfocused = false;
   private yielding = false;
   private lastDrawnMs = 0;
+  /** True while surfaces draw: one that wakes or sleeps then must not start a second loop beside the one it is in. */
+  private ticking = false;
   private stopEffects: (() => void) | null = null;
 
   private readonly handleFocus = () => {
@@ -316,7 +318,7 @@ class RenderScheduler {
       this.lastTickMs = 0;
       return;
     }
-    if (this.rafId === null) {
+    if (this.rafId === null && !this.ticking) {
       this.lastTickMs = typeof performance !== "undefined" ? performance.now() : Date.now();
       this.rafId = requestAnimationFrame(this.tick);
     }
@@ -373,6 +375,7 @@ class RenderScheduler {
     }
 
     this.totalFrames += 1;
+    this.ticking = true;
     for (const surface of runnable) {
       let surfaceDt = Math.max(clampedDt, Math.min(50, sinceDrawn));
       if (surface.fpsCap !== undefined) {
@@ -400,6 +403,7 @@ class RenderScheduler {
         /* isolate individual surface draw errors so sibling animations stay healthy */
       }
     }
+    this.ticking = false;
 
     if (this.pausedReason() === null) {
       this.rafId = requestAnimationFrame(this.tick);
