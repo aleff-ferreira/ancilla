@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { isDarkThemeActive } from "./ProceduralCanvas.js";
 import { useRenderCapabilities } from "./capabilities.js";
 import { linearToCss, readPalette } from "./photon/palette.js";
 import { renderScheduler } from "./scheduler.js";
@@ -32,6 +33,7 @@ export function SubstrateField({ column = 0 }: SubstrateFieldProps) {
     if (!ctx) return undefined;
     const scale = Math.min(2, dpr);
     let wave: LatticeWave | null = null;
+    let strength = 1;
     let sprites: HTMLCanvasElement[] = [];
     let strokes: string[] = [];
     let width = 0;
@@ -71,6 +73,8 @@ export function SubstrateField({ column = 0 }: SubstrateFieldProps) {
         }
         return sprite;
       });
+      // Ink on a pale page is read as a mark where light in the dark is read as a glow, so it takes less of it to be seen.
+      strength = isDarkThemeActive() ? 1 : 0.55;
       return new LatticeWave(width, height);
     };
 
@@ -109,7 +113,7 @@ export function SubstrateField({ column = 0 }: SubstrateFieldProps) {
             const glow = lit * seen;
             const kind = tone[at] as number;
             const size = SPRITE * (0.7 + 0.55 * lit);
-            ctx.globalAlpha = glow;
+            ctx.globalAlpha = glow * strength;
             ctx.drawImage(sprites[kind] as HTMLCanvasElement, x - size / 2, y - size / 2, size, size);
             // Neighbours that are lifted together are joined for as long as they are.
             if (off < 0.05) continue;
@@ -118,14 +122,14 @@ export function SubstrateField({ column = 0 }: SubstrateFieldProps) {
             if (right > JOINED || down > JOINED) {
               ctx.strokeStyle = strokes[kind] as string;
               if (right > JOINED) {
-                ctx.globalAlpha = Math.min(0.42, (right - JOINED) * 1.7) * off;
+                ctx.globalAlpha = Math.min(0.42, (right - JOINED) * 1.7) * off * strength;
                 ctx.beginPath();
                 ctx.moveTo(x + 3, y);
                 ctx.lineTo(x + LATTICE_PITCH - 3, y);
                 ctx.stroke();
               }
               if (down > JOINED) {
-                ctx.globalAlpha = Math.min(0.42, (down - JOINED) * 1.7) * off;
+                ctx.globalAlpha = Math.min(0.42, (down - JOINED) * 1.7) * off * strength;
                 ctx.beginPath();
                 ctx.moveTo(x, y + 3);
                 ctx.lineTo(x, y + LATTICE_PITCH - 3);
