@@ -1,11 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Fixed
-
-- **The API agent's shell tool says how a command really ended (`packages/server/src/providers/apiAgentHost.ts`, `packages/daemon/src/providers/processTree.ts`).** A command that was killed, as in a crash, read as `exit 0`. A server that a command started with `&` held the call for as long as it ran, past the time limit and through a cancel. Now the call answers when the command has ended, and the server goes on running. At the time limit, or when you cancel, everything that the running command started is stopped, also what ignores the first request.
-
 ## 1.2.0
 
 This release includes everything under 1.1.0, which was not published on its own.
@@ -59,6 +53,7 @@ This release includes everything under 1.1.0, which was not published on its own
 - **Findings end at a whole word, and "None." is not a finding (`packages/daemon/src/orchestrator/parse.ts`).** Long ones were cut in the middle of a word. Placeholders, and tool calls without a result, counted as findings, changed files or evidence. Words from a report could end up in the list of changed files.
 - **Image agents draw on the GPUs they were given (`packages/server/src/orchestrator/runner.ts`).**
 - **A touched file no longer reads as an agent escaping its worktree (`packages/server/src/orchestrator/{workspaceTxn,envSensor}.ts`).** In Orchestrator runs that edit a Git project, the integrity check's own `git status` could rewrite the repository index and then report the index as changed, which blocked the agent's edit and ended the run as partial. Both workspace checks now leave the index alone. ([#6](https://github.com/aleff-ferreira/ancilla/pull/6))
+- **The API agent's shell tool says how a command really ended (`packages/server/src/providers/apiAgentHost.ts`, `packages/daemon/src/providers/processTree.ts`).** A command that was killed, as in a crash, read as `exit 0`. A server that a command started with `&` held the call for as long as it ran, past the time limit and through a cancel. Now the call answers when the command has ended, and the server goes on running. At the time limit, or when you cancel, everything that the running command started is stopped, also what ignores the first request.
 - **A backup of a running server no longer makes its writes fail (`packages/daemon/src/store.ts`).** While the backup tool was reading the database, writes could fail with "database is locked", and a transcript event lost that way was dropped without a message.
 - **Starting Ancilla again while it is closing opens it again (`apps/desktop/src-tauri/src/{main,single_instance}.rs`).** The window takes a moment to go, longer if an update is being installed. A start in that moment was handed to the copy that was closing, and then nothing happened.
 - **Starting Ancilla twice at once no longer opens two windows or quits (`apps/desktop/src-tauri/src/main.rs`).** A second start that arrived while the first was still starting opened a window of its own, and sometimes Ancilla then quit before it had appeared.
