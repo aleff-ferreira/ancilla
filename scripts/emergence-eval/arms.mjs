@@ -4,8 +4,9 @@
 //   pooled  the same three members answer alone and their answers are combined the naive way (the "sum of the
 //           parts": per-item majority for lists, per-cell majority for grids, per-value majority for totals);
 //   engine  Ancilla's Orchestrator runs the team, from a given build of @ancilla/daemon.
-import { pathToFileURL } from "node:url";
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { lastJsonWith } from "./tasks.mjs";
 
 /** Team presets. Labels are the model names the engine sees; `model` is what actually answers. */
@@ -132,9 +133,16 @@ function catalogEntry(engine, spec) {
   };
 }
 
+/** The server's sandbox for programs that agents write, from the build next to the engine's; null in older builds. */
+async function loadSandbox(dist) {
+  const file = resolve(dist, "../../server/dist/src/orchestrator/compute.js");
+  return existsSync(file) ? (await import(pathToFileURL(file).href)).runProgram : null;
+}
+
 /** Runs the Orchestrator exactly as the server would for a request with no workspace. */
 export async function runEngine({ backend, task, team, dist, config = {}, trace }) {
   const engine = await loadEngine(dist);
+  const runProgram = await loadSandbox(dist);
   const catalog = [team.lead, ...team.members].map((spec) => catalogEntry(engine, spec));
   const raw = engine.normalizeOrchestratorConfig(
     {
@@ -159,7 +167,7 @@ export async function runEngine({ backend, task, team, dist, config = {}, trace 
   let calls = 0;
   const ask = async (spec, prompt, schema, label) => {
     const started = Date.now();
-    const reply = await backend.call({ model: spec.model, thinking: spec.thinking, prompt, schema: schema ?? null });
+    const reply = await backend.call({ model: spec.model, thinking: spec.thinking, prompt, schema: schema ?? null, sample: spec.sample });
     calls += 1;
     for (const k of Object.keys(usage)) usage[k] += reply.usage[k];
     trace?.push({ label, model: spec.label, ms: Date.now() - started, inputTokens: reply.usage.inputTokens,
@@ -188,6 +196,7 @@ export async function runEngine({ backend, task, team, dist, config = {}, trace 
       onCheckpoint: async () => {},
       callOrchestrator: (req) => ask(lead(req), req.prompt, req.jsonSchema, `lead:${req.kind}`),
       judgeClaims: (req) => ask(lead(req), req.prompt, req.jsonSchema, "lead:judge"),
+      ...(runProgram ? { runProgram: (req) => runProgram(req) } : {}),
       runExecutor: async (req) => {
         const spec = specOf.get(req.executor.agentKey);
         const reply = await ask(spec, req.prompt, req.expectJsonSchema, `w${req.wave}:${req.executor.agentKey}`);
@@ -203,6 +212,11 @@ export async function runEngine({ backend, task, team, dist, config = {}, trace 
     status: outcome.status,
     waves: outcome.view.waves.map((w) => w.kind),
     artifacts: outcome.view.blackboard.length,
+    // What each member had on its own, with the same tools, before the team reconciled anything.
+    alone: outcome.view.blackboard
+      .filter((a) => a.wave === 1)
+      .map((a) => ({ agent: a.agentKey, model: a.modelId, answer: a.content, program: a.program ?? null, failedChecks: a.programNotes?.length ?? 0 })),
+    agreeing: outcome.view.agreeingAgents ?? 0,
     log,
   };
 }

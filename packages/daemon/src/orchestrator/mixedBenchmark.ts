@@ -593,7 +593,7 @@ export function createSimulatedHarborTxnManager(
       ...run,
       baseTree: `refreshed-${clock.nowMs}`,
     }),
-    releaseWorktree: async () => undefined,
+    releaseWorktree: async () => [],
     endRun: async () => undefined,
     reapOrphanedLeases: async () => ({ reaped: 0, failed: 0 }),
   };

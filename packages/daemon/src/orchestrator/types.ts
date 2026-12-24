@@ -732,6 +732,10 @@ export interface OrchestratorArtifact {
   uncertainties: string[];
   confidence: "high" | "medium" | "low" | null;
   certainty?: OrchestratorCertaintyMetrics | null;
+  /** The program that computed this answer when it was run on the request; `content` is what it returned. */
+  program?: string;
+  /** Checks of its own that the program reported as failed; empty when it makes checks and all of them held. */
+  programNotes?: string[];
   verdict: VerificationVerdict | null;
   verifiedArtifactId: string | null;
   perspective?: string | null;
@@ -753,6 +757,8 @@ export interface OrchestratorArtifact {
 }
 
 export interface OrchestratorDispatchRecord {
+  /** The agent does the whole request by itself and is told nothing of the team. */
+  independent?: boolean;
   dispatchId: string;
   wave: number;
   agentKey: string;
@@ -837,6 +843,18 @@ export interface OrchestratorRunView {
   synthesisCoherence?: SynthesisCoherenceReport | null;
   /** Callsign of the member that wrote the final answer in place of the Lead. */
   finalAnswerAuthor?: string;
+  /**
+   * How a converging team came to its one result: agents reached the same one, an agent settled their versions of
+   * the project, or a model reconciled their answers. Absent while there is none.
+   */
+  settledBy?: "agreement" | "agent" | "writer";
+  /** How many agents reached the same computed result separately, when that settled the answer. */
+  agreeingAgents?: number;
+  /**
+   * A converging project run: the wave in which every agent did the whole request in its own copy, and the
+   * artifact whose changes were then applied to the project (null while they are held back).
+   */
+  versions?: { wave: number; appliedArtifactId: string | null };
   synthesis: string | null;
   synthesisPath: string | null;
   failure: string | null;
@@ -877,6 +895,8 @@ export interface PlannedDispatch {
   supersedesArtifactId?: string | null;
   hedgeForArtifactId?: string | null;
   costCategory?: OrchestratorCostCategory;
+  /** The agent does the whole request by itself and is told nothing of the team. */
+  independent?: boolean;
 }
 
 export interface OrchestratorWaveDecision {
@@ -1033,13 +1053,30 @@ export interface OrchestratorEngineInput {
   resumeFromView?: OrchestratorRunView | null;
 }
 
+export interface ProgramRunRequest {
+  /** Defines `solve(INPUT)`. */
+  code: string;
+  input: string;
+  signal: AbortSignal;
+}
+
+export type ProgramRunResult =
+  /** `notes` are the checks of its own that the program reported as failed. */
+  { ok: true; output: string; notes: string[] } | { ok: false; error: string };
+
 export interface OrchestratorEngineDeps {
   callOrchestrator(req: OrchestratorControlRequest): Promise<OrchestratorControlResponse>;
   /** Lead call that matches findings by meaning; without it, or when it fails, they are matched by wording. */
   judgeClaims?(req: OrchestratorControlRequest): Promise<OrchestratorControlResponse>;
   runExecutor(req: ExecutorRunRequest): Promise<ExecutorRunResult>;
+  /**
+   * Runs a program an agent wrote as its answer, cut off from files, network and processes. Without it, agents are
+   * not offered to compute.
+   */
+  runProgram?(req: ProgramRunRequest): Promise<ProgramRunResult>;
   onUpdate(view: OrchestratorRunView): void;
-  onCheckpoint(view: OrchestratorRunView): Promise<void>;
+  /** `durable`: this state must outlast a power cut, because something outside it has changed with it. */
+  onCheckpoint(view: OrchestratorRunView, options?: { durable?: boolean }): Promise<void>;
   now(): number;
   log?(message: string): void;
   /** Optional live change event channel for mid-run evidence/assumption/requirement/permission updates. */

@@ -145,6 +145,7 @@ describe("Windows NSIS installer hygiene and visual assets", () => {
     const shippedArtifacts = [
       "apps/desktop/src-tauri/resources/server.cjs",
       "apps/desktop/src-tauri/resources/asr-worker.cjs",
+      "apps/desktop/src-tauri/resources/compute-worker.cjs",
       "apps/desktop/src-tauri/resources/retain-frontend-assets.cjs",
       "apps/desktop/src-tauri/resources/windows-private-wifi.ps1",
       "apps/desktop/src-tauri/resources/local-voice/start-local-voice-models.ps1",

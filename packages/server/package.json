@@ -1,7 +1,7 @@
 {
   "name": "@ancilla/server",
   "license": "AGPL-3.0-only",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Ancilla local server: REST + SSE bridge between the shared UI and AI provider hosts",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@ancilla/daemon": "*",
+    "@jitl/quickjs-singlefile-cjs-release-sync": "0.32.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "docx": "^9.7.2",
     "hast-util-to-html": "^9.0.5",
@@ -23,6 +24,7 @@
     "mdast-util-to-hast": "^13.2.1",
     "micromark-extension-gfm": "^3.0.0",
     "pdfkit": "^0.20.2",
+    "quickjs-emscripten-core": "0.32.0",
     "ws": "^8.22.2"
   },
   "devDependencies": {

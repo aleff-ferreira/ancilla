@@ -462,7 +462,7 @@ export function inferAgentCapabilityProfile(input: ProfileInferenceInput): Agent
     optimalPromptingStyle =
       "Give concrete acceptance criteria, target files, and explicit verification commands; excels at disciplined engineering execution and sharp code critique.";
   } else if (family === "claude") {
-    tier = /opus/i.test(lower) ? "frontier" : /haiku/i.test(lower) ? "fast" : "balanced";
+    tier = /opus|fable/i.test(lower) ? "frontier" : /haiku/i.test(lower) ? "fast" : "balanced";
     domains.add("architecture");
     domains.add("coding");
     domains.add("deep-reasoning");
@@ -672,6 +672,34 @@ function clampExecutorMode(
   return base;
 }
 
+export const LEAD_AGENT_KEY = "lead";
+
+/** The Lead as an agent with tools, for work it does itself instead of handing it out. */
+export function leadAsExecutor(
+  lead: CompiledOrchestratorSpec,
+  workspaceAccess: OrchestratorWorkspaceAccess,
+): CompiledExecutorSpec {
+  return {
+    ...lead,
+    agentKey: LEAD_AGENT_KEY,
+    callsign: "LEAD",
+    role: "Lead",
+    executionMode: clampExecutorMode("workspace-write", lead.profile, workspaceAccess),
+    gpuGroupKey: localModelKey(lead),
+    canRunInParallelWithLead: true,
+    verifierCandidates: [],
+  };
+}
+
+/** Agents with the same key share one local or tailnet model server; null for cloud models. */
+function localModelKey(
+  model: Pick<CompiledOrchestratorSpec, "canonicalId" | "modelId" | "locality" | "accountId" | "profile">,
+): string | null {
+  const name = (model.canonicalId ?? model.modelId).toLowerCase();
+  if (model.profile.isLocalWeight) return name;
+  return model.locality === "tailnet" ? `tailnet:${(model.accountId ?? "peer").toLowerCase()}:${name}` : null;
+}
+
 function assignComplementaryRoles(
   entries: Array<{
     selection: OrchestratorAgentSelection;
@@ -871,11 +899,6 @@ export function compileTeamBlueprint(params: {
     }
     usedAgentKeys.add(agentKey);
     const callsign = makeCallsign(item.entry.modelId, item.entry.profile.family, idx, usedCallsigns);
-    const canonicalKey = item.entry.profile.isLocalWeight
-      ? (item.entry.canonicalId ?? item.entry.modelId).toLowerCase()
-      : item.entry.locality === "tailnet"
-        ? `tailnet:${(item.entry.accountId ?? "peer").toLowerCase()}:${(item.entry.canonicalId ?? item.entry.modelId).toLowerCase()}`
-        : null;
 
     return {
       agentKey,
@@ -893,7 +916,7 @@ export function compileTeamBlueprint(params: {
       executionMode: item.mode,
       reasoningEffort: item.selection.reasoningEffort ?? item.entry.profile.defaultReasoningEffort ?? null,
       profile: item.entry.profile,
-      gpuGroupKey: canonicalKey,
+      gpuGroupKey: localModelKey(item.entry),
       canRunInParallelWithLead: !item.entry.profile.isLocalWeight || !compiledOrchestrator.profile.isLocalWeight,
       verifierCandidates: [],
     };
