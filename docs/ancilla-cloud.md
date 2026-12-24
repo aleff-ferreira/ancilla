@@ -108,6 +108,8 @@ Measured on Linux x64 Node.js `v22.23.2` (`node scripts/cloud/benchmark.mjs`) ru
 
 Backups use SQLite `VACUUM INTO` (safe while `ancilla-server` is live under WAL mode) on `assistant.db` and `ancilla.db` separately, run `PRAGMA integrity_check`, refuse plaintext secrets, and seal all files + SHA-256 manifest into an AES-256-GCM archive using a dedicated `/etc/ancilla/backup.key`.
 
+The archive format, `ancilla.cloud.backup.v2`, is written and read 1 MiB at a time, each piece with its own authentication tag, so large databases are not held in memory. `verify` and `restore` also read `ancilla.cloud.backup.v1` archives. Releases up to 1.1.0 cannot read v2 archives, so restore one with the release that wrote it or a newer one.
+
 ```bash
 # Manual backup + verify + upload to GCS
 node scripts/cloud/backup-restore.mjs backup \
@@ -118,7 +120,7 @@ node scripts/cloud/backup-restore.mjs backup \
   --keep 14 \
   --gcs-bucket <project>-ancilla-backups
 
-# Non-destructive DR drill (verifies AES-GCM tag, file SHA-256s, and SQLite integrity_check)
+# Non-destructive DR drill (verifies AES-GCM tags, file SHA-256s, and SQLite integrity_check)
 node scripts/cloud/backup-restore.mjs verify \
   --archive /var/lib/ancilla/backups/<backup-id>.ancilla-backup.enc \
   --key-file /etc/ancilla/backup.key

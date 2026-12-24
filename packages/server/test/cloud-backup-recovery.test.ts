@@ -1,12 +1,28 @@
 import assert from "node:assert/strict";
+import { constants } from "node:buffer";
 import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  closeSync,
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  truncateSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, describe, it } from "node:test";
 import {
+  BACKUP_FORMAT,
+  BACKUP_FORMAT_V1,
   createEncryptedBackup,
   downloadBackupFromGcs,
   listLocalBackups,
@@ -27,6 +43,30 @@ async function tempDir(prefix: string): Promise<string> {
   dirs.push(dir);
   return dir;
 }
+
+function makeDatabase(path: string, note: string, extraBytes = 1): void {
+  const db = new DatabaseSync(path);
+  db.exec("PRAGMA user_version = 7; CREATE TABLE note(body TEXT, extra BLOB)");
+  db.prepare("INSERT INTO note VALUES (?, randomblob(?))").run(note, extraBytes);
+  db.close();
+}
+
+function readNote(path: string): string {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    return (db.prepare("SELECT body FROM note").get() as { body: string }).body;
+  } finally {
+    db.close();
+  }
+}
+
+async function fileSha256(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+  return hash.digest("hex");
+}
+
+const repoRoot = resolve(__dirname, "../../../..");
 
 describe("Ancilla Cloud hot encrypted backups, corruption recovery, retention, and GCS round-trip", () => {
   it("takes live VACUUM INTO encrypted backups, refuses plaintext secrets, detects tampering, and recovers after catastrophic DB corruption", async () => {
@@ -147,13 +187,12 @@ describe("Ancilla Cloud hot encrypted backups, corruption recovery, retention, a
     // Wrong key MUST fail decryption
     assert.throws(() => verifyEncryptedBackup(archivePath, randomBytes(32).toString("hex")), /decryption failed/i);
 
-    // Tampered ciphertext MUST fail checksum / GCM authentication
+    // Tampered ciphertext MUST fail GCM authentication
     const tamperedPath = join(root, "tampered.enc");
-    const envObj = JSON.parse(readFileSync(archivePath, "utf8")) as { ciphertext: string };
-    const flipped = Buffer.from(envObj.ciphertext, "base64");
-    flipped[0] = (flipped[0]! ^ 0xff) & 0xff;
-    writeFileSync(tamperedPath, JSON.stringify({ ...envObj, ciphertext: flipped.toString("base64") }));
-    assert.throws(() => verifyEncryptedBackup(tamperedPath, backupKey), /checksum mismatch|decryption failed/i);
+    const flipped = readFileSync(archivePath);
+    flipped[flipped.length - 100]! ^= 0xff;
+    writeFileSync(tamperedPath, flipped);
+    assert.throws(() => verifyEncryptedBackup(tamperedPath, backupKey), /decryption failed/i);
 
     // Stop server and simulate catastrophic disk corruption (corrupt assistant.db, drop a -wal sidecar to verify rollback preserves WAL, delete ancilla.db and connectors/)
     await server.close();
@@ -218,8 +257,10 @@ describe("Ancilla Cloud hot encrypted backups, corruption recovery, retention, a
       const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
       assert.equal((init?.headers as Record<string, string>)?.["Authorization"], "Bearer gcs-test-token");
       if (init?.method === "POST") {
+        // Without this, fetch holds the whole archive in memory in case it has to send it again.
+        assert.equal(init.redirect, "error");
         const name = url.searchParams.get("name")!;
-        gcsObjects.set(name, Buffer.from(init.body as Uint8Array));
+        gcsObjects.set(name, Buffer.from(await new Response(init.body).arrayBuffer()));
         return new Response(JSON.stringify({ generation: "1001" }), { status: 200 });
       }
       const match = url.pathname.match(/\/o\/(.+)$/);
@@ -236,6 +277,7 @@ describe("Ancilla Cloud hot encrypted backups, corruption recovery, retention, a
       fetchImpl: fakeFetch,
     });
     assert.equal(uploaded.generation, "1001");
+    assert.deepEqual(gcsObjects.get(uploaded.objectName), readFileSync(latestArchive), "the whole archive is uploaded");
 
     const downloadedPath = join(root, "downloaded-from-gcs.enc");
     const dl = await downloadBackupFromGcs({
@@ -249,7 +291,6 @@ describe("Ancilla Cloud hot encrypted backups, corruption recovery, retention, a
     assert.equal(verifyEncryptedBackup(downloadedPath, backupKey).ok, true);
 
     // Standalone CLI smoke test (backup-restore.mjs + reap-expired-workers.mjs)
-    const repoRoot = resolve(__dirname, "../../../..");
     const cliDir = join(root, "cli-backups");
     const keyFile = join(root, "backup.key");
     writeFileSync(keyFile, backupKey, { mode: 0o600 });
@@ -279,5 +320,122 @@ describe("Ancilla Cloud hot encrypted backups, corruption recovery, retention, a
     );
     assert.equal(cliReap.status, 0, cliReap.stderr);
     assert.equal(JSON.parse(cliReap.stdout).dryRun, true);
+  });
+
+  it("still verifies and restores an archive written in the v1 format", async () => {
+    // Written by the v1 writer as released in 1.1.0, from a synthetic data folder.
+    const archivePath = join(repoRoot, "packages/server/test/fixtures/cloud-backup-v1.json");
+    const backupKey = "5a".repeat(32);
+    const root = await tempDir("ancilla-backup-v1-");
+
+    const verified = verifyEncryptedBackup(archivePath, backupKey);
+    assert.equal(verified.manifest.format, BACKUP_FORMAT_V1);
+    assert.deepEqual(
+      verified.checkedDatabases.map((d) => [d.name, d.integrity, d.schemaVersion]),
+      [["assistant.db", "ok", 7], ["ancilla.db", "ok", 7]],
+    );
+
+    const targetDir = join(root, "restored");
+    const restored = restoreEncryptedBackup({ archivePath, targetDir, backupKey });
+    assert.deepEqual(restored.restoredFiles, ["assistant.db", "ancilla.db", "runtime.json", "connectors/secrets.json"]);
+    for (const name of ["assistant.db", "ancilla.db"]) {
+      assert.equal(readNote(join(targetDir, name)), `written to ${name} by the v1 format`);
+    }
+    assert.equal(readFileSync(join(targetDir, "runtime.json"), "utf8"), JSON.stringify({ fixture: "v1" }));
+
+    assert.throws(() => verifyEncryptedBackup(archivePath, "a5".repeat(32)), /decryption failed/i);
+    const envelope = JSON.parse(readFileSync(archivePath, "utf8")) as { ciphertext: string };
+    const flipped = Buffer.from(envelope.ciphertext, "base64");
+    flipped[0]! ^= 0xff;
+    const tamperedPath = join(root, "tampered.json");
+    writeFileSync(tamperedPath, JSON.stringify({ ...envelope, ciphertext: flipped.toString("base64") }));
+    assert.throws(() => verifyEncryptedBackup(tamperedPath, backupKey), /checksum mismatch|decryption failed/i);
+  });
+
+  it("backs up, verifies and restores a payload past the old string limit", async () => {
+    // v1 put everything, base64 encoded twice, into one string. A sparse file costs nothing to make.
+    const payloadBytes = 320 * 1024 * 1024;
+    assert.ok((payloadBytes * 16) / 9 > constants.MAX_STRING_LENGTH, "the payload must not fit the old format");
+    const root = await tempDir("ancilla-backup-large-");
+    const dataDir = join(root, "data");
+    mkdirSync(dataDir);
+    makeDatabase(join(dataDir, "ancilla.db"), "beside the large file");
+    // A config file is sealed byte for byte, whatever it holds. Marks near the start, middle and end.
+    const largePath = join(dataDir, "runtime.json");
+    writeFileSync(largePath, "");
+    truncateSync(largePath, payloadBytes);
+    const fd = openSync(largePath, "r+");
+    for (const at of [0, payloadBytes / 2 + 12_345, payloadBytes - 16]) writeSync(fd, `mark at ${at}`.slice(0, 16), at);
+    closeSync(fd);
+
+    const backupKey = randomBytes(32);
+    const backup = createEncryptedBackup({ dataDir, outputDir: join(root, "out"), backupKey });
+    assert.equal(backup.manifest.format, BACKUP_FORMAT);
+    assert.ok(backup.archiveBytes > payloadBytes);
+    assert.equal(backup.archiveSha256, await fileSha256(backup.archivePath));
+    assert.equal(verifyEncryptedBackup(backup.archivePath, backupKey).ok, true);
+
+    const targetDir = join(root, "restored");
+    restoreEncryptedBackup({ archivePath: backup.archivePath, targetDir, backupKey });
+    assert.equal(await fileSha256(join(targetDir, "runtime.json")), await fileSha256(largePath));
+    assert.equal(readNote(join(targetDir, "ancilla.db")), "beside the large file");
+  });
+
+  it("refuses an altered, shortened, extended or reordered archive and leaves the target alone", async () => {
+    const root = await tempDir("ancilla-backup-tamper-");
+    const dataDir = join(root, "data");
+    mkdirSync(dataDir);
+    makeDatabase(join(dataDir, "ancilla.db"), "several records long", 3 * 1024 * 1024);
+    const backupKey = randomBytes(32);
+    const backup = (now: number) =>
+      readFileSync(createEncryptedBackup({ dataDir, outputDir: join(root, "out"), backupKey, now: () => now }).archivePath);
+    const archive = backup(1_000);
+    const other = backup(2_000);
+
+    // Two header lines, the manifest's length and record, then 1 MiB records with their 16-byte tags.
+    const headerEnd = archive.indexOf("\n", archive.indexOf("\n") + 1) + 1;
+    const first = headerEnd + 4 + archive.readUInt32BE(headerEnd) + 16;
+    const record = 1024 * 1024 + 16;
+    const part = (from: number, to?: number) => archive.subarray(from, to);
+    const flippedAt = (at: number) => {
+      const copy = Buffer.from(archive);
+      copy[at]! ^= 1;
+      return copy;
+    };
+    const lastRecord = first + Math.floor((archive.length - first) / record) * record;
+
+    const cases: Array<[string, Buffer, RegExp]> = [
+      ["altered-record", flippedAt(first + record + 100), /decryption failed/i],
+      // createdAt 1000 becomes 1100: a header that still parses, but is not the one the records were sealed to.
+      ["altered-header", flippedAt(archive.indexOf('"createdAt":') + 13), /decryption failed/i],
+      // createdAt 1000 becomes 0000, which is not JSON.
+      ["unreadable-header", flippedAt(archive.indexOf('"createdAt":') + 12), /malformed/i],
+      ["altered-first-line", flippedAt(0), /unrecognized backup archive format/i],
+      ["cut-by-one-byte", part(0, -1), /truncated/i],
+      ["last-record-removed", part(0, lastRecord), /truncated/i],
+      ["byte-appended", Buffer.concat([archive, Buffer.alloc(1)]), /data after its last file/i],
+      [
+        "records-swapped",
+        Buffer.concat([part(0, first), part(first + record, first + 2 * record), part(first, first + record), part(first + 2 * record)]),
+        /decryption failed/i,
+      ],
+      [
+        "record-from-another-archive",
+        Buffer.concat([part(0, first), other.subarray(first, first + record), part(first + record)]),
+        /decryption failed/i,
+      ],
+    ];
+
+    const targetDir = join(root, "target");
+    mkdirSync(targetDir);
+    writeFileSync(join(targetDir, "ancilla.db"), "live data");
+    for (const [name, bytes, expected] of cases) {
+      const archivePath = join(root, `${name}.enc`);
+      writeFileSync(archivePath, bytes);
+      assert.throws(() => verifyEncryptedBackup(archivePath, backupKey), expected, name);
+      assert.throws(() => restoreEncryptedBackup({ archivePath, targetDir, backupKey }), expected, name);
+      assert.deepEqual(readdirSync(targetDir), ["ancilla.db"], name);
+      assert.equal(readFileSync(join(targetDir, "ancilla.db"), "utf8"), "live data", name);
+    }
   });
 });
