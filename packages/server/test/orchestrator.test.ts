@@ -32,7 +32,7 @@ import { runTurn } from "../src/research/turn.js";
 import { AncillaServer, type HostHandle } from "../src/server.js";
 import type { BrainEvent, BrainRequest } from "../src/voice/brain.js";
 import { COMPUTER_TOOLS } from "../src/voice/computer-tools.js";
-import { FakeConnection, fakeFactory, get, send, start, waitFor, type FactoryProbe } from "./harness.js";
+import { FakeConnection, fakeFactory, get, rawRequest, send, start, waitFor, type FactoryProbe } from "./harness.js";
 
 function startMockOrchestratorOpenAi(opts: {
   models: string[];
@@ -59,6 +59,10 @@ function startMockOrchestratorOpenAi(opts: {
   let callIndex = 0;
 
   const srv: HttpServer = createServer((req, res) => {
+    // One connection per request. The mock shares its event loop with the server under test, whose synchronous SQLite
+    // commits can stall that loop for seconds on a slow disk; a pooled keep-alive socket can then be one this mock
+    // has already closed, and the caller's next request on it fails with `fetch failed`.
+    res.shouldKeepAlive = false;
     const path = req.url ?? "/";
     if (req.method === "GET" && path.endsWith("/models")) {
       res.writeHead(200, { "content-type": "application/json" });
@@ -157,6 +161,79 @@ function startMockOrchestratorOpenAi(opts: {
       });
     });
   });
+}
+
+/** A JSON request on its own connection, for the same reason the mock model server closes after every reply. */
+async function sendOnce(base: string, path: string, body?: unknown): Promise<{ status: number; json: any }> {
+  const reply = await rawRequest(base, path, {
+    method: body === undefined ? "GET" : "POST",
+    ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
+  });
+  return { status: reply.status, json: reply.json };
+}
+
+/**
+ * Follows `/api/events` and resolves when a run reaches a terminal status. The wait is for the event itself, with no
+ * performance budget: a runner with a slow disk makes this slower, not wrong. The guard only turns a hang into a
+ * failure that names the run.
+ */
+async function followRuns(base: string) {
+  const abort = new AbortController();
+  const reader = (await fetch(`${base}/api/events`, { signal: abort.signal })).body!.getReader();
+  const terminal = new Set<string>();
+  const waiting = new Map<string, () => void>();
+  let ended: Error | null = null;
+  let subscribed!: () => void;
+  const hello = new Promise<void>((resolve) => {
+    subscribed = resolve;
+  });
+  const pump = (async () => {
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      const frames = (buffer + decoder.decode(value, { stream: true })).split("\n\n");
+      buffer = frames.pop() ?? "";
+      for (const frame of frames) {
+        const data = frame.split("\n").find((line) => line.startsWith("data: "));
+        if (!data) continue;
+        const event = JSON.parse(data.slice("data: ".length)) as { type: string; run?: OrchestratorRunView };
+        if (event.type === "hello") subscribed();
+        const status = event.type === "orchestrator-run" ? event.run?.status : undefined;
+        if (status === "completed" || status === "partial" || status === "failed") {
+          terminal.add(event.run!.runId);
+          waiting.get(event.run!.runId)?.();
+        }
+      }
+    }
+  })().catch((error: unknown) => {
+    ended = error instanceof Error ? error : new Error(String(error));
+  });
+  const streamEnded = (what: string) =>
+    pump.then(() => {
+      throw new Error(`${what}: the event stream ended first${ended ? ` (${ended.message})` : ""}`);
+    });
+  await Promise.race([hello, streamEnded("subscribing to run events")]);
+  return {
+    async settled(runId: string, what: string): Promise<void> {
+      let guard: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        new Promise<void>((resolve) => {
+          if (terminal.has(runId)) resolve();
+          waiting.set(runId, resolve);
+        }),
+        streamEnded(what),
+        new Promise<never>((_, reject) => {
+          guard = setTimeout(() => reject(new Error(`${what}: no terminal status after 5 minutes`)), 300_000);
+        }),
+      ]).finally(() => clearTimeout(guard));
+    },
+    async close(): Promise<void> {
+      abort.abort();
+      await pump;
+    },
+  };
 }
 
 describe("decideExecutorApproval security boundaries", () => {
@@ -2608,18 +2685,19 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
         localRuntime: null,
       });
       const listened = await srv.listen();
-      return { server: srv, base: `http://${listened.host}:${listened.port}` };
+      const base = `http://${listened.host}:${listened.port}`;
+      return { server: srv, base, runs: await followRuns(base) };
     };
 
     const runEpisode = async (
-      base: string,
+      { base, runs }: Awaited<ReturnType<typeof bootServer>>,
       sessionId: string,
       accountId: string,
       initialPremises: Array<Record<string, unknown>>,
       onStarted?: (runId: string) => void,
     ): Promise<OrchestratorRunView> => {
       runCounter += 1;
-      const startRes = await send(base, "/api/orchestrator/runs", {
+      const startRes = await sendOnce(base, "/api/orchestrator/runs", {
         commandId: `cmd-hedge-ep-${runCounter}`,
         sessionId,
         prompt: `Episode ${runCounter}: inspect spec and deliver verified report.`,
@@ -2643,18 +2721,8 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
       const runId = startRes.json.run.runId as string;
       onStarted?.(runId);
 
-      let finalRun: OrchestratorRunView | null = null;
-      await waitFor(async () => {
-        const poll = await get(base, `/api/orchestrator/runs/${runId}`);
-        const run = poll.run as OrchestratorRunView | undefined;
-        if (run && (run.status === "completed" || run.status === "partial" || run.status === "failed")) {
-          finalRun = run;
-          return true;
-        }
-        return false;
-      }, `episode ${runCounter} completes`, 15_000);
-      assert.ok(finalRun);
-      return finalRun as OrchestratorRunView;
+      await runs.settled(runId, `episode ${runCounter}`);
+      return (await sendOnce(base, `/api/orchestrator/runs/${runId}`)).json.run as OrchestratorRunView;
     };
 
     const driftPremises = [
@@ -2701,7 +2769,7 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
     try {
       // --- Server Boot #1: learn drift-breaker in session A & high correlation rho_hat in session B ---
       srv1 = await bootServer();
-      const acctResp = await send(srv1.base, "/api/providers/accounts", {
+      const acctResp = await sendOnce(srv1.base, "/api/providers/accounts", {
         name: "Hedge Persist API",
         providerId: "api",
         apiKind: "openai",
@@ -2711,8 +2779,8 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
       assert.equal(acctResp.status, 200);
       const accountId = acctResp.json.account.id as string;
 
-      await send(srv1.base, "/api/projects", { cwd: projectDir });
-      const sessDriftResp = await send(srv1.base, "/api/sessions", {
+      await sendOnce(srv1.base, "/api/projects", { cwd: projectDir });
+      const sessDriftResp = await sendOnce(srv1.base, "/api/sessions", {
         cwd: projectDir,
         providerId: "api",
         accountId,
@@ -2720,7 +2788,7 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
       });
       const sessDriftId = sessDriftResp.json.session.sessionId as string;
 
-      const sessCorrResp = await send(srv1.base, "/api/sessions", {
+      const sessCorrResp = await sendOnce(srv1.base, "/api/sessions", {
         cwd: projectDir,
         providerId: "api",
         accountId,
@@ -2730,14 +2798,14 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
 
       // Two stable episodes waste 2 consecutive anticipatory hedges -> trips drift-breaker!
       currentSessionMode = "drift";
-      const ep1 = await runEpisode(srv1.base, sessDriftId, accountId, driftPremises);
+      const ep1 = await runEpisode(srv1, sessDriftId, accountId, driftPremises);
       assert.equal(ep1.status, "completed");
       assert.ok(
         ep1.resilience?.recoveryDecisions.some((d) => d.action === "hedge-acquire"),
         "Episode 1 must acquire anticipatory hedge before shift is learned",
       );
 
-      const ep2 = await runEpisode(srv1.base, sessDriftId, accountId, driftPremises);
+      const ep2 = await runEpisode(srv1, sessDriftId, accountId, driftPremises);
       assert.equal(ep2.status, "completed");
       assert.ok(
         ep2.resilience?.recoveryDecisions.some((d) => d.action === "hedge-acquire"),
@@ -2754,14 +2822,14 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
       pendingCorrInject = async () => {
         const rid = await corrRunIdReady;
         if (!srv1) return;
-        const r1 = await send(srv1.base, `/api/orchestrator/runs/${rid}/events`, {
+        const r1 = await sendOnce(srv1.base, `/api/orchestrator/runs/${rid}/events`, {
           kind: "evidence",
           action: "invalidate",
           premiseId: "ev:corr-a",
           summary: "Primary source failed",
         });
         assert.equal(r1.status, 200);
-        const r2 = await send(srv1.base, `/api/orchestrator/runs/${rid}/events`, {
+        const r2 = await sendOnce(srv1.base, `/api/orchestrator/runs/${rid}/events`, {
           kind: "evidence",
           action: "invalidate",
           premiseId: "ev:corr-b",
@@ -2769,12 +2837,13 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
         });
         assert.equal(r2.status, 200);
       };
-      const corrEp1 = await runEpisode(srv1.base, sessCorrId, accountId, corrPremises, (rid) => {
+      const corrEp1 = await runEpisode(srv1, sessCorrId, accountId, corrPremises, (rid) => {
         resolveCorrRunId(rid);
       });
       assert.equal(corrEp1.status, "completed");
 
       // Shut down Server #1 completely
+      await srv1.runs.close();
       await srv1.server.close();
       srv1 = null;
 
@@ -2801,7 +2870,7 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
 
       // Episode 3 in drift session MUST skip speculative hedging because drift-breaker survived restart!
       currentSessionMode = "drift";
-      const ep3 = await runEpisode(srv2.base, sessDriftId, accountId, driftPremises);
+      const ep3 = await runEpisode(srv2, sessDriftId, accountId, driftPremises);
       assert.equal(ep3.status, "completed");
       assert.equal(
         ep3.resilience?.recoveryDecisions.some((d) => d.action === "hedge-acquire"),
@@ -2815,7 +2884,7 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
 
       // Episode 2 in correlated session MUST skip hedging via CAVEAT correlation filter hydrated from disk!
       currentSessionMode = "corr";
-      const corrEp2 = await runEpisode(srv2.base, sessCorrId, accountId, corrPremises);
+      const corrEp2 = await runEpisode(srv2, sessCorrId, accountId, corrPremises);
       assert.equal(corrEp2.status, "completed");
       assert.equal(
         corrEp2.resilience?.recoveryDecisions.some((d) => d.action === "hedge-acquire"),
@@ -2827,6 +2896,7 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
         "Rebooted server must record hedge-skip-correlated from hydrated groupCorrelation",
       );
 
+      await srv2.runs.close();
       await srv2.server.close();
       srv2 = null;
 
@@ -2846,16 +2916,17 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
 
       srv3 = await bootServer();
       currentSessionMode = "drift";
-      const ep4 = await runEpisode(srv3.base, sessDriftId, accountId, driftPremises);
+      const ep4 = await runEpisode(srv3, sessDriftId, accountId, driftPremises);
       assert.equal(ep4.status, "completed", "Corrupt persisted hedge policy must never break run execution");
       assert.ok(
         ep4.resilience?.recoveryDecisions.some((d) => d.action === "hedge-acquire"),
         "Fallback to initial state re-enables normal VoI evaluation cleanly",
       );
     } finally {
-      if (srv1) await srv1.server.close();
-      if (srv2) await srv2.server.close();
-      if (srv3) await srv3.server.close();
+      for (const srv of [srv1, srv2, srv3]) {
+        await srv?.runs.close();
+        await srv?.server.close();
+      }
       await apiHost.close();
       await rm(dataDir, { recursive: true, force: true });
       await rm(projectDir, { recursive: true, force: true });

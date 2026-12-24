@@ -22,6 +22,7 @@
 - **The Orchestrator Studio fits its window at every zoom level (`packages/ui/src/components/orchestrator/OrchestratorStudioModal.tsx`).** At 160% it ran off both sides and hid its footer.
 - **The scrim behind a window fades out, and the remaining notices close the gap when one leaves (`packages/ui/src/components/ui/{overlays,Toasts}.tsx`).**
 - **Forced colors show what is chosen, pressed and focused (`apps/web/src/theme.css`).** Switches, buttons and the selected thread had no visible state.
+- **A touched file no longer reads as an agent escaping its worktree (`packages/server/src/orchestrator/{workspaceTxn,envSensor}.ts`).** In Orchestrator runs that edit a Git project, the integrity check's own `git status` could rewrite the repository index and then report the index as changed, which blocked the agent's edit and ended the run as partial. Both workspace checks now leave the index alone. ([#6](https://github.com/aleff-ferreira/ancilla/pull/6))
 
 ## 1.1.0
 

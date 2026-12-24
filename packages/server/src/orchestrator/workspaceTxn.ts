@@ -1587,9 +1587,13 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     const gitCheck = await execGit(absRoot, ["rev-parse", "--is-inside-work-tree"], { allowFailure: true });
     if (gitCheck.exitCode === 0 && gitCheck.stdout.trim() === "true") {
       const headRes = await execGit(absRoot, ["rev-parse", "--verify", "HEAD"], { allowFailure: true });
-      const statusRes = await execGit(absRoot, ["status", "--porcelain=v2", "--untracked-files=all"], {
-        allowFailure: true,
-      });
+      // A probe must not write: a plain `status` rewrites the index to refresh its stat cache, which changes the hash
+      // taken below (this probe's, or a sibling writer's) and reads as an escape from the worktree.
+      const statusRes = await execGit(
+        absRoot,
+        ["--no-optional-locks", "status", "--porcelain=v2", "--untracked-files=all"],
+        { allowFailure: true },
+      );
       const idxPathRes = await execGit(absRoot, ["rev-parse", "--path-format=absolute", "--git-path", "index"], {
         allowFailure: true,
       });

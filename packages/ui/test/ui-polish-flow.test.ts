@@ -386,7 +386,7 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
       assert.match(selector, /^\.pixel-loader-(halo|light\.[ab]|front|core)$/, `${selector} would animate something the compositor cannot move by itself`);
     }
     for (const name of ["ancilla-soma-fire", "ancilla-core-pulse", "ancilla-halo-breathe"]) {
-      const body = css.slice(css.indexOf(`@keyframes ${name} {`)).split("\n}\n")[0]!;
+      const body = css.slice(css.indexOf(`@keyframes ${name} {`)).split(/\r?\n\}\r?\n/)[0]!;
       for (const property of body.matchAll(/^\s+([a-z-]+):/gm)) assert.match(property[1]!, /^(transform|opacity)$/, `${name} may only change transform and opacity`);
     }
 

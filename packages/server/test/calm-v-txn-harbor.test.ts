@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -12,6 +12,7 @@ import {
   normalizeOrchestratorConfig,
   probeBwrapAvailability,
   runOrchestratorEngine,
+  type OrchestratorEngineOutcome,
 } from "@ancilla/daemon";
 import { readProjectFile, resolveInRoot, writeProjectFile } from "../src/files.js";
 import { captureWorkspacePremises, createWorkspacePremiseProber } from "../src/orchestrator/envSensor.js";
@@ -77,6 +78,29 @@ function createSampleGitRepo(opts: { unborn?: boolean } = {}): string {
     git(repo, "commit", "-m", "initial commit");
   }
   return repo;
+}
+
+/** Why an engine run ended as it did: the run's reason, each dispatch, each artifact's harbor result, the engine's log. */
+function explainRun(out: OrchestratorEngineOutcome, engineNotes: readonly string[]): string {
+  const dispatches = out.view.waves.flatMap((w) =>
+    w.dispatches.map(
+      (d) => `wave ${w.wave} ${d.agentKey} "${d.taskTitle}": ${d.status}${d.error ? ` (${d.error})` : ""} [${d.activity ?? ""}]`,
+    ),
+  );
+  const artifacts = out.view.blackboard.map(
+    (a) =>
+      `${a.artifactId}: harbor=${a.harbor?.status ?? "none"} escape=${Boolean(a.hostEscapeDetected)}` +
+      (a.harbor && a.harbor.status !== "passed" ? `\n${a.harbor.outputExcerpt?.slice(-1500) ?? ""}` : ""),
+  );
+  return [
+    `run status ${out.status}; reason: ${out.failure ?? "none"}`,
+    "dispatches:",
+    ...dispatches,
+    "artifacts:",
+    ...artifacts,
+    "engine log and events:",
+    ...engineNotes,
+  ].join("\n");
 }
 
 describe("CALM-V Phase 2 Transactional Semantic Refinery, Monorepo Hydration & Immutable E_strict Harbor", () => {
@@ -638,6 +662,28 @@ describe("CALM-V Phase 2 Transactional Semantic Refinery, Monorepo Hydration & I
     );
   });
 
+  it("probes host integrity without writing the main repo index, so a touched file is not reported as an escape", async () => {
+    const repo = createSampleGitRepo();
+    const txn = new NodeWorkspaceTxnManager({
+      dataDir: makeTempDir("ancilla-calm-v-idx-data-"),
+      stageBaseDir: makeTempDir("ancilla-calm-v-idx-stage-"),
+    });
+    const before = await txn.snapshotHostIntegrity(repo);
+
+    // Same bytes, new timestamps: the index's cached stat data is now stale, and a `git status` that may take the
+    // index lock rewrites it. The probe's own write would then read as an executor touching the main repo.
+    const later = new Date(Date.now() + 60_000);
+    utimesSync(join(repo, "src", "math.mjs"), later, later);
+    const check = await txn.verifyHostIntegrity(repo, before);
+    assert.deepEqual(check.violations, []);
+
+    // A real change to the index is still seen.
+    writeFileSync(join(repo, "src", "math.mjs"), "export const changed = true;\n", "utf8");
+    git(repo, "add", "src/math.mjs");
+    const staged = await txn.verifyHostIntegrity(repo, before);
+    assert.match(staged.violations.join(" "), /git index mutated/);
+  });
+
   it("runs parallel same-file non-overlapping Wave 1 writers + Wave 2 rebase with real NodeWorkspaceTxnManager and zero false host escapes", async () => {
     const repo = createSampleGitRepo();
     writeFileSync(join(repo, "src", "shared.mjs"), "export const top = 1;\n\n\n\n\n\n\n\nexport const bottom = 1;\n", "utf8");
@@ -696,6 +742,7 @@ describe("CALM-V Phase 2 Transactional Semantic Refinery, Monorepo Hydration & I
     });
     let planCall = 0;
     let wave2SawWave1 = "";
+    const engineNotes: string[] = [];
     const out = await runOrchestratorEngine(
       {
         runId: "run-real-parallel-waves",
@@ -715,6 +762,8 @@ describe("CALM-V Phase 2 Transactional Semantic Refinery, Monorepo Hydration & I
         onCheckpoint: async () => {},
         txnManager: txn,
         repoRoot: repo,
+        log: (message) => engineNotes.push(message),
+        onEvent: (kind, payload) => engineNotes.push(`${kind} ${JSON.stringify(payload)}`),
         async callOrchestrator(req) {
           if (req.kind === "synthesize") return { text: "All parallel waves promoted cleanly.", usage: null };
           planCall += 1;
@@ -773,7 +822,8 @@ describe("CALM-V Phase 2 Transactional Semantic Refinery, Monorepo Hydration & I
       new AbortController().signal,
     );
 
-    assert.equal(out.status, "completed");
+    // A run that ends `partial` says why here, so a failure on a runner nobody can open explains itself.
+    assert.equal(out.status, "completed", explainRun(out, engineNotes));
     assert.equal(out.view.blackboard.some((a) => a.hostEscapeDetected), false, "Parallel promotions must never trigger false host escapes");
     assert.match(wave2SawWave1, /top = 20/);
     assert.match(wave2SawWave1, /bottom = 30/);

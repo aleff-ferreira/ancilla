@@ -331,7 +331,7 @@ describe("The frame loop", () => {
 
 describe("The motion layer", () => {
   const src = path.join(repoRoot(), "packages/ui/src");
-  const files = (fs.readdirSync(src, { recursive: true }) as string[]).filter((f) => /\.tsx?$/.test(f)).map((f) => [f, fs.readFileSync(path.join(src, f), "utf8")] as const);
+  const files = (fs.readdirSync(src, { recursive: true }) as string[]).filter((f) => /\.tsx?$/.test(f)).map((f) => [f.split(path.sep).join("/"), fs.readFileSync(path.join(src, f), "utf8")] as const);
 
   it("never takes a method off the controller, which would leave it without one when it is pressed", () => {
     for (const [file, text] of files) {
