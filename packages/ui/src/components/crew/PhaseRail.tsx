@@ -101,7 +101,7 @@ export function PhaseRail(props: PhaseRailProps) {
               data-phase={entry.name}
               data-has-fail={entry.counts.failed > 0 ? "true" : undefined}
               onClick={onTabClick}
-              className={cn("crew-seg", segmentStatus, "shadow-[var(--rim-top)]", isCurrentOpen && "open")}
+              className={cn("crew-seg", segmentStatus, isCurrentOpen && "open")}
             >
               <span className="lbl">
                 <PhaseIndicatorSymbol phase={entry} stale={stale} />

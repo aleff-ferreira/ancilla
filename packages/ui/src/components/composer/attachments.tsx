@@ -139,7 +139,7 @@ function Lightbox({ name, url, onClose }: { name: string; url: string; onClose: 
 
 function StagedImageThumbnail({ file, onOpen }: { file: PendingFile; onOpen: () => void }) {
   return (
-    <button type="button" onClick={onOpen} aria-label={`Open ${file.name}`} className="block size-16 overflow-hidden rounded-xl bg-sunken shadow-well transition-transform duration-150 ease-out active:scale-[0.97]">
+    <button type="button" onClick={onOpen} aria-label={`Open ${file.name}`} className="block size-16 overflow-hidden rounded-xl bg-sunken ring-1 ring-line transition-transform duration-150 ease-out active:scale-[0.97]">
       <img src={file.url ?? ""} alt={file.name} className="size-full object-cover" />
     </button>
   );
@@ -199,7 +199,7 @@ export function AttachmentTray({ files, onRemove }: AttachmentTrayProps): JSX.El
 
 function SentImageThumbnail({ name, url, onOpen }: { name: string; url: string; onOpen: () => void }) {
   return (
-    <button type="button" onClick={onOpen} aria-label={`Open ${name}`} className="block max-h-44 overflow-hidden rounded-xl bg-sunken shadow-well transition-transform duration-150 ease-out active:scale-[0.98]">
+    <button type="button" onClick={onOpen} aria-label={`Open ${name}`} className="block max-h-44 overflow-hidden rounded-xl bg-sunken ring-1 ring-line transition-transform duration-150 ease-out active:scale-[0.98]">
       <img src={url} alt={name} className="max-h-44 w-auto object-contain" />
     </button>
   );

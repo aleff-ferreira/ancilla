@@ -469,7 +469,7 @@ export function Toolbar(props: { tab: PaneTab | undefined; disabled: boolean; on
               e.currentTarget.blur();
             }
           }}
-          className="h-7 w-full rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50 shadow-well"
+          className="h-7 w-full rounded-lg border border-transparent bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50 shadow-well"
         />
       </form>
       <Tip label="Open in my browser">
@@ -532,7 +532,7 @@ export function DialogBox(props: { dialog: PaneDialog; onAnswer(accept: boolean,
         <h2 className="mb-1 text-xs font-semibold tracking-[0.02em] text-muted uppercase">{DIALOG_TITLE[dialog.kind] ?? "This page says"}</h2>
         <p className="mb-3 break-words whitespace-pre-wrap text-fg">{dialog.message || (leave ? "Changes you made may not be saved." : "")}</p>
         {dialog.kind === "prompt" ? (
-          <input autoFocus aria-label="Answer" value={value} onChange={(e) => setValue(e.target.value)} onKeyDown={(e) => e.key === "Enter" && props.onAnswer(true, value)} className="mb-3 h-8 w-full rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
+          <input autoFocus aria-label="Answer" value={value} onChange={(e) => setValue(e.target.value)} onKeyDown={(e) => e.key === "Enter" && props.onAnswer(true, value)} className="mb-3 h-8 w-full rounded-lg border border-transparent bg-sunken px-2.5 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
         ) : null}
         <div className="flex justify-end gap-2">
           {dialog.kind !== "alert" ? (

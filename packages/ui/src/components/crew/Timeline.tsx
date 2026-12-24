@@ -1012,6 +1012,7 @@ function TimelineCanvas(props: { run: RunVM; layout: TimelineLayout; selectedId:
     const palette = {
       done: readCssToken("--lane-done", "#6a6"),
       work: readCssToken("--cyber", "#18c8d8"),
+      workText: readCssToken("--cyber-text", "#18c8d8"),
       danger: readCssToken("--danger", "#d44"),
       hatchFail: readCssToken("--hatch-fail", "#844"),
       neutral: readCssToken("--bar-fill", "#888"),
@@ -1024,6 +1025,7 @@ function TimelineCanvas(props: { run: RunVM; layout: TimelineLayout; selectedId:
       bg: readCssToken("--bg", "#111"),
       warn: readCssToken("--warn", "#da3"),
       ok: readCssToken("--ok", "#4a4"),
+      okText: readCssToken("--ok-text", "#4a4"),
     };
 
     renderingContext.clearRect(0, 0, layout.width, layout.height);
@@ -1181,7 +1183,7 @@ function TimelineCanvas(props: { run: RunVM; layout: TimelineLayout; selectedId:
     renderingContext.setLineDash([]);
 
     renderingContext.font = "500 10px sans-serif";
-    renderingContext.fillStyle = layout.finished ? palette.ok : layout.stale ? palette.subtle : palette.work;
+    renderingContext.fillStyle = layout.finished ? palette.okText : layout.stale ? palette.subtle : palette.workText;
     renderingContext.textAlign = "end";
     renderingContext.fillText(layout.endLabel, layout.endX - 7, AXIS_TEXT);
   }, [layout, selectedId]);

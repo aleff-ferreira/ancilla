@@ -99,7 +99,7 @@ export function Onboarding(props: { profile: AssistantProfileView; onDone: () =>
                 maxLength={60}
                 value={name}
                 onChange={(e) => setName(e.currentTarget.value)}
-                className="mt-1.5 h-10 w-full max-w-72 rounded-lg border border-line/85 bg-sunken px-3 text-base text-fg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus shadow-well"
+                className="mt-1.5 h-10 w-full max-w-72 rounded-lg border border-transparent bg-sunken px-3 text-base text-fg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus shadow-well"
               />
             </div>
           </div>

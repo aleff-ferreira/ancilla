@@ -551,7 +551,7 @@ function RunProgressConduit({ runViewModel }: { readonly runViewModel: RunVM }):
       </div>
       <span className="shrink-0 font-mono text-[10.5px] font-medium text-subtle tabular-nums">
         {doneCount}/{total}
-        <span className="ml-1 opacity-70">{completedRatio}%</span>
+        <span className="ml-1">{completedRatio}%</span>
       </span>
     </div>
   );
@@ -733,7 +733,7 @@ function ShortcutFooterTray({
   const isNarrowInspector = isInspectorMode && !isSplitLayout;
 
   return (
-    <footer className="flex h-7 shrink-0 items-center gap-2 overflow-hidden groove-t bg-sunken/30 px-3 text-[10.5px] whitespace-nowrap text-subtle/80 transition-opacity hover:text-subtle">
+    <footer className="flex h-7 shrink-0 items-center gap-2 overflow-hidden groove-t bg-sunken/30 px-3 text-[10.5px] whitespace-nowrap text-subtle">
       {isNarrowInspector ? (
         <>
           <ShortcutKeyHint keys={["esc"]}>back to the run</ShortcutKeyHint>
@@ -1309,7 +1309,7 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
   const onPanelKeyDown = usePanelKeys(currentDisplayMode, handleKeyboardAction);
 
   const panelRootStyle = {
-    "--pane-bg": isOverlayMode ? "var(--bg-raised)" : "var(--bg)",
+    "--pane-bg": isOverlayMode ? "var(--bg-raised)" : "var(--pane)",
     width: panelRenderWidth,
   } as CSSProperties;
 

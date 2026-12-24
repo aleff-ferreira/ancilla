@@ -119,7 +119,7 @@ function MissingQuota(props: { loading?: boolean; status: PlanAccountUsage["stat
   return (
     <div className="mt-3 grid gap-3 @min-[520px]:grid-cols-2">
       {["Usage window", "Weekly limit"].map((label) => (
-        <div key={label} className="rounded-lg border border-line/80 bg-sunken/35 px-3 py-2.5 shadow-well">
+        <div key={label} className="rounded-lg border border-transparent bg-sunken/35 px-3 py-2.5 shadow-well">
           <p className="text-xs text-muted">{label}</p>
           <p className="mt-1 text-sm text-subtle">{message}</p>
         </div>
@@ -161,7 +161,7 @@ export function MeterDetails(props: { view: PlanView; title: string; saved?: boo
 function MeterRow(props: { row: PlanRow; reportedBy: string }) {
   const { row, reportedBy } = props;
   return (
-    <div className="min-w-0 rounded-lg border border-line/80 bg-sunken/35 px-3 py-2.5 shadow-well">
+    <div className="min-w-0 rounded-lg border border-transparent bg-sunken/35 px-3 py-2.5 shadow-well">
       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs">
         <span className="text-muted">{row.label}</span>
         <span className="flex-1" />

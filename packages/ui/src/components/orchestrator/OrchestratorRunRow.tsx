@@ -2180,7 +2180,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
       {/* Epistemic Convergence Telemetry Strip */}
       {run.convergence && run.blackboard.length > 0 ? (
         <div
-          className="flex flex-col gap-2 rounded-xl border border-line/70 bg-sunken/50 px-3 py-2 font-mono text-[10.5px] tabular-nums shadow-well"
+          className="flex flex-col gap-2 rounded-xl border border-transparent bg-sunken/50 px-3 py-2 font-mono text-[10.5px] tabular-nums shadow-well"
           title={run.convergence.rationale}
         >
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -2363,7 +2363,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
           ) : null}
         </div>
       ) : live ? (
-        <div className="flex items-center gap-2.5 rounded-xl border border-line/60 bg-sunken/40 px-4 py-3 text-xs text-muted shadow-well">
+        <div className="flex items-center gap-2.5 rounded-xl border border-transparent bg-sunken/40 px-4 py-3 text-xs text-muted shadow-well">
           <PixelLoader small />
           <span>
             {leadPlans(run)

@@ -576,7 +576,7 @@ export function OrchestratorStudioContent() {
                 value={query}
                 onChange={(e) => setQuery(e.currentTarget.value)}
                 placeholder="Filter available models by name, provider, or specialty…"
-                className="h-9 w-full rounded-xl border border-line/80 bg-sunken/70 pr-8 pl-9 text-xs text-fg outline-none placeholder:text-subtle focus-visible:border-brand-line focus-visible:ring-2 focus-visible:ring-focus shadow-well"
+                className="h-9 w-full rounded-xl border border-transparent bg-sunken/70 pr-8 pl-9 text-xs text-fg outline-none placeholder:text-subtle focus-visible:border-brand-line focus-visible:ring-2 focus-visible:ring-focus shadow-well"
               />
               {query ? (
                 <button

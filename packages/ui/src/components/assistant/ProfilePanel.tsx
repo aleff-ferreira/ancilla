@@ -249,7 +249,7 @@ function Goals(props: { bump: number; changed: () => void }) {
               void run(() => call("POST", "/goals", { text: text.trim() })).then(() => setText(""));
             }
           }}
-          className="h-8 min-w-0 flex-1 rounded-lg border border-line/80 bg-sunken px-2.5 text-sm text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
+          className="h-8 min-w-0 flex-1 rounded-lg border border-transparent bg-sunken px-2.5 text-sm text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
         />
         <Button size="md" variant="secondary" disabled={!text.trim()} onClick={() => void run(() => call("POST", "/goals", { text: text.trim() })).then(() => setText(""))}>
           Add goal
