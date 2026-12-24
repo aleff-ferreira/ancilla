@@ -1091,7 +1091,7 @@ export function computeConvergenceMetrics(view: OrchestratorRunView): Orchestrat
     certaintyScore: certaintyScore !== null ? Number(certaintyScore.toFixed(3)) : null,
     marginalGain: Number(marginalGain.toFixed(3)),
     missionCoverage: Number(missionCoverage.toFixed(3)),
-    unresolvedContradictions,
+    unresolvedContradictions: oneResult ? 0 : unresolvedContradictions,
     openUncertainties,
     status,
     recommendation,
@@ -3142,7 +3142,14 @@ export async function runOrchestratorEngine(
 
   /** A check of a version in a copy of its own, without what the user did in the project while it ran. */
   const ofVersion = (outcome: HarborVerificationSummary): HarborVerificationSummary =>
-    holdsChanges() && outcome.testStatus ? { ...outcome, status: outcome.testStatus } : outcome;
+    holdsChanges() && outcome.testStatus
+      ? {
+          ...outcome,
+          status: outcome.testStatus,
+          // The agent that repairs the version reads this, and would look for its own fault in what the user did.
+          outputExcerpt: outcome.outputExcerpt?.replace(/^HOST ESCAPE DETECTED: .*\n?/m, ""),
+        }
+      : outcome;
   let testsAtStart: Promise<HarborVerificationSummary> | null = null;
   const judgedVersions = new Map<string, Promise<VersionChecks>>();
   const judgeVersion = (
@@ -6734,7 +6741,8 @@ export async function runOrchestratorEngine(
               });
               rec.artifactId = artifactId;
               rec.status = "completed";
-              rec.activity = hostEscapeDetected
+              // Versions that are held back do not touch the project, so what changed there blocks none of them.
+              rec.activity = hostEscapeDetected && !holdsChanges()
                 ? "Blocked (host escape detected)"
                 : harborOutcome?.status === "tampered"
                   ? "Blocked (Harbor tamper detected)"

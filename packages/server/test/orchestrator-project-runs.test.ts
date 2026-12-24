@@ -662,6 +662,9 @@ describe("Orchestrator runs in a project", () => {
     assert.equal(read(repo, "src/add.mjs"), `// settled\n${FIXED}`);
     assert.match(answer, /^Settled\./);
     assert.equal(outcome.status, "completed", outcome.failure ?? "");
+    assert.ok(outcome.view.blackboard.some((a) => a.hostEscapeDetected), "the run knows that the project changed");
+    assert.equal(outcome.view.waves[1]!.dispatches[0]!.activity, "Completed (E_strict ✓)", "and calls nobody's work blocked for it");
+    assert.match(outcome.view.harborSummary?.outputExcerpt ?? "", /^(?!.*ESCAPE).*adds/s, "nor does what an agent is given to repair its version by");
 
     const uncounted = project({ "package.json": '{"scripts":{"test":"node -e 0"}}\n', "test/add.test.mjs": TEST });
     const fix = edit("src/add.mjs", FIXED, "Fixed.");

@@ -1,7 +1,10 @@
 import type { SynapticEdgeKind } from "../rendering/index.js";
 import type {
+  ClaimClusterSummary,
   ClaimPoolSummary,
+  FaultLineRecord,
   OrchestratorAgentSelection,
+  OrchestratorArtifactView,
   OrchestratorCatalogEntry,
   OrchestratorCatalogSnapshot,
   OrchestratorCompiledExecutorView,
@@ -87,6 +90,39 @@ export const ORCHESTRATOR_PHASE_LABEL: Readonly<Record<OrchestratorRunPhase, str
   synthesizing: "Lead synthesizing emergent answer",
   done: "Complete",
 };
+
+/** Strategies whose teams work independently and then come to one result, unless the settings ask for a planned run. */
+const CONVERGING_STRATEGIES: ReadonlySet<OrchestratorStrategy> = new Set(["adaptive", "parallel-consensus", "emergent-convergence"]);
+
+/**
+ * Whether the Lead is asked to plan this run's next wave. The first wave shows it. Before there is one, it follows from the
+ * settings, by the rule that the engine goes by.
+ */
+export function leadPlans(run: OrchestratorRunView): boolean {
+  if ((run.resilience?.activeRegime ?? "coordinated-team") !== "coordinated-team") return false;
+  if (run.waves[0]?.dispatches.some((d) => d.independent)) {
+    // Outside a project the Lead takes over if nobody has an answer that stands.
+    return !run.versions && !run.blackboard.some((a) => a.verifiedArtifactId === null && artifactStands(a));
+  }
+  const { executors } = run.blueprint;
+  return (
+    run.waves.length > 0 ||
+    run.config.executionRegime === "coordinated-team" ||
+    !CONVERGING_STRATEGIES.has(run.config.strategy) ||
+    run.config.verificationPolicy === "strict" ||
+    run.txnMode === "degraded-in-place" ||
+    executors.length < 2 ||
+    executors.some((e) => e.executionMode === "visual")
+  );
+}
+
+/** What a live run is doing. Between the waves of a team that nobody plans, it is not the Lead that is at work. */
+export function orchestratorPhaseLabel(run: OrchestratorRunView): string {
+  if ((run.waves.length > 0 && run.phase !== "planning") || leadPlans(run)) return ORCHESTRATOR_PHASE_LABEL[run.phase];
+  // Nothing stands before the first wave, nor when a change has made void what was done: then the team starts over.
+  if (!run.blackboard.some(artifactStands)) return "Preparing the team";
+  return run.versions ? "Applying the result" : "Deciding the next step";
+}
 
 export const ORCHESTRATOR_STRATEGIES: ReadonlyArray<{
   value: OrchestratorStrategy;
@@ -405,39 +441,43 @@ export function resolveInitialOrchestratorDraft(
   };
 }
 
+/** Planning the next wave and writing the answer come after the work of the waves so far. */
 const PHASE_ORDER: Readonly<Record<OrchestratorRunPhase, number>> = {
   initializing: 0,
-  planning: 1,
   probing: 1,
-  executing: 2,
-  verifying: 3,
-  refining: 4,
-  repairing: 4,
-  debating: 4,
-  synthesizing: 5,
-  done: 6,
+  executing: 1,
+  verifying: 1,
+  refining: 1,
+  repairing: 1,
+  debating: 1,
+  planning: 2,
+  synthesizing: 3,
+  done: 4,
 };
 
-function dispatchProgressScore(run: OrchestratorRunView): number {
-  let score = 0;
-  for (const w of run.waves) {
-    for (const d of w.dispatches) {
-      if (d.status === "completed" || d.status === "failed" || d.status === "timed_out" || d.status === "cancelled") {
-        score += 3;
-      } else if (d.status === "running") {
-        score += 1;
-      }
-      score += d.toolCalls;
-    }
-  }
-  return score;
+/**
+ * How far a live run is, the most telling first. The wave it is at and an agent's tool calls are not in it: the one goes
+ * back when no further wave is needed, the other when the agent starts again.
+ */
+function progressOf(run: OrchestratorRunView): readonly (string | number)[] {
+  const moments = [run, ...run.waves, ...run.waves.flatMap((w) => w.dispatches)].flatMap((r) => [r.startedAt, r.endedAt]).filter((at) => at !== null);
+  return [
+    moments.reduce((latest, at) => (at > latest ? at : latest), ""),
+    run.resilience?.stateEpoch ?? 1,
+    // A wave and its first agent may begin within the same millisecond.
+    moments.length,
+    run.blackboard.length,
+    run.usage.totalTokens,
+    PHASE_ORDER[run.phase],
+    run.versions?.appliedArtifactId ? 1 : 0,
+  ];
 }
 
 /**
- * Returns true when `candidate` is strictly behind `current` along monotonic run progress
- * (e.g., an HTTP POST response returning `queued / initializing` after SSE already delivered `running / planning`).
+ * Whether `candidate` is behind `current` (e.g., an HTTP POST response returning `queued / initializing` after SSE
+ * already delivered `running / planning`). `inDoubt` is the answer where nothing tells the two apart.
  */
-function isStaleRunSnapshot(current: OrchestratorRunView, candidate: OrchestratorRunView): boolean {
+export function isStaleRunSnapshot(current: OrchestratorRunView, candidate: OrchestratorRunView, inDoubt: boolean): boolean {
   // A run starts again when it is resumed, and may start over: then there is less of it than before, but it is newer.
   if (current.startedAt && candidate.startedAt && current.startedAt !== candidate.startedAt) {
     return candidate.startedAt < current.startedAt;
@@ -447,13 +487,12 @@ function isStaleRunSnapshot(current: OrchestratorRunView, candidate: Orchestrato
     if (
       current.status === "interrupted" &&
       candidate.status === "running" &&
-      candidate.endedAt === null &&
       candidate.waves.length >= current.waves.length &&
       candidate.blackboard.length >= current.blackboard.length
     ) {
       return false;
     }
-    return true;
+    return (candidate.startedAt ?? "") <= (current.endedAt ?? "");
   }
   if (orchestratorLive(current) && orchestratorEnded(candidate)) return false;
   if (orchestratorEnded(current) && orchestratorEnded(candidate)) {
@@ -462,23 +501,14 @@ function isStaleRunSnapshot(current: OrchestratorRunView, candidate: Orchestrato
     if (current.synthesis && !candidate.synthesis) return true;
     return false;
   }
-  // Both snapshots are live (`queued` or `running`): compare monotonic progression tuple.
-  const curStatusRank = current.status === "running" ? 1 : 0;
-  const nextStatusRank = candidate.status === "running" ? 1 : 0;
-  if (nextStatusRank !== curStatusRank) return nextStatusRank < curStatusRank;
-  const curEpoch = current.resilience?.stateEpoch ?? 1;
-  const nextEpoch = candidate.resilience?.stateEpoch ?? 1;
-  if (nextEpoch !== curEpoch) return nextEpoch < curEpoch;
-  if (candidate.wave !== current.wave) return candidate.wave < current.wave;
-  if (candidate.waves.length !== current.waves.length) return candidate.waves.length < current.waves.length;
-  if (candidate.blackboard.length !== current.blackboard.length) return candidate.blackboard.length < current.blackboard.length;
-  const curPhase = PHASE_ORDER[current.phase] ?? 0;
-  const nextPhase = PHASE_ORDER[candidate.phase] ?? 0;
-  if (nextPhase !== curPhase) return nextPhase < curPhase;
-  const curDispatches = dispatchProgressScore(current);
-  const nextDispatches = dispatchProgressScore(candidate);
-  if (nextDispatches !== curDispatches) return nextDispatches < curDispatches;
-  return false;
+  const [shown, offered] = [progressOf(current), progressOf(candidate)];
+  const at = shown.findIndex((fact, i) => fact !== offered[i]);
+  if (at >= 0) return offered[at]! < shown[at]!;
+  // While agents only make calls, none of that changes. Then the calls tell, if they all point the same way.
+  const callsOf = (run: OrchestratorRunView) => run.waves.flatMap((w) => w.dispatches.map((d) => d.toolCalls));
+  const [made, told] = [callsOf(current), callsOf(candidate)];
+  const fewer = told.some((n, i) => n < made[i]!);
+  return fewer === told.some((n, i) => n > made[i]!) ? inDoubt : fewer;
 }
 
 export function reconcileOrchestratorRuns(
@@ -503,7 +533,8 @@ export function reconcileOrchestratorRuns(
       continue;
     }
     // Never let a stale queued/earlier snapshot overwrite a more progressed or finished one.
-    if (isStaleRunSnapshot(prev, next)) {
+    // Where the two cannot be told apart, the stream brings what is newer.
+    if (isStaleRunSnapshot(prev, next, true)) {
       continue;
     }
     byId.set(next.runId, next);
@@ -1313,28 +1344,97 @@ export function waveKindToSynapticEdgeKind(
   return "data";
 }
 
+/**
+ * Whether a check found tampering, or work outside an agent's own copy. While a team holds its versions of the project
+ * back, only the tests of a version speak for or against it: what else changes in the project is most likely the user's.
+ */
 export function hasHarborIntegrityAlert(
   harbor: Pick<OrchestratorHarborSummaryView, "status" | "hostEscapeDetected" | "tamperedPaths"> | null | undefined,
+  holdsVersions = false,
 ): boolean {
   if (!harbor) return false;
-  const normalizedStatus = typeof harbor.status === "string" ? harbor.status.trim().toLowerCase() : "";
+  const tampered = typeof harbor.status === "string" && harbor.status.trim().toLowerCase() === "tampered";
+  if (holdsVersions) return tampered;
   return Boolean(
     harbor.hostEscapeDetected ||
-      normalizedStatus === "tampered" ||
+      tampered ||
       (Array.isArray(harbor.tamperedPaths) && harbor.tamperedPaths.length > 0),
   );
+}
+
+export const PROJECT_CHANGED_NOTE = "Files in the project changed while the agents worked. If that was not you, an agent has worked outside its own copy.";
+
+/** Whether the project changed while a team worked on versions of it. That stops nothing, but the result may miss it. */
+export function projectChangedMeanwhile(run: Pick<OrchestratorRunView, "versions" | "harborSummary" | "blackboard">): boolean {
+  return Boolean(run.versions && (run.harborSummary?.hostEscapeDetected || run.blackboard.some((a) => a.hostEscapeDetected)));
+}
+
+/** Whether an artifact still counts. Work that was made void or done again stays on record but feeds nothing. */
+export function artifactStands(artifact: Pick<OrchestratorArtifactView, "validityState">): boolean {
+  return ["valid", "survived-via-alt", "early-cutoff-preserved"].includes(artifact.validityState ?? "valid");
+}
+
+/** The artifact that is the final answer as it stands: without a whole team, nobody may need to write it anew. */
+function ownAnswer(run: OrchestratorRunView): OrchestratorArtifactView | null {
+  if (!run.synthesis || (run.resilience?.activeRegime ?? "coordinated-team") === "coordinated-team") return null;
+  const last = run.blackboard.findLast((a) => artifactStands(a) && a.verifiedArtifactId === null);
+  return last && run.synthesis.startsWith(last.content.trim()) ? last : null;
+}
+
+/** Whether a model was asked to write the final answer out of the agents' work, rather than one of their results being taken over. */
+export function writerAsked(run: OrchestratorRunView): boolean {
+  if (run.synthesis === null) return false;
+  return run.settledBy ? run.settledBy === "writer" : !run.versions && ownAnswer(run) === null;
+}
+
+/** Whether it could not write it, so that the answer was put together from the findings without a model. Its first line says so. */
+export function answerAssembled(run: OrchestratorRunView): boolean {
+  return run.synthesis?.startsWith("> *Problem-space extractive synthesis") ?? false;
+}
+
+/** Whose words the final answer is. Null when the run does not say. */
+export function answerAuthor(run: OrchestratorRunView): string | null {
+  if (run.finalAnswerAuthor) return run.finalAnswerAuthor;
+  if (run.agreeingAgents) return `agreed by ${run.agreeingAgents} agents`;
+  const own = ownAnswer(run);
+  if (own) return own.callsign;
+  // A team that came to no one result ends with the answer of one of its agents, and the run does not name which.
+  const unsettled = !run.settledBy && run.waves.some((w) => w.dispatches.some((d) => d.independent));
+  return unsettled || answerAssembled(run) ? null : run.blueprint.orchestrator.displayLabel;
 }
 
 export interface TruthfulFaultLineDescriptor {
   readonly id: string;
   readonly claim: string;
   readonly severity: "contested" | "falsified";
-  readonly artifactIds: readonly string[];
+  /** Whether somebody says the contrary. Two similar findings that merely compete are a fault line too, but no conflict. */
+  readonly contradicted: boolean;
+  /** The artifacts that hold the claim, and those that hold against it. */
+  readonly sides: readonly [readonly string[], readonly string[]];
 }
 
 /**
- * Extracts active fault-line tension descriptors strictly from `claimPool.faultLines` (non-resolved)
- * and `hypotheses` (`contested` | `falsified`). Returns `[]` when zero active disagreements exist.
+ * Who holds which side of a fault line. Its record names both sides in one list, so the claim it is about has to tell them
+ * apart. Without one it comes from a check, which names itself and what it objects to.
+ */
+function sidesOf(fault: FaultLineRecord, clusters: readonly ClaimClusterSummary[]): TruthfulFaultLineDescriptor["sides"] {
+  const named = Array.isArray(fault.opposingArtifactIds) ? fault.opposingArtifactIds : [];
+  const claim = clusters.find((c) => c.canonicalStatement.slice(0, 140) === fault.topic && c.supportingArtifactIds.every((id) => named.includes(id)));
+  if (!claim) return [named.slice(0, 1), named.slice(1)];
+  const holds = claim.supportingArtifactIds;
+  const challengers = claim.challengingArtifactIds.filter((id) => named.includes(id));
+  const against = challengers.length > 0 ? challengers : named.filter((id) => !holds.includes(id));
+  // Whoever says both stands for a side only if nobody else does.
+  const only = (side: readonly string[], other: readonly string[]) => {
+    const own = side.filter((id) => !other.includes(id));
+    return own.length > 0 ? own : side;
+  };
+  return [only(holds, against), only(against, holds)];
+}
+
+/**
+ * Extracts active fault-line tension descriptors strictly from `claimPool.faultLines` (non-resolved) and `contested`
+ * hypotheses. Returns `[]` when zero active disagreements exist: a falsified hypothesis is decided, and no longer one.
  */
 export function extractActiveFaultLines(
   run: Pick<OrchestratorRunView, "claimPool" | "hypotheses">,
@@ -1347,19 +1447,18 @@ export function extractActiveFaultLines(
       id: fl.faultLineId,
       claim: fl.topic,
       severity: normalizedSeverity === "high" ? "falsified" : "contested",
-      artifactIds: Array.isArray(fl.opposingArtifactIds) ? fl.opposingArtifactIds : [],
+      contradicted: normalizedSeverity === "high",
+      sides: sidesOf(fl, run.claimPool?.clusters ?? []),
     });
   }
   for (const hyp of run.hypotheses ?? []) {
-    if (!hyp) continue;
-    const normalizedStatus = typeof hyp.status === "string" ? hyp.status.trim().toLowerCase() : "";
-    if (normalizedStatus !== "contested" && normalizedStatus !== "falsified") continue;
-    const refs = [...(hyp.supportingArtifacts ?? []), ...(hyp.challengingArtifacts ?? [])];
+    if (!hyp || typeof hyp.status !== "string" || hyp.status.trim().toLowerCase() !== "contested") continue;
     out.push({
       id: hyp.id,
       claim: hyp.statement,
-      severity: normalizedStatus === "falsified" ? "falsified" : "contested",
-      artifactIds: refs,
+      severity: "contested",
+      contradicted: true,
+      sides: [hyp.supportingArtifacts ?? [], hyp.challengingArtifacts ?? []],
     });
   }
   return out;

@@ -1,4 +1,4 @@
-import type { ConduitTone, SynapticConduitItem, SynapticNodeItem, SynapticPoint } from "../opticalField.js";
+import type { ConduitTone, SynapticConduitItem, SynapticEdgeKind, SynapticNodeItem, SynapticPoint } from "../opticalField.js";
 import type { LinearRgb, PhotonPalette } from "./palette.js";
 
 /**
@@ -96,6 +96,11 @@ export function controlPoints(c: SynapticConduitItem): [SynapticPoint, SynapticP
   return [c.c1 ?? { x: c.from.x + hold, y: c.from.y }, c.c2 ?? { x: c.to.x - hold, y: c.to.y }];
 }
 
+/** How much light comes out of a check where its two arms meet again: more when the claim held, next to none when not. */
+export function recombined(kind: SynapticEdgeKind | undefined, phase = 0.5): number {
+  return kind === "verify" ? 0.06 + 1.34 * phase : 1;
+}
+
 /** Slow, small wander off the ideal curve, nothing at either end: grown rather than plotted. */
 function wander(x: number, length: number, seed: number): number {
   const reach = Math.min(1.5, length * 0.011);
@@ -107,18 +112,32 @@ type Cubic = readonly [SynapticPoint, SynapticPoint, SynapticPoint, SynapticPoin
 
 /** How far beside its card a conduit has turned into the lane, css px. */
 const LANE_TURN = 24;
+/** How hard it turns when it goes round the end of its card, css px: it stays within three quarters of that. */
+const ROUND_TURN = 16;
 
-/** One curve, or three when it passes columns by: into the lane, along it, and out to the port. */
+/**
+ * One curve, or three when it passes columns by: into the lane, along it, and out to the port. One that leads to another
+ * card of its own column goes round the end of the first, back through the gap beside it, and round into the other.
+ */
 function piecesOf(c: SynapticConduitItem): readonly Cubic[] {
   const [c1, c2] = controlPoints(c);
   if (c.lane === undefined || Math.abs(c.to.x - c.from.x) < LANE_TURN * 2.4) return [[c.from, c1, c2, c.to]];
-  const dir = c.to.x >= c.from.x ? 1 : -1;
-  const a = { x: c.from.x + dir * LANE_TURN, y: c.lane };
-  const b = { x: c.to.x - dir * LANE_TURN, y: c.lane };
-  const bend = dir * LANE_TURN * 0.62;
+  const along = (a: SynapticPoint, b: SynapticPoint): Cubic => [a, { x: a.x + (b.x - a.x) / 3, y: a.y }, { x: a.x + ((b.x - a.x) * 2) / 3, y: b.y }, b];
+  if (c.to.x < c.from.x) {
+    const a = { x: c.from.x, y: c.lane };
+    const b = { x: c.to.x, y: c.lane };
+    return [
+      [c.from, { x: a.x + ROUND_TURN, y: c.from.y }, { x: a.x + ROUND_TURN, y: a.y }, a],
+      along(a, b),
+      [b, { x: b.x - ROUND_TURN, y: b.y }, { x: b.x - ROUND_TURN, y: c.to.y }, c.to],
+    ];
+  }
+  const a = { x: c.from.x + LANE_TURN, y: c.lane };
+  const b = { x: c.to.x - LANE_TURN, y: c.lane };
+  const bend = LANE_TURN * 0.62;
   return [
     [c.from, { x: c.from.x + bend, y: c.from.y }, { x: a.x - bend, y: a.y }, a],
-    [a, { x: a.x + (b.x - a.x) / 3, y: a.y }, { x: a.x + ((b.x - a.x) * 2) / 3, y: b.y }, b],
+    along(a, b),
     [b, { x: b.x + bend, y: b.y }, { x: c.to.x - bend, y: c.to.y }, c.to],
   ];
 }
@@ -145,7 +164,9 @@ export function sampleConduit(c: SynapticConduitItem, seed = 0): { points: Float
     run[i] = i === 0 ? 0 : (run[i - 1] as number) + Math.hypot((xs[i] as number) - (xs[i - 1] as number), (ys[i] as number) - (ys[i - 1] as number));
   }
   const length = Math.max(1, run[fine] as number);
-  const n = Math.max(8, Math.min(c.lane === undefined ? 64 : 110, Math.ceil(length / 6)));
+  // Round the end of a card the turns are tight.
+  const step = c.to.x < c.from.x ? 3 : 6;
+  const n = Math.max(8, Math.min(c.lane === undefined ? 64 : 110, Math.ceil(length / step)));
   const points = new Float32Array((n + 1) * 2);
   let j = 0;
   for (let i = 0; i <= n; i += 1) {
@@ -370,7 +391,7 @@ export class SynapticDynamics {
         s.at += s.speed * dt;
         if (before < c.length && s.at >= c.length) {
           const port = s.reverse ? c.item.fromPort : c.item.toPort;
-          if (port) this.charge(port, s.energy);
+          if (port) this.charge(port, s.reverse ? s.energy : s.energy * recombined(c.item.kind, c.phase));
         }
         // The wake leaves after the front: it is gone once its tail has cleared the end.
         if (s.at > c.length + 90) c.spikes.splice(i, 1);

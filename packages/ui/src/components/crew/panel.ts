@@ -1,6 +1,5 @@
 import { actorLeadName, actorObjectName } from "../../model/actor.js";
 import { formatClock, formatTokens } from "../../model/format.js";
-import { ORCHESTRATOR_PHASE_LABEL } from "../../model/orchestrator.js";
 import { phaseLine } from "../../model/research.js";
 import { initiatorText, orchestratorCounters, plural } from "./cardCopy.js";
 import type { CrewFilter } from "../../model/store.js";
@@ -579,7 +578,7 @@ export function summaryParts(run: RunVM): SummaryPart[] {
     } else if (run.orchestrator) {
       const activeOrchWorkers = counts.working + counts.finishing + counts.noUpdate;
       segments.push(
-        { text: ORCHESTRATOR_PHASE_LABEL[run.orchestrator.phase], strong: true },
+        { text: run.orchestrator.phaseLabel, strong: true },
         { text: `${counts.done} done` },
         { text: `${activeOrchWorkers} working` },
       );

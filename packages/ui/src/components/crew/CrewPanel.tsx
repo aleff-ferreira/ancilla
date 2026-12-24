@@ -40,7 +40,7 @@ import {
   type RunNeedVM,
   type RunVM,
 } from "../../model/crew.js";
-import { hasHarborIntegrityAlert, orchestratorParticipationBadgeText, shortExecutionModeLabel } from "../../model/orchestrator.js";
+import { PROJECT_CHANGED_NOTE, orchestratorParticipationBadgeText, shortExecutionModeLabel } from "../../model/orchestrator.js";
 import { isTyping } from "../requests/Requests.js";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, Modal, Tip } from "../ui/overlays.js";
 import { Button, IconButton, Kbd, Spinner, cn } from "../ui/primitives.js";
@@ -567,7 +567,7 @@ function OrchestratorEnsembleStrip({
   if (meta.roster.length === 0) {
     return null;
   }
-  const harborAlert = hasHarborIntegrityAlert(meta.harbor);
+  const { harborAlert } = meta;
   const tamperedCount = meta.harbor?.tamperedPaths?.length ?? 0;
   const badgeText = orchestratorParticipationBadgeText({
     totalSelected: meta.executorCount,
@@ -600,7 +600,15 @@ function OrchestratorEnsembleStrip({
               }
             >
               <WarningCircleIcon size={10} />
-              {meta.harbor?.hostEscapeDetected ? "Host escape" : `${tamperedCount} tampered`}
+              {meta.harbor?.hostEscapeDetected && !meta.projectChanged ? "Host escape" : `${tamperedCount} tampered`}
+            </span>
+          ) : null}
+          {meta.projectChanged ? (
+            <span
+              className="inline-flex items-center rounded-full border border-warn-line/55 bg-warn-soft/80 px-1.5 py-px text-[9px] font-semibold text-warn-text"
+              title={PROJECT_CHANGED_NOTE}
+            >
+              Project changed meanwhile
             </span>
           ) : null}
           <span
