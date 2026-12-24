@@ -50,10 +50,10 @@ Everything is lit by one lamp, above and to the left. A surface says how high it
 | Groove: what parts two rows | `.groove-t`, `.groove-b`, `.grooves` | A dark line with a lit line under it |
 | Key: anything you press | `.key` with `key-primary`, `key-secondary`, `key-ghost`, `key-danger` | A small solid. A press takes its shadow away |
 | Choice: one of several | `.choice`, `data-on` | Cut into the surface until chosen, then raised and lit from below |
-| Glass: menus and notices | `.ancilla-surface-glass` | The same edge, over a blur of what is behind it |
+| Glass: menus, notices, headers | `.ancilla-surface-glass` | The same edge, and a body that its light tints |
 | Slab: windows | `.modal-pop.ancilla-surface-glass` | Solid, a shade below the plates that lie on it |
 
-Only what floats over content is glass. A blur is paid for on every frame that anything near it moves, so a docked surface never has one.
+No glass blurs what is behind it. At the thickness that text needs, nobody would see it, and a blur is paid for on every frame that anything near it moves. Only the scrim behind a window blurs the page.
 
 ## Light as Signal
 
@@ -92,7 +92,7 @@ Local inference comes first. The interface draws less when a model needs the mac
 
 - **One stage** (`rendering/photon/stage.ts`). A single WebGL2 context draws every lit surface in high dynamic range and copies each into its own 2D canvas. It releases its memory when idle. WebGPU is only probed where WebGL2 is missing. Without either, on a software renderer, or where the browser puts its pages together on the CPU and every copy has to wait for the picture to come back (the stage times its copies to find out), the same scenes are drawn in Canvas2D.
 - **One loop** (`rendering/scheduler.ts`). One frame request at a time serves every surface. It stops when nothing is active, visible and moving. Slow frames lower resolution and quality, and steady ones restore them.
-- **Stepping aside** (`app/LightGovernor.tsx`). While a local model loads, answers or has a queue, surfaces draw at half rate and at most medium quality, and the page sets `data-quality="low"`, which drops blurs and idle sheens. A window that is not in use also draws at half rate.
+- **Stepping aside** (`app/LightGovernor.tsx`). While a local model loads, answers or has a queue, surfaces draw at half rate and at most medium quality, and the page sets `data-quality="low"`, which drops the scrim's blur and the idle sheens. A window that is not in use also draws at half rate.
 - **Visual effects** (Settings, Appearance). *Auto* does all of the above. *Full* always draws everything. *Calm* keeps the light and stops the motion, for this app alone.
 - **Reduced motion** stops every loop. Pulses rest mid-guide, so work still looks lit. **Forced colors** replaces light with lines: what is chosen, what can be pressed, what has focus.
 

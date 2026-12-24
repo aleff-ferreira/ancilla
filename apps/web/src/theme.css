@@ -653,27 +653,6 @@
     transition-timing-function: ease-out;
   }
 
-  /*
-   * What parts two rows of one plate: a groove cut in it. Under a light from above its upper wall is dark and its lower lip
-   * catches the light, so it is two pixels, one of each.
-   */
-  .groove-t {
-    border-top: 1px solid var(--groove);
-    box-shadow: inset 0 1px 0 var(--groove-lip);
-  }
-  .groove-b {
-    border-bottom: 1px solid var(--groove-lip);
-    box-shadow: inset 0 -1px 0 var(--groove);
-  }
-  .groove-line {
-    height: 2px;
-    background: linear-gradient(180deg, var(--groove) 0 1px, var(--groove-lip) 1px 2px);
-  }
-  .grooves > * + * {
-    border-top: 1px solid var(--groove);
-    box-shadow: inset 0 1px 0 var(--groove-lip);
-  }
-
   /* One of several: cut into the surface until it is chosen, then raised out of it and lit from below. */
   .choice {
     --tone: var(--brand);
@@ -904,9 +883,9 @@
     box-shadow: var(--well), var(--well-lip);
   }
   /*
-   * Glass, with the same light along its edge as everything solid. It blurs what is behind it only where something can be
-   * behind it: a menu or a notice floats over the page, a header does not, and a blur is paid for on every frame that
-   * anything near it moves.
+   * Glass thick enough to be read on: menus, notices and headers. The light that runs along its edge tints the body too,
+   * and that is all that comes through. What is behind it is not blurred: at this thickness nobody would see it, and a blur
+   * is paid for on every frame that anything near it moves.
    */
   .ancilla-surface-glass {
     --ea: var(--edge-a);
@@ -922,32 +901,33 @@
       linear-gradient(var(--plate-rim) 0 0) border-box;
     box-shadow: var(--shadow-pane);
   }
-  .ancilla-surface-glass:is(.pop, .notice-card, .floats) {
-    backdrop-filter: blur(22px) saturate(1.45);
-    -webkit-backdrop-filter: blur(22px) saturate(1.45);
-  }
-  :root[data-quality="low"] .ancilla-surface-glass,
-  [data-quality="low"] .ancilla-surface-glass,
-  :root[data-quality="low"] .glass-surface,
-  [data-quality="low"] .glass-surface,
-  :root[data-quality="low"] .composer-surface,
-  [data-quality="low"] .composer-surface {
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-    background-color: var(--bg-raised);
-  }
-  /*
-   * A window is a slab, not a pane: solid, a shade below the plates that lie on it, with the light along its edge. What is
-   * behind it is already dimmed by the scrim, so it has nothing to blur and costs nothing to move.
-   */
+  /* A window is a slab, not a pane: solid, a shade below the plates that lie on it, with the light along its edge. */
   .modal-pop.ancilla-surface-glass {
     background:
       var(--sheen) padding-box,
       linear-gradient(color-mix(in oklab, var(--bg-raised) 46%, var(--bg)) 0 0) padding-box,
       linear-gradient(146deg, var(--ea) 0%, var(--eb) 22%, var(--ec) 60%, var(--ed) 100%) border-box,
       linear-gradient(var(--plate-rim) 0 0) border-box;
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
+  }
+  /*
+   * What parts two rows of one plate: a groove cut in it. Under a light from above its upper wall is dark and its lower lip
+   * catches the light, so it is two pixels, one of each.
+   */
+  .groove-t {
+    border-top: 1px solid var(--groove);
+    box-shadow: inset 0 1px 0 var(--groove-lip);
+  }
+  .groove-b {
+    border-bottom: 1px solid var(--groove-lip);
+    box-shadow: inset 0 -1px 0 var(--groove);
+  }
+  .groove-line {
+    height: 2px;
+    background: linear-gradient(180deg, var(--groove) 0 1px, var(--groove-lip) 1px 2px);
+  }
+  .grooves > * + * {
+    border-top: 1px solid var(--groove);
+    box-shadow: inset 0 1px 0 var(--groove-lip);
   }
   /* What stays while the page moves under it stands higher than the page, and its shadow falls on what passes. */
   .pinned > * {
@@ -960,11 +940,6 @@
       inset -1px 0 0 color-mix(in oklab, var(--edge-hi) 90%, transparent),
       1px 0 0 var(--groove),
       18px 0 44px -20px oklch(0.03 0.01 185 / 0.6);
-  }
-  .glass-surface {
-    background-color: var(--glass-bg);
-    backdrop-filter: blur(18px) saturate(1.35);
-    -webkit-backdrop-filter: blur(18px) saturate(1.35);
   }
   .voice-hud-frame {
     border: 1px solid var(--rim-border);
