@@ -2,6 +2,7 @@ import { ArrowClockwiseIcon, ArrowUpIcon, ArrowsClockwiseIcon, ArrowsInIcon, Bin
 import { OrchestratorBar } from "../orchestrator/OrchestratorBar.js";
 import { orchestratorLive } from "../../model/orchestrator.js";
 import { forwardRef, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLAttributes, type KeyboardEvent, type ReactNode } from "react";
+import { exciteSubstrate } from "../../rendering/index.js";
 import { AttachButton, AttachmentTray, readFiles, restoreFiles, toOutgoing, toPreview, type PendingFile } from "./attachments.js";
 import { CostMeter } from "./CostPanel.js";
 import { Popover, Slider, Switch } from "radix-ui";
@@ -328,8 +329,8 @@ function ComposerActionTrigger({
           canStopTurn
             ? "bg-inverse text-inverse-fg shadow-sm"
             : isOrchestratorActive
-              ? "bg-gradient-to-br from-brand to-cyber text-brand-fg enabled:shadow-[inset_0_1px_0_oklch(1_0_0/0.28),0_2px_16px_-2px_color-mix(in_oklch,var(--cyber)_62%,transparent)] disabled:bg-cyber-soft/50 disabled:from-transparent disabled:to-transparent disabled:text-cyber-text/65 disabled:ring-1 disabled:ring-cyber-line/45"
-              : "bg-brand text-brand-fg hover:bg-brand-hover enabled:shadow-[inset_0_1px_0_oklch(1_0_0/0.24),0_2px_12px_-2px_color-mix(in_oklch,var(--brand)_58%,transparent)] disabled:bg-active disabled:text-subtle disabled:ring-1 disabled:ring-line/70",
+              ? "bg-gradient-to-br from-brand to-cyber text-brand-fg enabled:shadow-[inset_0_1px_0_oklch(1_0_0/0.28),0_2px_16px_-2px_color-mix(in_oklab,var(--cyber)_62%,transparent)] disabled:bg-cyber-soft/50 disabled:from-transparent disabled:to-transparent disabled:text-cyber-text/65 disabled:ring-1 disabled:ring-cyber-line/45"
+              : "bg-brand text-brand-fg hover:bg-brand-hover enabled:shadow-[inset_0_1px_0_oklch(1_0_0/0.24),0_2px_12px_-2px_color-mix(in_oklab,var(--brand)_58%,transparent)] disabled:bg-active disabled:text-subtle disabled:ring-1 disabled:ring-line/70",
         )}>
         <SwapIcon value={iconState}>
           {isExecuting || isStopping ? <Spinner size={13} /> : canStopTurn ? <SquareIcon weight="fill" size={11} /> : isOrchestratorActive ? <TreeStructureIcon size={15} /> : isResearchActive ? <BinocularsIcon size={15} /> : <ArrowUpIcon size={16} />}
@@ -478,6 +479,8 @@ export function Composer(props: ComposerProps) {
     const outgoingAttachments = stagedFiles;
 
     if (!verifyFreshSubmission(outgoingText, outgoingAttachments)) return;
+    const slab = textAreaRef.current?.closest(".composer-surface")?.getBoundingClientRect();
+    if (slab) exciteSubstrate({ x: slab.right - 28, y: slab.bottom - 28, tone: isOrchestratorTurn ? "cyber" : "brand", energy: 1 });
 
     try {
       if (isOrchestratorTurn) {
@@ -953,7 +956,7 @@ export function ModelIdForm(props: {
           spellCheck={false}
           autoComplete="off"
           aria-invalid={formatError !== null}
-          className="h-8 min-w-0 flex-1 rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus" />
+          className="h-8 min-w-0 flex-1 rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
         {props.onCancel ? (
           <Button size="sm" variant="ghost" onClick={props.onCancel}>
             Cancel
@@ -1330,7 +1333,7 @@ function AccountPicker(props: { sessionId: string | null; cwd: string | null; va
   );
 }
 
-const RESEARCH_FIELD = "h-7 w-14 rounded-md bg-sunken px-2 text-right text-xs text-fg tabular-nums outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus";
+const RESEARCH_FIELD = "h-7 w-14 rounded-md bg-sunken px-2 text-right text-xs text-fg tabular-nums outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well";
 
 /** Trigger and configuration popover for deep research execution. */
 function ResearchTrigger(props: { sessionId: string | null; side: PickerSide; disabled: boolean }) {
@@ -1517,7 +1520,7 @@ function OrchestratorTrigger(props: { sessionId: string | null; disabled: boolea
       className={cn(
         "inline-flex shrink-0 items-stretch whitespace-nowrap rounded-lg border shadow-[var(--rim-top)] transition-[background-color,border-color,box-shadow] duration-150 ease-out",
         isModeArmed
-          ? "border-cyber/65 bg-cyber-soft shadow-[var(--rim-top),0_0_14px_-4px_color-mix(in_oklch,var(--cyber)_55%,transparent)]"
+          ? "border-cyber/65 bg-cyber-soft shadow-[var(--rim-top),0_0_14px_-4px_color-mix(in_oklab,var(--cyber)_55%,transparent)]"
           : "border-line/70 bg-raised/75 hover:border-line-strong/85 hover:bg-raised",
       )}
     >
@@ -1668,7 +1671,7 @@ export function EffortPicker(props: { sessionId: string | null; cwd: string | nu
                 if (idx !== undefined) handleLevelSelect(idx);
               }}
               className="relative flex h-5 w-full touch-none select-none items-center">
-              <Slider.Track className="relative h-1.5 w-full grow rounded-full bg-sunken">
+              <Slider.Track className="relative h-1.5 w-full grow rounded-full bg-sunken shadow-well">
                 <Slider.Range className={cn("absolute h-full rounded-full", auto ? "bg-subtle" : "bg-brand")} />
               </Slider.Track>
               <Slider.Thumb
@@ -1682,7 +1685,7 @@ export function EffortPicker(props: { sessionId: string | null; cwd: string | nu
             </div>
           </div>
 
-          <div className="rounded-lg bg-sunken p-2">
+          <div className="rounded-lg bg-sunken p-2 shadow-well">
             <div className="font-medium text-fg">
               {auto ? `Auto (Let ${providerName} decide)` : levels[position]?.label}
             </div>

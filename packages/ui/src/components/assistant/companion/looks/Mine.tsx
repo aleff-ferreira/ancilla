@@ -57,7 +57,7 @@ function MineCard(props: CardProps) {
 
   const faceSpec = pack?.kind === "figure" ? { ...draft.avatar, hue: pack.data.hue, glow: pack.data.glow } : draft.avatar;
   return (
-    <li className={cn("flex min-w-0 flex-col items-center gap-2 rounded-xl p-3 text-center", wearing ? "bg-accent-soft shadow-[0_0_0_1.5px_var(--accent)]" : "bg-sunken shadow-[0_0_0_1px_var(--border)]")}>
+    <li className={cn("flex min-w-0 flex-col items-center gap-2 rounded-xl p-3 text-center", wearing ? "bg-accent-soft shadow-[0_0_0_1.5px_var(--accent)]" : "bg-sunken shadow-well")}>
       {pack ? <Avatar spec={faceSpec} name={meta.name} render={lookOfPack(pack)} size={72} stage className="av-calm" /> : <span className="block size-[72px] animate-pulse rounded-full bg-hover" aria-hidden="true" />}
       {mode === "rename" ? (
         <form
@@ -70,7 +70,7 @@ function MineCard(props: CardProps) {
             });
           }}
         >
-          <input type="text" aria-label="New name" maxLength={40} value={title} onChange={(e) => setTitle(e.currentTarget.value)} className="h-7 w-full min-w-0 rounded-md bg-raised px-2 text-center text-sm text-fg shadow-[0_0_0_1px_var(--border)] outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+          <input type="text" aria-label="New name" maxLength={40} value={title} onChange={(e) => setTitle(e.currentTarget.value)} className="h-7 w-full min-w-0 rounded-md bg-raised px-2 text-center text-sm text-fg shadow-plate outline-none focus-visible:ring-2 focus-visible:ring-focus" />
           <div className="flex justify-center gap-1.5">
             <Button size="xs" variant="accent" type="submit" loading={busy}>Save</Button>
             <Button size="xs" variant="ghost" onClick={() => setMode("view")}>Cancel</Button>
@@ -189,7 +189,7 @@ export function MineTab(props: { draft: Draft; name: string; onWear: (patch: Par
       ) : null}
       {lib.error ? <p role="alert" className="mb-2 text-xs text-danger-text">{lib.error}</p> : null}
       {lib.avatars.length === 0 ? (
-        <p className="rounded-xl bg-sunken p-4 text-sm text-muted shadow-[0_0_0_1px_var(--border)]">
+        <p className="rounded-xl bg-sunken p-4 text-sm text-muted shadow-well">
           {lib.loading ? "Looking..." : "Nothing here yet. Bring a picture, sprite sheet or desktop-pet .zip, or draw pixel art, and it will be kept here."}
         </p>
       ) : (

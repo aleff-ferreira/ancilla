@@ -16,8 +16,17 @@ export function CompanionSprite(props: {
   mood: AvatarMood;
   stage?: boolean;
   enhancedCanvas?: boolean;
+  /** The canvas behind holds the companion itself: only what floats around it is drawn here. */
+  solid?: boolean;
 }) {
-  const { id, companion, mood, stage = false, enhancedCanvas = false } = props;
+  const { id, companion, mood, stage = false, enhancedCanvas = false, solid = false } = props;
+  if (solid) {
+    return (
+      <g className="av-companion">
+        <Overlays />
+      </g>
+    );
+  }
   const { cx, cy, r } = companion.optic;
   const box = stage ? { x: 11, y: 11, size: 138 } : { x: 15, y: 14, size: 130 };
   return (

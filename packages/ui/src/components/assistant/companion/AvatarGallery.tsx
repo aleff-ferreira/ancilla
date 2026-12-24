@@ -199,7 +199,7 @@ export function AvatarGallery(props: { hue?: number; glow?: number; section?: st
   }, [propSection]);
 
   return (
-    <div className="h-[100dvh] overflow-y-auto bg-bg p-5 text-fg sm:p-8">
+    <div className="h-[100dvh] ancilla-atmosphere overflow-y-auto p-5 text-fg sm:p-8">
       <div className="mx-auto max-w-[1280px]">
         <header className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-line/70 pb-4">
           <h1 className="text-lg font-semibold tracking-[-0.015em] text-fg">The assistant&apos;s face</h1>

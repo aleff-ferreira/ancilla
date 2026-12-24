@@ -30,12 +30,9 @@ import {
   ClockCounterClockwiseIcon,
 } from "../ui/icons.js";
 import { PlanSteps, RunGlyph, Spine, Swap, useDwell } from "../crew/RunParts.js";
+import { useNotice } from "../assistant/companion/useNotice.js";
 
-const REQUEST_CARD_SHADOW = "shadow-[var(--rim-top),0_0_0_1px_var(--warn-line),0_2px_14px_-2px_var(--warn-glow)]";
-const REQUEST_CARD_BASE_CLASS = cn(
-  "enter-up overflow-hidden rounded-2xl bg-sunken transition-[box-shadow] duration-150 focus-within:shadow-[var(--rim-top),0_0_0_1.5px_var(--warn),0_4px_18px_-2px_var(--warn-glow)]",
-  REQUEST_CARD_SHADOW,
-);
+const REQUEST_CARD_BASE_CLASS = "enter-up request-card overflow-hidden rounded-2xl";
 
 export function isTyping(target: EventTarget | null): boolean {
   if (typeof HTMLElement !== "undefined" && !(target instanceof HTMLElement)) return false;
@@ -116,11 +113,13 @@ export function ApprovalPanel(props: { request: ApprovalRequest; primary: boolea
   });
 
   const stagesTotal = req.subject?.stages?.length ?? 0;
+  const card = useRef<HTMLElement>(null);
+  useNotice(card, props.primary, "warn");
 
   return (
-    <section aria-label="Approval needed" data-request-id={req.approvalId} className={REQUEST_CARD_BASE_CLASS}>
+    <section ref={card} aria-label="Approval needed" data-request-id={req.approvalId} className={REQUEST_CARD_BASE_CLASS}>
       <header className="flex items-start gap-3 px-4 pt-3.5">
-        <div className="mt-px flex size-7 shrink-0 items-center justify-center rounded-lg bg-warn-soft text-warn-text">
+        <div className="mt-px flex size-7 shrink-0 items-center justify-center rounded-lg request-lamp">
           <ShieldWarningIcon size={15} />
         </div>
         <article className="flex-1 min-w-0">
@@ -135,7 +134,7 @@ export function ApprovalPanel(props: { request: ApprovalRequest; primary: boolea
       </header>
 
       {desc.detail && (
-        <pre className="mx-4 mt-3 max-h-44 overflow-auto rounded-lg bg-sunken px-3 py-2.5 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap text-fg shadow-[0_0_0_1px_var(--border)] [overflow-wrap:anywhere]">
+        <pre className="mx-4 mt-3 max-h-44 overflow-auto rounded-lg bg-sunken px-3 py-2.5 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap text-fg shadow-well [overflow-wrap:anywhere]">
           {desc.detail}
         </pre>
       )}
@@ -158,7 +157,7 @@ export function ApprovalPanel(props: { request: ApprovalRequest; primary: boolea
             autoFocus
             value={feedbackText}
             onChange={(e) => setFeedbackText(e.currentTarget.value)}
-            className="w-full resize-none rounded-lg bg-sunken px-3 py-2 text-sm text-fg shadow-[0_0_0_1px_var(--border-strong)] outline-none focus-visible:shadow-[0_0_0_2px_var(--focus-ring)] focus-visible:outline-none"
+            className="w-full resize-none rounded-lg bg-sunken px-3 py-2 text-sm text-fg shadow-well outline-none focus-visible:shadow-[0_0_0_2px_var(--focus-ring)] focus-visible:outline-none"
           />
           <footer className="flex justify-end gap-2">
             <Button size="sm" variant="ghost" onClick={() => setFeedbackPromptChoice(null)}>Back</Button>
@@ -354,6 +353,8 @@ export function QuestionPanel(props: { request: UserInputRequest; keyboard: bool
   const [chosenSelections, setChosenSelections] = useState<UserSelectionsMap>({});
   const [freeTextValues, setFreeTextValues] = useState<CustomInputMap>({});
   const autoAdvanceTimeout = useRef<number | null>(null);
+  const card = useRef<HTMLElement>(null);
+  useNotice(card, props.keyboard, "warn");
 
   useEffect(() => {
     return () => {
@@ -442,13 +443,14 @@ export function QuestionPanel(props: { request: UserInputRequest; keyboard: bool
 
   return (
     <section
+      ref={card}
       aria-label={`${questionActorName} has a question`}
       data-request-panel=""
       data-request-id={req.userInputId}
       className={REQUEST_CARD_BASE_CLASS}
     >
       <header className="flex items-start gap-3 px-4 pt-3.5">
-        <div className="mt-px flex size-7 shrink-0 items-center justify-center rounded-lg bg-warn-soft text-warn-text">
+        <div className="mt-px flex size-7 shrink-0 items-center justify-center rounded-lg request-lamp">
           <ChatCircleDotsIcon size={15} />
         </div>
         <article key={curQuestion.id} className="enter-up flex-1 min-w-0">
@@ -661,7 +663,7 @@ export function QueuedList(props: { sessionId: string; items: LocalEcho[] }) {
       {props.items.map((entry) => (
         <li
           key={entry.localId}
-          className="enter-up flex items-center gap-2.5 rounded-xl bg-sunken py-1.5 pr-1.5 pl-3 shadow-[0_0_0_1px_var(--border)]"
+          className="enter-up flex items-center gap-2.5 rounded-xl bg-sunken py-1.5 pr-1.5 pl-3 shadow-well"
         >
           <ClockIcon size={14} className="shrink-0 text-subtle" />
           <span className="shrink-0 text-xs font-medium text-subtle">Queued</span>
@@ -700,7 +702,7 @@ export function StalledNotice({ historySync, busy, onRetry, providerName }: Stal
   })();
 
   return (
-    <aside className="grid grid-cols-[15px_minmax(0,1fr)] items-start gap-x-3 gap-y-2 rounded-2xl bg-sunken px-4 py-3 shadow-[0_0_0_1px_var(--border)] @min-[520px]:grid-cols-[15px_minmax(0,1fr)_auto]">
+    <aside className="grid grid-cols-[15px_minmax(0,1fr)] items-start gap-x-3 gap-y-2 rounded-2xl bg-sunken px-4 py-3 shadow-well @min-[520px]:grid-cols-[15px_minmax(0,1fr)_auto]">
       {hasHistorySync ? (
         <ClockCounterClockwiseIcon size={15} className="mt-0.5 text-subtle" aria-hidden="true" />
       ) : (
@@ -751,7 +753,7 @@ function HistorySyncTime({ at }: { at: number }) {
 
 export function ReadOnlyNotice(props: { reason: string | null; onRetry: () => void; busy: boolean }) {
   return (
-    <aside className="flex items-start gap-3 rounded-2xl bg-sunken px-4 py-3 shadow-[0_0_0_1px_var(--border)]">
+    <aside className="flex items-start gap-3 rounded-2xl bg-sunken px-4 py-3 shadow-well">
       <LockIcon size={15} className="mt-0.5 shrink-0 text-subtle" />
       <article className="flex-1 min-w-0">
         <p className="text-sm font-medium text-fg">Open in another session</p>

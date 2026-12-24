@@ -24,7 +24,7 @@ export function Card(props: { chosen: boolean; onClick: () => void; label: strin
       onClick={props.onClick}
       className={cn(
         "group relative flex min-w-0 flex-col items-center gap-2 rounded-xl p-3 text-center transition-[background-color,box-shadow,transform] duration-150 ease-out active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50",
-        props.chosen ? "bg-accent-soft shadow-[0_0_0_1.5px_var(--accent)]" : "bg-sunken shadow-[0_0_0_1px_var(--border)] hover:bg-hover",
+        props.chosen ? "bg-accent-soft shadow-[0_0_0_1.5px_var(--accent)]" : "bg-sunken shadow-well hover:bg-hover",
         props.className,
       )}
     >
@@ -52,7 +52,7 @@ export function Tabs<T extends string>(props: { value: T; onChange: (value: T) =
     tabs[to]?.focus();
   };
   return (
-    <div role="tablist" aria-label={props.label} onKeyDown={move} className={cn("flex flex-wrap gap-1 rounded-xl bg-sunken p-1 shadow-[0_0_0_1px_var(--border)]", props.className)}>
+    <div role="tablist" aria-label={props.label} onKeyDown={move} className={cn("flex flex-wrap gap-1 rounded-xl bg-sunken p-1 shadow-well", props.className)}>
       {props.options.map((o) => (
         <button
           key={o.value}
@@ -86,7 +86,7 @@ export function Pills<T extends string | number>(props: { value: T; onChange: (v
           onClick={() => props.onChange(o.value)}
           className={cn(
             "h-8 rounded-lg px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-focus",
-            props.value === o.value ? "bg-accent-soft text-accent-text shadow-[0_0_0_1.5px_var(--accent)]" : "bg-sunken text-muted shadow-[0_0_0_1px_var(--border)] hover:bg-hover hover:text-fg",
+            props.value === o.value ? "bg-accent-soft text-accent-text shadow-[0_0_0_1.5px_var(--accent)]" : "bg-sunken text-muted shadow-well hover:bg-hover hover:text-fg",
           )}
         >
           {o.label}

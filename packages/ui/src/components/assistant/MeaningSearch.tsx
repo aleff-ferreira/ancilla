@@ -42,7 +42,7 @@ interface Draft {
 
 const BLANK: Draft = { baseUrl: "", model: "", queryPrefix: "", apiKeyEnv: "", tuning: BALANCED };
 
-const FIELD = "h-8 w-72 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus";
+const FIELD = "h-8 w-72 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well";
 
 /**
  * Notes found by what they mean. It is off until a model is named, and it is the one thing that sends the text of notes
@@ -200,7 +200,7 @@ export function MeaningSearch(props: { bump: number; changed: () => void }) {
               onChange={(e) => setDraft({ ...draft, queryPrefix: e.target.value })}
               aria-label="Text some models want in front of a question"
               placeholder="only for models that ask for it"
-              className="w-72 max-w-full rounded-lg bg-sunken px-2.5 py-1.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+              className="w-72 max-w-full rounded-lg bg-sunken px-2.5 py-1.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
             />
           </label>
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted">

@@ -44,7 +44,7 @@ export function SaveFigure({ draft, editing }: { draft: Draft; editing?: AvatarP
     });
 
   return (
-    <div className="mt-4 rounded-xl bg-sunken p-3 shadow-[0_0_0_1px_var(--border)]">
+    <div className="mt-4 rounded-xl bg-sunken p-3 shadow-well">
       <p className="text-sm font-medium text-fg">{editing ? `You are changing ${editing.name}` : "Keep this one"}</p>
       <p className="mt-0.5 text-xs text-muted">
         {editing ? "Save the changes into it, or keep this as a new avatar beside it." : "Save it under a name to find it again, change it later, or send it to someone as a file."}
@@ -63,7 +63,7 @@ export function SaveFigure({ draft, editing }: { draft: Draft; editing?: AvatarP
           value={name}
           placeholder="My figure"
           onChange={(e) => setName(e.currentTarget.value)}
-          className="h-8 min-w-0 flex-1 rounded-lg bg-raised px-3 text-sm text-fg shadow-[0_0_0_1px_var(--border)] outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus @min-[420px]:max-w-64"
+          className="h-8 min-w-0 flex-1 rounded-lg bg-raised px-3 text-sm text-fg shadow-plate outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus @min-[420px]:max-w-64"
         />
         {editing ? (
           <>

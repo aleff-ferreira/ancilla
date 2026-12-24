@@ -30,8 +30,8 @@ import {
 import { Chip, Notice } from "./parts.js";
 import { WriteCardView } from "./WriteCard.js";
 
-const INPUT = "h-8 w-full min-w-0 rounded-lg border border-line bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus";
-const SELECT = "h-7 rounded-lg border border-line bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50";
+const INPUT = "h-8 w-full min-w-0 rounded-lg border border-line bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well";
+const SELECT = "h-7 rounded-lg border border-line bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50 shadow-well";
 const LINK = "text-accent-text underline-offset-2 hover:underline";
 
 function ConnectorMark(props: { id: string; name: string }) {
@@ -312,7 +312,7 @@ export function ConnectorsPanel(props: { changed: () => void; bump: number }) {
             onChange={(e) => setSearch(e.currentTarget.value)}
             placeholder="Filter connectors..."
             aria-label="Filter connectors by name"
-            className="h-7 w-full rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus @min-[520px]:w-48"
+            className="h-7 w-full rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus @min-[520px]:w-48 shadow-well"
           />
         </div>
       ) : null}
@@ -646,7 +646,7 @@ function SshMachinesManager(props: { bump: number; changed: () => void; onAssist
         <div className="mb-3.5 space-y-2">
           <p className="text-xs font-medium text-fg">Configured remote machines ({hosts.length})</p>
           {hosts.map((h) => (
-            <div key={h.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-sunken px-3 py-2 text-xs">
+            <div key={h.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-sunken px-3 py-2 text-xs shadow-well">
               <div className="min-w-0">
                 <span className="font-medium text-fg">{h.alias}</span>{" "}
                 <span className="font-mono text-subtle">
@@ -732,7 +732,7 @@ function SshMachinesManager(props: { bump: number; changed: () => void; onAssist
       {info?.publicKey ? (
         <details className="mt-2 text-xs text-muted">
           <summary className="cursor-pointer hover:text-fg">Show public key ({info.keyPath}.pub)</summary>
-          <pre className="mt-1.5 overflow-x-auto rounded-lg border border-line bg-sunken p-2 font-mono text-[11px] text-fg">
+          <pre className="mt-1.5 overflow-x-auto rounded-lg border border-line bg-sunken p-2 font-mono text-[11px] text-fg shadow-well">
             {info.publicKey}
           </pre>
         </details>
@@ -1082,7 +1082,7 @@ export function ConnectorCardView(props: {
                 ) : null}
               </div>
               {state.deviceFlow ? (
-                <div className="rounded-lg border border-line bg-sunken px-3 py-2 text-xs text-fg">
+                <div className="rounded-lg border border-line bg-sunken px-3 py-2 text-xs text-fg shadow-well">
                   One-time code: <span className="font-mono font-semibold">{state.deviceFlow.userCode}</span>{" "}
                   <a className={LINK} href={state.deviceFlow.verificationUri} target="_blank" rel="noreferrer">
                     Open verification page ↗

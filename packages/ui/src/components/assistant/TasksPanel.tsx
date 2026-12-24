@@ -181,12 +181,12 @@ function NewTask(props: { profile: AssistantProfileView; onDone: () => void }) {
         maxLength={2000}
         onChange={(e) => setGoal(e.currentTarget.value)}
         placeholder="Ask Inkling to summarize the notes, or ask NariQ to review a function"
-        className="w-full rounded-lg bg-sunken px-2.5 py-1.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+        className="w-full rounded-lg bg-sunken px-2.5 py-1.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
       />
       <div className="flex flex-wrap items-center gap-3 text-xs text-muted">
         <label className="flex items-center gap-2">
           In
-          <select aria-label="Project" value={cwd} onChange={(e) => setCwd(e.currentTarget.value)} className="h-7 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus">
+          <select aria-label="Project" value={cwd} onChange={(e) => setCwd(e.currentTarget.value)} className="h-7 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well">
             <option value="">General</option>
             {projects.filter((p) => p.cwd).map((p) => (
               <option key={p.cwd} value={p.cwd}>
@@ -201,15 +201,15 @@ function NewTask(props: { profile: AssistantProfileView; onDone: () => void }) {
         </label>
         <label className="flex items-center gap-1.5">
           Turns
-          <input type="number" min={1} max={policy.maxTurnsPerTask} value={turns} onChange={(e) => setTurns(Number(e.currentTarget.value))} className="h-7 w-14 rounded-md bg-sunken px-2 text-right text-xs text-fg tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+          <input type="number" min={1} max={policy.maxTurnsPerTask} value={turns} onChange={(e) => setTurns(Number(e.currentTarget.value))} className="h-7 w-14 rounded-md bg-sunken px-2 text-right text-xs text-fg tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
         </label>
         <label className="flex items-center gap-1.5">
           Minutes
-          <input type="number" min={1} max={policy.maxMinutesPerTask} value={minutes} onChange={(e) => setMinutes(Number(e.currentTarget.value))} className="h-7 w-16 rounded-md bg-sunken px-2 text-right text-xs text-fg tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+          <input type="number" min={1} max={policy.maxMinutesPerTask} value={minutes} onChange={(e) => setMinutes(Number(e.currentTarget.value))} className="h-7 w-16 rounded-md bg-sunken px-2 text-right text-xs text-fg tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
         </label>
       </div>
       {steps.map((s, i) => (
-        <div key={i} className="flex flex-wrap items-center gap-2 rounded-lg bg-sunken p-2">
+        <div key={i} className="flex flex-wrap items-center gap-2 rounded-lg bg-sunken p-2 shadow-well">
           <input aria-label={`Step ${i + 1}`} value={s.title} placeholder={`Step ${i + 1}`} onChange={(e) => setSteps(steps.map((x, j) => (j === i ? { ...x, title: e.currentTarget.value } : x)))} className="h-7 min-w-40 flex-1 rounded-md bg-raised px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" />
           <select aria-label={`Check for step ${i + 1}`} value={s.check} onChange={(e) => setSteps(steps.map((x, j) => (j === i ? { ...x, check: e.currentTarget.value as StepDraft["check"] } : x)))} className="h-7 rounded-md bg-raised px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus">
             <option value="none">No check</option>
@@ -433,7 +433,7 @@ function TaskDetail(props: { id: string; now: number; changed: () => void; bump:
     <div className="space-y-3 px-4 pb-4">
       <ol className="space-y-2">
         {d.steps.map((s) => (
-          <li key={s.id} className="rounded-lg border border-line/70 bg-sunken px-3 py-2 text-xs shadow-[var(--rim-top)]">
+          <li key={s.id} className="rounded-lg border border-transparent bg-sunken px-3 py-2 text-xs shadow-well">
             <div className="flex flex-wrap items-center gap-2">
               <span className="tabular-nums text-muted">{s.ord + 1}.</span>
               <span className="min-w-0 flex-1 text-sm text-fg [overflow-wrap:anywhere]">{s.title}</span>
@@ -533,22 +533,22 @@ function Schedules(props: { schedules: AssistantScheduleView[]; changed: () => v
       </Row>
       {open ? (
         <div className="space-y-3 border-t border-line px-4 py-3">
-          <textarea aria-label="What to run" rows={2} value={goal} onChange={(e) => setGoal(e.currentTarget.value)} placeholder="Read last night's CI run and report what failed" className="w-full rounded-lg bg-sunken px-2.5 py-1.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus" />
+          <textarea aria-label="What to run" rows={2} value={goal} onChange={(e) => setGoal(e.currentTarget.value)} placeholder="Read last night's CI run and report what failed" className="w-full rounded-lg bg-sunken px-2.5 py-1.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
           <div className="flex flex-wrap items-center gap-3 text-xs text-muted">
-            <select aria-label="Project" value={cwd} onChange={(e) => setCwd(e.currentTarget.value)} className="h-7 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus">
+            <select aria-label="Project" value={cwd} onChange={(e) => setCwd(e.currentTarget.value)} className="h-7 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well">
               {projects.map((p) => (
                 <option key={p.cwd} value={p.cwd}>
                   {p.cwd}
                 </option>
               ))}
             </select>
-            <select aria-label="How often" value={kind} onChange={(e) => setKind(e.currentTarget.value as "daily" | "interval")} className="h-7 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus">
+            <select aria-label="How often" value={kind} onChange={(e) => setKind(e.currentTarget.value as "daily" | "interval")} className="h-7 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well">
               <option value="daily">Every day</option>
               <option value="interval">Every so often</option>
             </select>
-            {kind === "daily" ? <input aria-label="Time of day" type="time" value={time} onChange={(e) => setTime(e.currentTarget.value)} className="h-7 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" /> : <label className="flex items-center gap-1.5">every <input type="number" min={15} value={every} onChange={(e) => setEvery(Number(e.currentTarget.value))} className="h-7 w-16 rounded-md bg-sunken px-2 text-right text-xs text-fg tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-focus" /> minutes</label>}
+            {kind === "daily" ? <input aria-label="Time of day" type="time" value={time} onChange={(e) => setTime(e.currentTarget.value)} className="h-7 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" /> : <label className="flex items-center gap-1.5">every <input type="number" min={15} value={every} onChange={(e) => setEvery(Number(e.currentTarget.value))} className="h-7 w-16 rounded-md bg-sunken px-2 text-right text-xs text-fg tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" /> minutes</label>}
             <label className="flex items-center gap-1.5">
-              time zone <input aria-label="Time zone" list="ancilla-tz-presets" value={tz} onChange={(e) => setTz(e.currentTarget.value)} className="h-7 w-40 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+              time zone <input aria-label="Time zone" list="ancilla-tz-presets" value={tz} onChange={(e) => setTz(e.currentTarget.value)} className="h-7 w-40 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
               <datalist id="ancilla-tz-presets">
                 <option value="UTC" />
                 <option value="America/Sao_Paulo" />
@@ -561,14 +561,14 @@ function Schedules(props: { schedules: AssistantScheduleView[]; changed: () => v
             </label>
             <label className="flex items-center gap-1.5">
               if missed
-              <select aria-label="Catch up policy" value={catchUp} onChange={(e) => setCatchUp(e.currentTarget.value as "skip" | "once" | "coalesce")} className="h-7 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus">
+              <select aria-label="Catch up policy" value={catchUp} onChange={(e) => setCatchUp(e.currentTarget.value as "skip" | "once" | "coalesce")} className="h-7 rounded-md bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well">
                 <option value="coalesce">Run once on wake (24h)</option>
                 <option value="skip">Skip missed runs</option>
                 <option value="once">Always run once</option>
               </select>
             </label>
             <label className="flex items-center gap-1.5">
-              ends after <input type="number" min={1} max={365} value={runs} onChange={(e) => setRuns(Number(e.currentTarget.value))} className="h-7 w-14 rounded-md bg-sunken px-2 text-right text-xs text-fg tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-focus" /> runs
+              ends after <input type="number" min={1} max={365} value={runs} onChange={(e) => setRuns(Number(e.currentTarget.value))} className="h-7 w-14 rounded-md bg-sunken px-2 text-right text-xs text-fg tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" /> runs
             </label>
           </div>
           <Button size="sm" variant="accent" disabled={goal.trim().length < 3 || !cwd} onClick={() => void create()}>

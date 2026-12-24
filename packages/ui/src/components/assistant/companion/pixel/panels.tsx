@@ -25,7 +25,7 @@ import { currentFrame, currentFrames, deleteReason, frameLimitReason, type Edito
 
 export function Section(props: { title: string; hint?: ReactNode; children: ReactNode; className?: string }) {
   return (
-    <section className={cn("rounded-xl bg-sunken p-3 shadow-[0_0_0_1px_var(--border)]", props.className)} aria-label={props.title}>
+    <section className={cn("rounded-xl bg-sunken p-3 shadow-well", props.className)} aria-label={props.title}>
       <div className="mb-2 flex items-baseline justify-between gap-2">
         <h3 className="text-2xs font-medium tracking-wide text-subtle uppercase">{props.title}</h3>
         {props.hint ? <span className="truncate text-2xs text-subtle">{props.hint}</span> : null}
@@ -37,7 +37,7 @@ export function Section(props: { title: string; hint?: ReactNode; children: Reac
 
 /** The small selectable button the panels share: a mood tab, a swatch's neighbour, a size. */
 export const chipClass = (on: boolean, extra?: string): string =>
-  cn("h-7 rounded-md px-2 text-xs font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-focus", on ? "bg-accent-soft text-accent-text shadow-[0_0_0_1.5px_var(--accent)]" : "bg-raised text-muted shadow-[0_0_0_1px_var(--border)] hover:bg-hover hover:text-fg", extra);
+  cn("h-7 rounded-md px-2 text-xs font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-focus", on ? "bg-accent-soft text-accent-text shadow-[0_0_0_1.5px_var(--accent)]" : "bg-raised text-muted shadow-plate hover:bg-hover hover:text-fg", extra);
 
 /**
  * A native `change` event, which a colour input fires once when its picker closes, where React's onChange fires on
@@ -107,7 +107,7 @@ export function StartScreen(props: { onStart: (size: number, paletteId: string) 
               type="button"
               aria-pressed={palette === p.id}
               onClick={() => setPalette(p.id)}
-              className={cn("flex flex-col gap-2 rounded-xl p-3 text-left transition-[background-color,box-shadow] outline-none focus-visible:ring-2 focus-visible:ring-focus", palette === p.id ? "bg-accent-soft shadow-[0_0_0_1.5px_var(--accent)]" : "bg-sunken shadow-[0_0_0_1px_var(--border)] hover:bg-hover")}
+              className={cn("flex flex-col gap-2 rounded-xl p-3 text-left transition-[background-color,box-shadow] outline-none focus-visible:ring-2 focus-visible:ring-focus", palette === p.id ? "bg-accent-soft shadow-[0_0_0_1.5px_var(--accent)]" : "bg-sunken shadow-well hover:bg-hover")}
             >
               <span className="flex items-baseline justify-between">
                 <span className="text-sm font-medium text-fg">{p.name}</span>
@@ -202,7 +202,7 @@ export function PalettePanel(props: PalettePanelProps) {
       </div>
       {full ? <p className="mt-1.5 text-2xs text-subtle">The palette is full at {MAX_PALETTE} colours.</p> : null}
       <div className="mt-2.5 flex flex-wrap items-center gap-2">
-        <select aria-label="Starter palette" value={starter} onChange={(e) => setStarter(e.currentTarget.value)} className="h-7 min-w-0 flex-1 rounded-md bg-raised px-2 text-xs text-fg shadow-[0_0_0_1px_var(--border)] outline-none focus-visible:ring-2 focus-visible:ring-focus">
+        <select aria-label="Starter palette" value={starter} onChange={(e) => setStarter(e.currentTarget.value)} className="h-7 min-w-0 flex-1 rounded-md bg-raised px-2 text-xs text-fg shadow-plate outline-none focus-visible:ring-2 focus-visible:ring-focus">
           {PALETTES.map((p) => (
             <option key={p.id} value={p.id}>
               {p.name} ({p.colours.length})
@@ -261,7 +261,7 @@ export function FramesPanel(props: FramesPanelProps) {
         })}
       </div>
       {!shown.own ? (
-        <div className="mt-2 rounded-lg bg-raised p-2 text-xs text-muted shadow-[0_0_0_1px_var(--border)]">
+        <div className="mt-2 rounded-lg bg-raised p-2 text-xs text-muted shadow-plate">
           <p>
             <span className="font-medium text-fg">{PIXEL_MOOD_LABELS[mood]}</span> wears the resting frames and moves in its own way. Draw on it, or copy them here, to give it frames of its own.
           </p>
@@ -327,7 +327,7 @@ export function FramesPanel(props: FramesPanelProps) {
       {shown.own && mood !== "idle" ? (
         <div className="mt-2.5">
           {confirmDrop ? (
-            <div className="rounded-lg bg-raised p-2 text-xs text-fg shadow-[0_0_0_1px_var(--border)]">
+            <div className="rounded-lg bg-raised p-2 text-xs text-fg shadow-plate">
               <p>
                 Drop the {n} frame{n === 1 ? "" : "s"} {PIXEL_MOOD_LABELS[mood]} has and wear the resting ones again? Undo brings them back.
               </p>
@@ -392,7 +392,7 @@ export function SizePanel(props: { data: PixelData; onResize: (size: number) => 
   return (
     <Section title="Canvas" hint={`${props.data.w} by ${props.data.h}`}>
       <div className="flex flex-wrap items-center gap-2">
-        <select aria-label="New size" value={size} onChange={(e) => setSize(Number(e.currentTarget.value))} className="h-7 rounded-md bg-raised px-2 text-xs text-fg shadow-[0_0_0_1px_var(--border)] outline-none focus-visible:ring-2 focus-visible:ring-focus">
+        <select aria-label="New size" value={size} onChange={(e) => setSize(Number(e.currentTarget.value))} className="h-7 rounded-md bg-raised px-2 text-xs text-fg shadow-plate outline-none focus-visible:ring-2 focus-visible:ring-focus">
           {PIXEL_SIZES.map((s) => (
             <option key={s} value={s}>
               {s} by {s}
@@ -474,7 +474,7 @@ export function ImportPanel(props: ImportPanelProps) {
       />
       <p className="mt-1.5 text-2xs text-subtle">It becomes this frame, in as few colours as you choose. Undo puts the frame back.</p>
       {pending ? (
-        <div className="mt-2.5 space-y-2.5 rounded-lg bg-raised p-2.5 shadow-[0_0_0_1px_var(--border)]">
+        <div className="mt-2.5 space-y-2.5 rounded-lg bg-raised p-2.5 shadow-plate">
           <div className="flex items-center gap-3">
             <div className="flex size-14 shrink-0 items-center justify-center overflow-hidden rounded-md" style={{ background: CLEAR_SWATCH }}>
               <RgbaThumb rgba={pending.rgba} w={pending.w} h={pending.h} size={56} />
@@ -487,7 +487,7 @@ export function ImportPanel(props: ImportPanelProps) {
             <label htmlFor={coloursId} className="text-xs text-fg">
               Colours
             </label>
-            <input id={coloursId} type="number" min={2} max={MAX_PALETTE} value={colours} onChange={(e) => setColours(Math.max(2, Math.min(MAX_PALETTE, Number(e.currentTarget.value) || 2)))} className="h-7 w-16 rounded-md bg-sunken px-2 text-xs text-fg shadow-[0_0_0_1px_var(--border)] outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+            <input id={coloursId} type="number" min={2} max={MAX_PALETTE} value={colours} onChange={(e) => setColours(Math.max(2, Math.min(MAX_PALETTE, Number(e.currentTarget.value) || 2)))} className="h-7 w-16 rounded-md bg-sunken px-2 text-xs text-fg shadow-well outline-none focus-visible:ring-2 focus-visible:ring-focus" />
           </div>
           <div className="flex flex-wrap gap-1.5" role="group" aria-label="How it fits">
             <button type="button" aria-pressed={fit} onClick={() => setFit(true)} className={chipClass(fit, "h-6 px-2 text-2xs")}>

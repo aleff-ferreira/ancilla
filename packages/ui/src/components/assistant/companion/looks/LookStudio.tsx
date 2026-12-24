@@ -67,7 +67,7 @@ export function ColourControls(props: { draft: Draft; onChange: AvatarChange }) 
               type="button"
               aria-pressed={!customCompanionLight}
               onClick={() => onChange({ avatar: { hue: companion.hue, glow: companion.glow } })}
-              className={cn("h-7 rounded-full px-3 text-xs font-medium transition-colors", !customCompanionLight ? "bg-accent-soft text-accent-text shadow-[0_0_0_1.5px_var(--accent)]" : "bg-sunken text-muted shadow-[0_0_0_1px_var(--border)] hover:bg-hover hover:text-fg")}
+              className={cn("h-7 rounded-full px-3 text-xs font-medium transition-colors", !customCompanionLight ? "bg-accent-soft text-accent-text shadow-[0_0_0_1.5px_var(--accent)]" : "bg-sunken text-muted shadow-well hover:bg-hover hover:text-fg")}
             >
               Signature
             </button>
@@ -95,7 +95,7 @@ export function ColourControls(props: { draft: Draft; onChange: AvatarChange }) 
                 type="button"
                 aria-pressed={figure.accent === null}
                 onClick={() => setFigure({ accent: null })}
-                className={cn("h-7 rounded-full px-3 text-xs font-medium transition-colors", figure.accent === null ? "bg-accent-soft text-accent-text shadow-[0_0_0_1.5px_var(--accent)]" : "bg-sunken text-muted shadow-[0_0_0_1px_var(--border)] hover:bg-hover hover:text-fg")}
+                className={cn("h-7 rounded-full px-3 text-xs font-medium transition-colors", figure.accent === null ? "bg-accent-soft text-accent-text shadow-[0_0_0_1.5px_var(--accent)]" : "bg-sunken text-muted shadow-well hover:bg-hover hover:text-fg")}
               >
                 Auto
               </button>
@@ -229,7 +229,7 @@ function StartBuilding(props: { draft: Draft; onChange: AvatarChange }) {
   const kind = lookOf(draft.avatar).kind;
   const worn = kind === "pack" ? "something you drew or brought" : kind === "companion" ? "a studio companion" : "a form of light";
   return (
-    <div className="rounded-xl bg-sunken p-4 shadow-[0_0_0_1px_var(--border)]">
+    <div className="rounded-xl bg-sunken p-4 shadow-well">
       <p className="text-sm font-medium text-fg">Build a figure from parts</p>
       <p className="mt-1 text-xs text-muted text-pretty">It is wearing {worn} now. Start from a plain figure to edit individual parts.</p>
       <div className="mt-3 flex flex-wrap gap-2">

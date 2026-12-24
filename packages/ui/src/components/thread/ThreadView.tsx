@@ -8,7 +8,7 @@ function StopTurnHeaderButton({ sessionId }: { sessionId: string }) {
 
 function GitBranchHeaderChip({ branch }: { branch: string | null }) {
   if (!branch) return null;
-  return ( <span className="hidden min-w-0 max-w-[160px] shrink items-center gap-1.5 rounded-md border border-line/75 bg-sunken/80 px-2 py-0.5 text-xs text-subtle shadow-[var(--rim-top)] @min-[820px]:flex">
+  return ( <span className="hidden min-w-0 max-w-[160px] shrink items-center gap-1.5 rounded-md border border-transparent bg-sunken/80 px-2 py-0.5 text-xs text-subtle shadow-tag @min-[820px]:flex">
       <GitBranchIcon size={11} className="shrink-0 text-brand-text/80" /><span className="truncate font-mono text-[11px]">{branch}</span>
     </span>
   );
@@ -27,6 +27,7 @@ import { taskPlanItems, taskPlanView } from "../../model/taskPlan.js";
 import { agentFeedRecovered, agentNumbers, markAgentFeed, type AgentFeedMark } from "../../model/agents.js";
 import { runLive, crewBusy, crewTurnKey, crewView, type CrewVM } from "../../model/crew.js";
 import type { ThreadState } from "../../model/store.js";
+import type { ThreadFold } from "../../model/fold.js";
 import type { SessionSummary } from "../../types.js";
 import { SidebarToggle, TrafficLightSpacer } from "../chrome.js";
 import { Composer, ComposerFooter } from "../composer/Composer.js";
@@ -36,7 +37,8 @@ import { GoalPanel } from "./GoalPanel.js";
 import { ThreadMoveSubmenu, revealLabel } from "../sidebar/Sidebar.js";
 import { NeedsYouChip, CrewStatus, CrewToggle, focusRequestPanel, headerRun, staleAge, useLanded } from "../crew/HeaderChips.js";
 import { CrewDockCard, primaryRun } from "../crew/CrewCard.js";
-import { ThreadPresence } from "../assistant/companion/ThreadPresence.js";
+import { ThreadPresence, lastOutcome } from "../assistant/companion/ThreadPresence.js";
+import { SubstrateField, exciteSubstrate } from "../../rendering/index.js";
 import { planPlace } from "../../model/runCard.js";
 import { CrewPanel } from "../crew/CrewPanel.js";
 import { Menu, MenuContent, MenuItem, MenuLabel, MenuOption, MenuRadioGroup, MenuSeparator, MenuTrigger, Tip } from "../ui/overlays.js";
@@ -153,7 +155,9 @@ export function ThreadView(props: { sessionId: string }) {
   return ( <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
       <ThreadHeader session={session} thread={thread} running={running} busy={busy} crew={crew} crewStale={crewStale} />
       <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
-        <div className="@container cyber-grid-canvas flex min-w-0 flex-1 flex-col">
+        <div className="@container cyber-grid-canvas flex min-w-0 flex-1 flex-col" data-column="">
+          <SubstrateField column={728} />
+          <TurnSignal key={props.sessionId} running={running} fold={fold} />
           {thread ? <Transcript sessionId={props.sessionId} thread={thread} /> : <div className="min-h-0 flex-1" />}
           <Dock session={session} thread={thread} running={running} crew={crew} crewStale={crewStale} />
         </div>
@@ -163,6 +167,21 @@ export function ThreadView(props: { sessionId: string }) {
       </div>
     </div>
   );
+}
+
+/** A turn that ends sends word through the lattice from the dock, in the colour of how it ended. */
+function TurnSignal({ running, fold }: { running: boolean; fold: ThreadFold | null }) {
+  const was = useRef(running);
+  useEffect(() => {
+    const ended = was.current && !running;
+    was.current = running;
+    if (!ended) return;
+    const outcome = lastOutcome(fold);
+    const box = document.querySelector(".composer-surface")?.getBoundingClientRect();
+    if (!box || (outcome !== "completed" && outcome !== "failed")) return;
+    exciteSubstrate({ x: box.left + 24, y: box.top, tone: outcome === "completed" ? "ok" : "danger", energy: outcome === "completed" ? 0.9 : 0.6 });
+  }, [running, fold]);
+  return null;
 }
 
 function TitleField(props: { initial: string; onDone: (value: string | null) => void }) {
@@ -205,7 +224,7 @@ function TitleField(props: { initial: string; onDone: (value: string | null) => 
       onChange={(e) => setVal(e.currentTarget.value)}
       onKeyDown={handleKey}
       onBlur={() => finish(val.trim() || null)}
-      className="h-6 rounded bg-sunken px-1.5 font-medium text-xs text-fg outline-none focus-visible:ring-1 focus-visible:ring-focus"
+      className="h-6 rounded bg-sunken px-1.5 font-medium text-xs text-fg outline-none focus-visible:ring-1 focus-visible:ring-focus shadow-well"
     />
   );
 }

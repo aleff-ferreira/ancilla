@@ -1,4 +1,5 @@
 import { FormEvent, useMemo, useRef, useState } from "react";
+import { SubstrateField } from "../../rendering/index.js";
 import { useApp, useController, useNow } from "../../app/context.js";
 import { relativeTime, shortenPath } from "../../model/format.js";
 import { bindingRow, planView } from "../../model/plan.js";
@@ -264,6 +265,7 @@ export function NewThread(props: { cwd: string | null }) {
     <div className="@container flex-1 flex flex-col h-full min-w-0">
       <TopBar />
       <div className="cyber-grid-canvas min-h-0 flex-1 overflow-y-auto">
+        <SubstrateField />
         <main className="mx-auto flex min-h-full w-full max-w-[760px] flex-col justify-center px-4 pt-6 pb-[10vh] @min-[520px]:px-6 @min-[520px]:pt-8">
           <SystemTelemetryStrip providerId={providerId} accountId={accountId} />
           <h1 className={HERO_TITLE_STYLE}>
@@ -428,7 +430,7 @@ export function Onboarding() {
 
   if (hostEnv.platform === "linux") {
     return (
-      <div className="flex h-full items-start justify-center overflow-y-auto bg-bg px-4 py-8 @min-[520px]:px-6 @min-[520px]:py-10">
+      <div className="flex h-full items-start justify-center overflow-y-auto ancilla-atmosphere px-4 py-8 @min-[520px]:px-6 @min-[520px]:py-10">
         <main className="my-auto w-full max-w-[560px]">
           <Logo size={40} />
           <h1 className={cn(HERO_TITLE_STYLE, "mt-7")}>Set up Ancilla</h1>
@@ -497,7 +499,7 @@ export function Onboarding() {
   });
 
   return (
-    <div className="flex h-full items-start justify-center overflow-y-auto bg-bg px-4 py-8 @min-[520px]:px-6 @min-[520px]:py-10">
+    <div className="flex h-full items-start justify-center overflow-y-auto ancilla-atmosphere px-4 py-8 @min-[520px]:px-6 @min-[520px]:py-10">
       <main className="my-auto w-full max-w-[560px]">
         <Logo size={40} />
         <h1 className={cn(HERO_TITLE_STYLE, "mt-7")}>Set up Ancilla</h1>
@@ -527,7 +529,7 @@ export function Onboarding() {
                 <p className="text-sm font-medium text-fg">{step.heading}</p>
                 <p className="mt-1 text-sm break-words text-muted">{step.notes}</p>
                 {step.execScript && (
-                  <div className="mt-2.5 flex items-center gap-2 rounded-lg bg-sunken py-1 pr-1 pl-3 font-mono text-xs text-fg shadow-[0_0_0_1px_var(--border)]">
+                  <div className="mt-2.5 flex items-center gap-2 rounded-lg bg-sunken py-1 pr-1 pl-3 font-mono text-xs text-fg shadow-well">
                     <span className="flex-1 min-w-0 break-all">{step.execScript}</span>
                     <CopyButton text={step.execScript} label="Copy command" />
                   </div>
@@ -551,7 +553,7 @@ export function Onboarding() {
 
 export function BootScreen() {
   return (
-    <main className="grid h-screen place-items-center bg-bg">
+    <main className="ancilla-atmosphere grid h-screen place-items-center">
       <div className="flex flex-col items-center gap-4">
         <Logo size={38} />
         <p className="inline-flex items-center gap-2 text-sm text-subtle">
@@ -567,7 +569,7 @@ export function BootError() {
   const errorMsg = useApp((s) => s.bootError);
 
   return (
-    <main className="grid min-h-screen place-items-center bg-bg px-6">
+    <main className="ancilla-atmosphere grid min-h-screen place-items-center px-6">
       <section className="w-full max-w-[480px]">
         <Logo size={38} />
         <h1 className={cn(HERO_TITLE_STYLE, "mt-6 text-3xl")}>Ancilla could not reach its server</h1>

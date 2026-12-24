@@ -1,8 +1,9 @@
-import type { JSX, ReactNode } from "react";
+import { useRef, type JSX, type ReactNode } from "react";
 import { CheckIcon, InfoIcon, WarningCircleIcon, XIcon } from "./icons.js";
 import { AnimatePresence, motion, useReducedMotion, type Transition } from "motion/react";
 import { useApp, useController } from "../../app/context.js";
 import type { Toast } from "../../model/store.js";
+import { useNotice } from "../assistant/companion/useNotice.js";
 import { cn } from "./primitives.js";
 
 const TOAST_SPRING_PHYSICS: Transition = { type: "spring", stiffness: 440, damping: 32, mass: 0.7 };
@@ -14,17 +15,17 @@ const FADED_OUT = Object.freeze({ opacity: 0 });
 
 const TOAST_CONTAINER_CLASS = "pointer-events-none fixed right-4 bottom-4 z-[var(--z-toast)] flex w-[min(380px,calc(100vw-32px))] flex-col gap-2";
 const TOAST_WRAPPER_CLASS = "pointer-events-auto relative";
-const DISMISS_BUTTON_CLASS = "inline-flex size-7 shrink-0 items-center justify-center rounded-full text-subtle transition-[background-color,color,transform] duration-150 ease-[var(--ease-out)] hover:bg-hover hover:text-fg active:scale-[0.94]";
-const ACTION_BUTTON_CLASS = "mt-2 inline-flex h-7 items-center rounded-full bg-active px-3 text-xs font-medium text-fg shadow-[inset_0_0_0_1px_var(--border)] transition-[background-color,transform] duration-150 ease-[var(--ease-out)] hover:bg-hover active:scale-[0.97]";
+const DISMISS_BUTTON_CLASS = "key key-ghost inline-flex size-7 shrink-0 items-center justify-center rounded-full";
+const ACTION_BUTTON_CLASS = "key key-secondary mt-2 inline-flex h-7 items-center rounded-full px-3 text-xs font-medium";
 
 function resolveToneTheme(tone: Toast["tone"]): { glyph: ReactNode; badgeClasses: string } {
   switch (tone) {
     case "error":
-      return { glyph: <WarningCircleIcon size={14} />, badgeClasses: "bg-danger-soft text-danger-text shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--danger)_28%,transparent)]" };
+      return { glyph: <WarningCircleIcon size={14} />, badgeClasses: "lamp lamp-danger" };
     case "success":
-      return { glyph: <CheckIcon size={14} />, badgeClasses: "bg-ok-soft text-ok-text shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--ok)_28%,transparent)]" };
+      return { glyph: <CheckIcon size={14} />, badgeClasses: "lamp lamp-ok" };
     default:
-      return { glyph: <InfoIcon size={14} />, badgeClasses: "bg-active text-muted shadow-[inset_0_0_0_1px_var(--border)]" };
+      return { glyph: <InfoIcon size={14} />, badgeClasses: "lamp" };
   }
 }
 
@@ -37,6 +38,8 @@ interface ToastNotificationCardProps {
 function ToastNotificationCard({ toast, reducedMotion, onDismiss }: ToastNotificationCardProps): JSX.Element {
   const { glyph, badgeClasses } = resolveToneTheme(toast.tone);
   const isAlertRole = toast.tone === "error";
+  const card = useRef<HTMLDivElement>(null);
+  useNotice(card);
 
   const spawnPose = reducedMotion ? FADED_OUT : { opacity: 0, y: 18, scale: 0.97 };
   const visiblePose = reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 };
@@ -71,7 +74,7 @@ function ToastNotificationCard({ toast, reducedMotion, onDismiss }: ToastNotific
       onDragEnd={onDragRelease}
       className={TOAST_WRAPPER_CLASS}
     >
-      <div role={isAlertRole ? "alert" : "status"} className="ancilla-surface-glass flex items-start gap-3 rounded-2xl p-3 shadow-pop">
+      <div ref={card} role={isAlertRole ? "alert" : "status"} data-tone={toast.tone} className="notice-card ancilla-surface-glass lit-edge flex items-start gap-3 rounded-2xl p-3 shadow-pop">
         <span className={cn("mt-px inline-flex size-7 shrink-0 items-center justify-center rounded-full", badgeClasses)}>
           {glyph}
         </span>
