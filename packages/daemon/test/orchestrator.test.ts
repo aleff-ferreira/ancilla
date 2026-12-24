@@ -5950,9 +5950,15 @@ describe("M2 F3 & F4: Accurate Vision Slot Concurrency & Subset Co-Host Packing"
 
   it("F9: executes intra-wave DAGs (dependsOnDispatchIndices), hydrates dependsOnArtifacts & vision serialization, and cascade-cancels on upstream failure", async () => {
     const catalog = buildWorkstationCatalog();
-    // 1. parseWaveDecision validates strictly backward dependsOnDispatchIndices without changing ORCHESTRATOR_WAVE_JSON_SCHEMA required keys
-    const schemaItems = (ORCHESTRATOR_WAVE_JSON_SCHEMA.properties.dispatches.items as unknown as { required: readonly string[] }).required;
-    assert.equal(schemaItems.includes("dependsOnDispatchIndices"), false, "strict OpenAI schema required keys must remain unchanged");
+    // 1. parseWaveDecision validates strictly backward dependsOnDispatchIndices and ORCHESTRATOR_WAVE_JSON_SCHEMA includes it under strict: true
+    const schemaItemObj = ORCHESTRATOR_WAVE_JSON_SCHEMA.properties.dispatches.items as unknown as {
+      additionalProperties: boolean;
+      required: readonly string[];
+      properties: Record<string, unknown>;
+    };
+    assert.equal(schemaItemObj.additionalProperties, false);
+    assert.equal(schemaItemObj.required.includes("dependsOnDispatchIndices"), true, "strict OpenAI schema must include dependsOnDispatchIndices in required[]");
+    assert.equal(schemaItemObj.required.length, Object.keys(schemaItemObj.properties).length, "strict OpenAI schema must list every property in required[]");
 
     const parsed = parseWaveDecision(
       JSON.stringify({

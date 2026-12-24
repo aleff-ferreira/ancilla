@@ -17,6 +17,7 @@ import {
   type OrchestratorChangeEvent,
   type OrchestratorConfig,
   type OrchestratorRunView,
+  type PlannedDispatch,
 } from "@ancilla/daemon";
 import { GIT_TXN_FLAGS, NodeWorkspaceTxnManager } from "../src/orchestrator/workspaceTxn.js";
 
@@ -101,6 +102,8 @@ async function run(params: {
   threadContext?: string;
   config?: Partial<OrchestratorConfig>;
   writer?: string;
+  /** The waves as the Lead plans them, one after the other; then it asks for the answer. */
+  plans?: Array<Partial<PlannedDispatch>[]>;
   stopAfterFirstWave?: boolean;
   resumeFromView?: OrchestratorRunView;
   onUpdate?: (view: OrchestratorRunView) => void;
@@ -161,6 +164,12 @@ async function run(params: {
       txnManager,
       callOrchestrator: async (req) => {
         leadCalls.push(req.kind);
+        if (params.plans && req.kind !== "synthesize") {
+          const dispatches = (params.plans.shift() ?? []).map((d) => ({
+            taskTitle: "Work", instructions: "Do it.", mode: "read-only", dependsOnArtifacts: [], verifyArtifactId: null, expectedOutput: "Findings", ...d,
+          }));
+          return { text: JSON.stringify({ thought: "Plan.", action: dispatches.length ? "dispatch" : "synthesize", waveGoal: "Work", dispatches }), usage: null };
+        }
         return { text: params.writer ?? "Written by the Lead.", usage: null };
       },
       runExecutor: async (req) => {
@@ -332,6 +341,112 @@ describe("Orchestrator runs in a project", () => {
     assert.equal(read(repo, "src/add.mjs"), FIXED);
     assert.equal(read(repo, "test/add.test.mjs"), TEST);
     assert.ok(view.blackboard.some((a) => a.content.includes("Changes to existing tests were not applied to the project: test/add.test.mjs")));
+  });
+
+  it("keeps agents in their copies when the request or the Lead names the project by its path", async () => {
+    // Does what it is told, where it is told to, and says where it did it.
+    const obedient: Agent = (_root, req) => {
+      const named = /Fix add in (\S+?)\/src\/add\.mjs/.exec(req.prompt)?.[1];
+      if (!named) return "Looked around.";
+      writeFileSync(join(named, "src/add.mjs"), FIXED);
+      return `Fixed ${named}/src/add.mjs`;
+    };
+    const agents = { small: obedient, strong: obedient, third: obedient };
+    for (const planned of [false, true]) {
+      const repo = project();
+      const order = `Fix add in ${repo}/src/add.mjs`;
+      const { view, answer } = await run({
+        repo,
+        agents,
+        ...(planned
+          ? {
+              plans: [[{ agentKey: "strong", mode: "workspace-write", instructions: order }]],
+              config: { executionRegime: "coordinated-team", verificationPolicy: "off", maxWaves: 1 },
+            }
+          : { prompt: order }),
+      });
+      assert.equal(read(repo, "src/add.mjs"), FIXED);
+      assert.equal(view.blackboard.some((a) => a.hostEscapeDetected), false, "nobody has left a copy");
+      const reports = view.blackboard.filter((a) => a.content.startsWith("Fixed "));
+      assert.ok(reports.length > 0 && reports.every((a) => a.content.startsWith(`Fixed ${repo}/src/add.mjs`)), "and their reports name the project");
+      if (!planned) assert.ok(answer.includes(`Fixed ${repo}/src/add.mjs`), answer);
+    }
+  });
+
+  it("still points an agent to a file that git ignores, which only the project has", async () => {
+    const repo = project({ ".gitignore": "data/\n" });
+    mkdirSync(join(repo, "data"));
+    writeFileSync(join(repo, "data/cases.csv"), "1,2,3\n");
+    const seen: string[] = [];
+    const look: Agent = (root, req) => {
+      const [, cases, source, created] = /cases (\S+), source (\S+), new file (\S+)\./.exec(req.prompt)!;
+      seen.push(readFileSync(cases!, "utf8"));
+      assert.equal(source, `${root}/src/add.mjs`);
+      assert.equal(created, `${root}/data/new.csv`);
+      return "Looked.";
+    };
+    await run({
+      repo,
+      prompt: `Look at them: cases ${repo}/data/cases.csv, source ${repo}/src/add.mjs, new file ${repo}/data/new.csv.`,
+      agents: { small: look, strong: look, third: look },
+    });
+    assert.ok(seen.length >= 3 && seen.every((text) => text === "1,2,3\n"));
+  });
+
+  it("lets a check run what it checks, and leaves nothing of it in the project", async () => {
+    const repo = project();
+    const checked: Array<{ mode: string; own: boolean; code: string }> = [];
+    const agent: Agent = (root, req) => {
+      if (!req.prompt.includes("BLINDED ADVERSARIAL VERIFICATION TARGET")) {
+        writeFileSync(join(root, "src/add.mjs"), FIXED);
+        return "## Key Findings\n- add in src/add.mjs adds now.";
+      }
+      checked.push({ mode: req.mode, own: Boolean(req.worktreePath), code: read(root, "src/add.mjs") });
+      writeFileSync(join(root, "src/add.mjs"), "broken to see whether a test notices");
+      writeFileSync(join(root, "try.mjs"), "console.log(1);");
+      return "Verdict: verified";
+    };
+    const { view } = await run({
+      repo,
+      plans: [[{ agentKey: "strong", mode: "workspace-write" }]],
+      config: { executionRegime: "coordinated-team", verificationPolicy: "strict", executors: TEAM.slice(0, 2), maxWaves: 3 },
+      agents: { strong: agent, small: agent },
+    });
+    const check = view.blackboard.find((a) => a.verdict === "verified");
+    assert.ok(checked.some((c) => c.mode === "workspace-write" && c.own && c.code === FIXED), JSON.stringify(checked));
+    assert.deepEqual(check?.filesModified, []);
+    assert.match(check?.content ?? "", /The project does not have these changes: src.add\.mjs/, "and whoever reads the check knows");
+    assert.equal(read(repo, "src/add.mjs"), FIXED);
+    assert.equal(existsSync(join(repo, "try.mjs")), false);
+  });
+
+  it("lets a check that was planned behind a change see the change", async () => {
+    const planned = (): Array<Partial<PlannedDispatch>[]> => [
+      [
+        { agentKey: "strong", taskTitle: "Fix add", mode: "workspace-write" },
+        { agentKey: "small", taskTitle: "Try the fixed code", dependsOnDispatchIndices: [0] },
+        { agentKey: "third", taskTitle: "Sum up the check", dependsOnDispatchIndices: [1] },
+      ],
+    ];
+    const config = { executionRegime: "coordinated-team", verificationPolicy: "off", maxWaves: 1 } as const;
+    const seen: string[] = [];
+    const look: Agent = (root) => {
+      seen.push(read(root, "src/add.mjs"));
+      return "Tried it.";
+    };
+    const repo = project();
+    const done = await run({ repo, plans: planned(), config, agents: { strong: edit("src/add.mjs", FIXED), small: look, third: look } });
+    assert.deepEqual(seen, [FIXED, FIXED]);
+    assert.deepEqual(done.view.waves.map((w) => w.dispatches.map((d) => d.agentKey)), [["strong"], ["small", "third"]]);
+    const [check, summary] = done.view.waves[1]!.dispatches;
+    assert.deepEqual(check!.dependsOnArtifacts, ["A1"], "it reads the report on the change");
+    assert.deepEqual(summary!.dependsOnDispatchIds, [check!.dispatchId], "and is still followed by its own successor");
+    assert.equal(done.leadCalls.filter((kind) => kind !== "synthesize").length, 1, "the plan was made once");
+
+    // Nothing to check when the change failed.
+    seen.length = 0;
+    const failed = await run({ repo: project(), plans: planned(), config, agents: { strong: refuse, small: look, third: look } });
+    assert.equal(failed.requests.some((req) => req.taskTitle === "Try the fixed code"), false);
   });
 
   it("does not hold a test that failed before the run against anyone", async () => {

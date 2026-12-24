@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   buildBlackboardArtifact,
+  buildClaimJudgePrompt,
   buildConvergencePrompt,
   buildExecutorTaskPrompt,
   compileTeamBlueprint,
@@ -10,6 +11,7 @@ import {
   makeModelRefKey,
   normalizeOrchestratorConfig,
   parseClaimJudgment,
+  pathsOfCopy,
   poolBlackboardClaims,
   runOrchestratorEngine,
   sameResult,
@@ -19,6 +21,7 @@ import {
   type OrchestratorConfig,
   type OrchestratorControlRequest,
   type OrchestratorEngineDeps,
+  type OrchestratorMissionItem,
   type OrchestratorWaveRecord,
 } from "../src/index.js";
 
@@ -83,7 +86,7 @@ function artifact(
   id: string,
   executorIndex: number,
   rawText: string,
-  extra: { wave?: number; verifies?: string } = {},
+  extra: { wave?: number; verifies?: string; changed?: string[] } = {},
 ): OrchestratorArtifact {
   return buildBlackboardArtifact({
     artifactId: id,
@@ -94,6 +97,7 @@ function artifact(
     taskTitle: "Analyze",
     rawText,
     verifyArtifactId: extra.verifies ?? null,
+    extraFilesModified: extra.changed ?? [],
     createdAt: "2026-12-22T00:00:00.000Z",
   });
 }
@@ -124,6 +128,7 @@ async function run(params: {
   config?: Partial<OrchestratorConfig>;
   certainty?: (agentKey: string) => ExecutorRunResult["certainty"];
   lead?: (prompt: string, call: number) => string;
+  missionChecklist?: OrchestratorMissionItem[];
   hasWorkspace?: boolean;
   runProgram?: OrchestratorEngineDeps["runProgram"];
 }) {
@@ -171,7 +176,13 @@ async function run(params: {
               }))
             : [];
         return {
-          text: JSON.stringify({ thought: "Plan.", action: planCalls === 1 ? "dispatch" : "synthesize", waveGoal: "Work", dispatches }),
+          text: JSON.stringify({
+            thought: "Plan.",
+            action: planCalls === 1 ? "dispatch" : "synthesize",
+            waveGoal: "Work",
+            dispatches,
+            ...(params.missionChecklist ? { missionChecklist: params.missionChecklist } : {}),
+          }),
           usage,
         };
       },
@@ -280,6 +291,41 @@ describe("Orchestrator collective reasoning", () => {
     assert.equal(status([safe, unsafe, arbiter, verdict("V4", 0, "A4")], sawBoth), "resolved");
   });
 
+  it("speaks of the project in terms of an agent's copy, and back", () => {
+    const { into, outOf } = pathsOfCopy(["/home/me/shop"], "/tmp/anc/d1");
+    assert.equal(into("Fix /home/me/shop/src/a.ts in /home/me/shop."), "Fix /tmp/anc/d1/src/a.ts in /tmp/anc/d1.");
+    assert.equal(into("See file:///home/me/shop/a.ts"), "See file:///tmp/anc/d1/a.ts");
+    for (const other of ["/home/me/shop-old/a.ts", "/home/me/shop.bak/a.ts", "/mnt/home/me/shop/a.ts", "/home/me/shopping"]) {
+      assert.equal(into(`Leave ${other} alone.`), `Leave ${other} alone.`);
+    }
+    assert.equal(outOf("Fixed /tmp/anc/d1/src/a.ts:12"), "Fixed /home/me/shop/src/a.ts:12");
+
+    const windows = pathsOfCopy(["C:\\Users\\me\\shop"], "D:\\tmp\\d1");
+    assert.equal(windows.into("Fix c:\\users\\me\\shop\\a.ts and C:/Users/me/shop/b.ts"), "Fix D:\\tmp\\d1\\a.ts and D:/tmp/d1/b.ts");
+    const report = JSON.stringify({ verdict: "verified", evidenceSource: "D:\\tmp\\d1\\src\\a.ts" });
+    assert.deepEqual(JSON.parse(windows.outOf(report)), { verdict: "verified", evidenceSource: "C:\\Users\\me\\shop\\src\\a.ts" });
+  });
+
+  it("does not take before and after a change for a contradiction", () => {
+    const { blueprint } = team();
+    const conflict = (before: string, after: string, ...changes: OrchestratorArtifact[]) =>
+      poolBlackboardClaims({
+        blackboard: [artifact("A1", 0, finding(before)), ...changes, artifact("A9", 1, finding(after), { wave: 3 })],
+        blueprint,
+        judgment: { judged: ["A1:C1", "A9:C1"], same: [], conflicts: [["A1:C1", "A9:C1"]] },
+      }).faultLines.some((f) => f.severity === "high" && f.status === "open");
+    const changed = (file: string, wave = 2) => artifact("A5", 2, finding("Rewrote it."), { wave, changed: [file] });
+    const broken = "Writes in src/store.ts take no lock.";
+    const fixed = "Writes in src/store.ts take the lock.";
+
+    assert.equal(conflict(broken, fixed), true, "nothing has changed: they disagree");
+    assert.equal(conflict(broken, fixed, changed("src/store.ts")), false, "it was repaired in between");
+    assert.equal(conflict("Every call of `store` fails.", "No call of `store` fails.", changed("src/store.ts")), false, "named without its ending");
+    assert.equal(conflict("The project has no fixes.", "All fixes are in place.", changed("src/store.ts")), false, "about the project as a whole");
+    assert.equal(conflict(broken, fixed, changed("src/log.ts")), true, "another file was changed");
+    assert.equal(conflict(broken, fixed, changed("src/store.ts", 3)), true, "a change beside the later finding is not in it yet");
+  });
+
   it("asks the answer only for single-source findings that were checked", () => {
     const { blueprint } = team();
     const claims = [
@@ -302,6 +348,204 @@ describe("Orchestrator collective reasoning", () => {
     const report = check(onlyFirst, [...arts, audit]);
     assert.equal(report.passed, false, "a checked finding may not be dropped");
     assert.equal(report.unsharedEvidenceRecall, 0);
+  });
+
+  it("keeps a finished answer when all that is open is a criterion", async () => {
+    // The two sides stay in conflict and the answer says so; nobody has confirmed the criterion.
+    const answer = "## Answer\nWhether the session store is thread-safe under concurrent writes is disputed; guard it with a lock.";
+    const { outcome, synthesisPrompts } = await run({
+      prompt: "Is the session store safe to share?",
+      config: { ...TEAM_DAG, verificationPolicy: "off" },
+      reply: (agent) =>
+        finding(
+          agent === "exec_1"
+            ? "The session store is thread-safe under concurrent writes."
+            : agent === "exec_2"
+              ? "The session store is not thread-safe under concurrent writes."
+              : "Log rotation runs daily.",
+        ),
+      missionChecklist: [
+        { id: "M1", label: "Locking", checkableCriterion: "Every write path takes the lock", kind: "constraint", status: "pending" },
+      ],
+      lead: () => answer,
+    });
+
+    assert.equal(outcome.view.synthesisCoherence?.unresolvedFaultLinesCount, 1, "the conflict is open");
+    assert.ok(outcome.synthesis?.startsWith(answer), outcome.synthesis ?? "no answer");
+    assert.equal(synthesisPrompts.length, 1, "writing the text anew cannot confirm a criterion");
+    assert.equal(outcome.view.synthesisCoherence?.passed, true);
+    assert.equal(outcome.view.synthesisCoherence?.openCriteriaCount, 1, "and the run says so");
+  });
+
+  it("has the author repair its work, in full, and credits whoever found the fault", async () => {
+    const config = normalizeOrchestratorConfig(
+      {
+        ...TEAM_DAG,
+        orchestrator: LEAD,
+        executors: [
+          { ...TEAM[0]!, executionMode: "workspace-write" },
+          { ...TEAM[1]!, executionMode: "read-only" },
+        ],
+        workspaceAccess: "workspace-write",
+        txnIsolation: "off",
+        harborPolicy: "off",
+        maxWaves: 3,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({ ...config, catalog: CATALOG });
+    const sent: Array<{ agentKey: string; prompt: string }> = [];
+    let plans = 0;
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "run-repair",
+        sessionId: "s-repair",
+        prompt: "Make the session store safe to share.",
+        config,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: "2026-12-22T00:00:00.000Z",
+        stopWritesSynthesis: false,
+      },
+      {
+        now: () => 1_766_361_600_000,
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        // Two tries say little about a model: one failed check must not hand its work to whoever failed less often.
+        getCalibration: (key) => ({
+          key,
+          attempts: 2,
+          harborPasses: key.includes("gpt") ? 0 : 2,
+          brierSum: 0.5,
+          meanTokens: 100,
+          updatedAt: "2026-12-22T00:00:00.000Z",
+        }),
+        callOrchestrator: async (req) => ({
+          text:
+            req.kind === "synthesize"
+              ? "## Answer\nGuard it with a lock."
+              : JSON.stringify({
+                  thought: "Plan.",
+                  action: ++plans === 1 ? "dispatch" : "synthesize",
+                  waveGoal: "Work",
+                  dispatches:
+                    plans === 1
+                      ? [{ agentKey: "exec_1", taskTitle: "Fix", instructions: "Fix it.", mode: "workspace-write", dependsOnArtifacts: [], verifyArtifactId: null, expectedOutput: "Findings" }]
+                      : [],
+                }),
+          usage,
+        }),
+        runExecutor: async (req) => {
+          sent.push({ agentKey: req.executor.agentKey, prompt: req.prompt });
+          const checks = req.prompt.includes("BLINDED ADVERSARIAL VERIFICATION TARGET");
+          return {
+            status: "completed",
+            text: checks
+              ? "Verdict: issues-found\n\n## Counterexamples\n- Two writers lose an update in src/store.ts:12."
+              : `${finding("Writes in src/store.ts take the lock.")}\n\n## Files Modified\n- src/store.ts`,
+            usage,
+            toolCalls: 1,
+            error: null,
+            // A repair changes the file that the check has read, and with that the check no longer stands.
+            ...(checks ? { filesRead: ["src/store.ts"] } : { filesModified: ["src/store.ts"] }),
+          };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.deepEqual(outcome.view.waves.map((w) => w.kind), ["dispatch", "verify", "refine", "verify", "refine"]);
+    assert.deepEqual(sent.map((c) => c.agentKey), ["exec_1", "exec_2", "exec_1", "exec_2", "exec_1"]);
+    assert.match(sent[2]!.prompt, /takes the place of A1: give again everything in it that still holds/);
+    assert.equal(outcome.view.blackboard.find((a) => a.artifactId === "A1")?.validityState, "superseded");
+    assert.doesNotMatch(outcome.failure ?? "", /contributed 0/, "its objection is why there is a repair");
+    assert.match(outcome.failure ?? "", /Unresolved contradiction/, "nobody has checked the last repair, and the run says so");
+  });
+
+  for (const leadRepairs of [false, true]) it(`goes from audits to a confirmed second repair without starting over${leadRepairs ? ", if the Lead plans the first" : ""}`, async () => {
+    const config = normalizeOrchestratorConfig(
+      {
+        ...TEAM_DAG,
+        orchestrator: LEAD,
+        executors: [
+          { ...TEAM[0]!, executionMode: "workspace-write" },
+          { ...TEAM[1]!, executionMode: "read-only" },
+        ],
+        workspaceAccess: "workspace-write",
+        txnIsolation: "off",
+        harborPolicy: "off",
+        maxWaves: 8,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({ ...config, catalog: CATALOG });
+    const file = "src/store.ts";
+    const objections = ["Two writers lose an update in src/store.ts:12.", "The lock in src/store.ts:30 is never released."];
+    const sent: Array<{ agentKey: string; prompt: string }> = [];
+    let plans = 0;
+    let versions = 0;
+    const plan = (agentKey: string, mode: string, dependsOnArtifacts: string[], verifyArtifactId: string | null = null) => ({
+      agentKey, taskTitle: "Work", instructions: "Do it.", mode, dependsOnArtifacts, verifyArtifactId, expectedOutput: "Findings",
+    });
+    // As a Lead plans it: two audits, a fix that follows one of them, a check of the fix, and then the answer.
+    const planned = [
+      [plan("exec_1", "read-only", []), plan("exec_2", "read-only", [])],
+      [plan("exec_1", "workspace-write", ["A1"])],
+      [plan("exec_2", "read-only", ["A3"], "A3")],
+      ...(leadRepairs ? [[plan("exec_1", "workspace-write", ["A3", "A4"])]] : []),
+    ];
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "run-cycle",
+        sessionId: "s-cycle",
+        prompt: "Make the session store safe to share.",
+        config,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: "2026-12-22T00:00:00.000Z",
+        stopWritesSynthesis: false,
+      },
+      {
+        now: () => 1_766_361_600_000,
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        callOrchestrator: async (req) => {
+          if (req.kind === "synthesize") return { text: "## Answer\nThe store takes a lock and releases it.", usage };
+          const dispatches = planned[plans++] ?? [];
+          const action = dispatches.length === 0 ? "synthesize" : dispatches[0]!.verifyArtifactId ? "verify" : "dispatch";
+          return { text: JSON.stringify({ thought: "Plan.", action, waveGoal: "Work", dispatches }), usage };
+        },
+        runExecutor: async (req) => {
+          sent.push({ agentKey: req.executor.agentKey, prompt: req.prompt });
+          const done = { status: "completed" as const, usage, toolCalls: 1, error: null };
+          if (req.prompt.includes("BLINDED ADVERSARIAL VERIFICATION TARGET")) {
+            const objection = objections[Number(/version (\d)/.exec(req.prompt)?.[1] ?? 9) - 1];
+            return { ...done, text: objection ? `Verdict: issues-found\n\n## Counterexamples\n- ${objection}` : "Verdict: verified", filesRead: [file] };
+          }
+          return req.mode === "read-only"
+            ? { ...done, text: finding(`${req.executor.agentKey} read src/store.ts: writes take no lock.`), filesRead: [file] }
+            : { ...done, text: `${finding(`Writes in src/store.ts take the lock (version ${++versions}).`)}\n\n## Files Modified\n- ${file}`, filesRead: [file], filesModified: [file] };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.deepEqual(outcome.view.resilience?.recoveryDecisions.map((d) => d.action).filter((a) => a === "full-restart"), []);
+    const repairs = outcome.view.waves.filter((w) => w.kind === "refine").flatMap((w) => w.dispatches);
+    assert.equal(repairs.length, leadRepairs ? 1 : 2);
+    const orders = sent.filter((c) => c.prompt.includes("Address every issue"));
+    const last = orders[orders.length - 1]!.prompt;
+    assert.ok(last.includes(objections[1]!), "the second repair answers the latest objection");
+    if (!leadRepairs) {
+      assert.ok(orders[0]!.prompt.includes(objections[0]!));
+      assert.equal(repairs[1]!.supersedesArtifactId, repairs[0]!.artifactId, "and improves on the first repair");
+    }
+    assert.equal(outcome.failure, null, "the check of the last version settles the earlier objections too");
+    assert.equal(outcome.status, "completed");
   });
 
   it("matches findings by meaning when the Lead judged them, and by wording otherwise", () => {
@@ -346,6 +590,17 @@ describe("Orchestrator collective reasoning", () => {
       "The session store is not thread-safe under concurrent writes.",
     ] as const;
     assert.equal(pool(...negated, {}).faultLines.length, 1, "a lax judge cannot lose a plain negation");
+  });
+
+  it("tells the Lead what changed between the findings that it compares", () => {
+    const claims = [{ claimId: "A1:C1", statement: "Every call fails." }, { claimId: "A3:C1", statement: "No call fails." }];
+    const audits = [artifact("A1", 0, finding("Every call fails.")), artifact("A3", 1, finding("No call fails."), { wave: 3 })];
+    const fix = artifact("A2", 2, finding("Fixed it."), { wave: 2, changed: ["src/store.ts"] });
+
+    const prompt = buildClaimJudgePrompt("Fix the store.", claims, [audits[0]!, fix, audits[1]!]);
+    assert.match(prompt, /A1: round 1\nA2: round 2, changed src\/store\.ts\nA3: round 3\n/);
+    assert.match(prompt, /A fault said to be repaired, and a later finding that it is still there, are one\./);
+    assert.doesNotMatch(buildClaimJudgePrompt("Compare the stores.", claims, audits), /round|repaired/, "nothing changed, nothing to tell");
   });
 
   it("reads only usable claim judgments", () => {

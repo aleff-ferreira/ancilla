@@ -976,6 +976,7 @@ describe("Runtime truthfulness across Orchestrator, GPU/Fleet telemetry & Model 
         fragmentationRiskScore: 0.42,
         unsharedEvidenceRecall: 0.75,
         unresolvedFaultLinesCount: 1,
+        openCriteriaCount: 2,
         detectedIssues: ["Missing unshared caveat"],
         repaired: false,
       },
@@ -989,6 +990,7 @@ describe("Runtime truthfulness across Orchestrator, GPU/Fleet telemetry & Model 
     assert.match(alertHtml, /Fragmentation Warning/);
     assert.match(alertHtml, /Frag 42%/);
     assert.match(alertHtml, /1 open fault/);
+    assert.match(alertHtml, /2 open criteria/);
   });
 });
 

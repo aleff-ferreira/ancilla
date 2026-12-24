@@ -1,10 +1,12 @@
 import { addUsage, ZERO_USAGE } from "../research/types.js";
 import { classifyProviderIsolationProfile } from "../providers/types.js";
+import { pathsOfCopy } from "./copyPaths.js";
 import {
   CrossInhibitoryStoppingGuard,
   LyapunovProgressGuard,
   collectJudgeableClaims,
   computeCompetencePosterior,
+  foundationsOf,
   createBudgetLedger,
   evaluateVerificationVoC,
   inferCalibrationDomain,
@@ -23,6 +25,7 @@ import {
   isPureVisualUpscaler,
   parseClaimJudgment,
   parseWaveDecision,
+  sanitizeToolTraceLocator,
   stripThinkBlocks,
 } from "./parse.js";
 import { LEAD_AGENT_KEY, leadAsExecutor, planLocalGpuCohostPacks, resolveModelLineage, type LocalGpuPackGroupInput } from "./profile.js";
@@ -68,6 +71,7 @@ import type {
   ClaimPoolSummary,
   CompiledExecutorSpec,
   CompiledOrchestratorSpec,
+  CriterionEvaluationRecord,
   ExecutorMode,
   ExecutorPlacementHint,
   ExecutorRunRequest,
@@ -106,6 +110,176 @@ function isoAt(ms: number): string {
 
 function cloneView(view: OrchestratorRunView): OrchestratorRunView {
   return JSON.parse(JSON.stringify(view)) as OrchestratorRunView;
+}
+
+export interface HarborCandidateLike {
+  harbor?: HarborVerificationSummary | null;
+  hostEscapeDetected?: boolean;
+}
+
+function isHarborCandidateValid(candidate: HarborCandidateLike): boolean {
+  return Boolean(
+    !candidate.hostEscapeDetected &&
+      candidate.harbor &&
+      candidate.harbor.status === "passed" &&
+      !candidate.harbor.hostEscapeDetected &&
+      candidate.harbor.tamperedPaths.length === 0,
+  );
+}
+
+function harborCandidateScoreMetrics(candidate: HarborCandidateLike): {
+  valid: number;
+  objectiveScore: number | null;
+  passRatio: number | null;
+  failureCount: number;
+  passedTests: number;
+} {
+  const h = candidate.harbor;
+  const valid = isHarborCandidateValid(candidate) ? 1 : 0;
+  const objectiveScore =
+    h && typeof h.objectiveScore === "number" && Number.isFinite(h.objectiveScore)
+      ? h.objectiveScore
+      : null;
+  const passRatio =
+    h && h.executedTests !== null && h.executedTests > 0 && h.passedTests !== null
+      ? h.passedTests / h.executedTests
+      : null;
+  const failureCount =
+    h && h.executedTests !== null && h.passedTests !== null
+      ? Math.max(0, h.executedTests - h.passedTests)
+      : h?.exitCode
+        ? 1
+        : 0;
+  const passedTests = h?.passedTests ?? 0;
+  return { valid, objectiveScore, passRatio, failureCount, passedTests };
+}
+
+function compareHarborCandidates(a: HarborCandidateLike, b: HarborCandidateLike): number {
+  const sa = harborCandidateScoreMetrics(a);
+  const sb = harborCandidateScoreMetrics(b);
+  if (sb.valid !== sa.valid) return sb.valid - sa.valid;
+  if (sa.objectiveScore !== null && sb.objectiveScore !== null) {
+    if (sb.objectiveScore !== sa.objectiveScore) return sb.objectiveScore - sa.objectiveScore;
+  } else if (sa.objectiveScore !== null || sb.objectiveScore !== null) {
+    const effA = sa.objectiveScore ?? sa.passRatio ?? 0;
+    const effB = sb.objectiveScore ?? sb.passRatio ?? 0;
+    if (effB !== effA) return effB - effA;
+  }
+  if (sa.passRatio !== null && sb.passRatio !== null) {
+    if (sb.passRatio !== sa.passRatio) return sb.passRatio - sa.passRatio;
+  } else if (sa.passRatio !== null || sb.passRatio !== null) {
+    return sb.passRatio !== null ? 1 : -1;
+  }
+  if (sa.failureCount !== sb.failureCount) return sa.failureCount - sb.failureCount;
+  if (sb.passedTests !== sa.passedTests) return sb.passedTests - sa.passedTests;
+  return 0;
+}
+
+/**
+ * Bounded Best@k Harbor candidate selector: chooses the highest-scoring
+ * (`objectiveScore` > `passedTests / executedTests` > lowest failure count)
+ * Harbor-`passed`, tamper-free, host-escape-free candidate.
+ */
+export function selectBestHarborCandidate<T extends HarborCandidateLike>(candidates: readonly T[]): T | null {
+  const valid = candidates.filter((c) => isHarborCandidateValid(c));
+  if (valid.length === 0) return null;
+  return [...valid].sort(compareHarborCandidates)[0] ?? null;
+}
+
+function resolveRootLineageId(
+  artifactId: string,
+  blackboard: readonly OrchestratorArtifact[],
+): string {
+  const byId = new Map(blackboard.map((a) => [a.artifactId, a]));
+  const visited = new Set<string>();
+  let cur = artifactId;
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
+    const art = byId.get(cur);
+    if (!art) break;
+    const parentId = art.supersedesArtifactId ?? art.verifiedArtifactId ?? null;
+    if (!parentId || !byId.has(parentId)) break;
+    cur = parentId;
+  }
+  return cur;
+}
+
+const MAX_REPAIRS_PER_ROOT_PER_EPOCH = 2;
+
+function getRepairAttemptsForRoot(
+  repairAttemptsByRoot: ReadonlyMap<string, { count: number; lastEpoch: number }> | undefined,
+  rootId: string,
+  epoch: number,
+): number {
+  const entry = repairAttemptsByRoot?.get(rootId);
+  if (!entry || entry.lastEpoch !== epoch) return 0;
+  return entry.count;
+}
+
+function recordRepairAttemptForRoot(
+  repairAttemptsByRoot: Map<string, { count: number; lastEpoch: number }> | undefined,
+  rootId: string,
+  epoch: number,
+): void {
+  if (!repairAttemptsByRoot) return;
+  const entry = repairAttemptsByRoot.get(rootId);
+  if (!entry || entry.lastEpoch !== epoch) {
+    repairAttemptsByRoot.set(rootId, { count: 1, lastEpoch: epoch });
+  } else {
+    entry.count += 1;
+  }
+}
+
+/** Whether a criterion is met: every check of its latest round has to say so. Null while nobody has checked it. */
+function metByLastChecks(results: readonly CriterionEvaluationRecord[] | undefined): boolean | null {
+  if (!results || results.length === 0) return null;
+  const last = Math.max(...results.map((r) => r.wave ?? 0));
+  return results.every((r) => (r.wave ?? 0) < last || r.satisfied);
+}
+
+/** Enters what an independent check found. What agents say of their own work is no check. */
+export function enterCriterionChecks(
+  checklist: readonly OrchestratorMissionItem[],
+  results: readonly CriterionEvaluationRecord[],
+  wave: number,
+): OrchestratorMissionItem[] {
+  return checklist.map((item) => {
+    const found = results.filter((r) => r.criterionId === item.id);
+    if (found.length === 0) return item;
+    const criterionResults = [...(item.criterionResults ?? []), ...found.map((r) => ({ ...r, wave }))];
+    const status = metByLastChecks(criterionResults) ? "verified" : item.status === "blocked" ? "blocked" : "in-progress";
+    return { ...item, status, criterionResults };
+  });
+}
+
+/** The checkable criteria that are still open. Tests that ran outrank them. */
+function openCriteria(
+  missionChecklist: readonly OrchestratorMissionItem[] | undefined,
+  harborSummary: HarborVerificationSummary | null | undefined,
+): OrchestratorMissionItem[] {
+  if (harborSummary && harborSummary.status !== "skipped" && harborSummary.status !== "error") return [];
+  return (missionChecklist ?? []).filter((item) => item.checkableCriterion?.trim() && item.status !== "verified");
+}
+
+/**
+ * Adds to a report on the text what the agents left open. It says nothing against the text: writing that anew cannot
+ * confirm a criterion, so it must neither cost another call nor replace a good answer.
+ */
+export function withOpenCriteria(
+  report: SynthesisCoherenceReport,
+  missionChecklist: readonly OrchestratorMissionItem[] | undefined,
+  harborSummary: HarborVerificationSummary | null | undefined,
+): SynthesisCoherenceReport {
+  const open = openCriteria(missionChecklist, harborSummary);
+  if (open.length === 0) return report;
+  return {
+    ...report,
+    openCriteriaCount: open.length,
+    detectedIssues: [
+      ...report.detectedIssues,
+      `${open.length} unresolved binary checkable criteri${open.length === 1 ? "on" : "a"} (${open.map((c) => c.id).slice(0, 4).join(", ")}).`,
+    ],
+  };
 }
 
 /** Simple async mutex to serialize workspace-write dispatches without blocking read-only peers. */
@@ -433,6 +607,22 @@ function tokenizeForNovelty(text: string): Set<string> {
   return new Set(tokens.slice(0, 600));
 }
 
+/**
+ * The checks that a repair or debate has read since, whatever the Lead called its wave. What is open then is how the
+ * repair fares, not the old check.
+ */
+function answeredVerifications(view: Pick<OrchestratorRunView, "waves" | "blackboard">): Set<string> {
+  const changedFiles = new Set(view.blackboard.filter((a) => a.filesModified.length > 0).map((a) => a.artifactId));
+  return new Set(
+    view.waves.flatMap((w) =>
+      w.dispatches
+        .filter((d) => d.status === "completed" && !d.verifyArtifactId)
+        .filter((d) => w.kind === "refine" || w.kind === "debate" || w.kind === "repair" || changedFiles.has(d.artifactId ?? ""))
+        .flatMap((d) => d.dependsOnArtifacts),
+    ),
+  );
+}
+
 function findUnresolvedVerifications(
   view: Pick<OrchestratorRunView, "blackboard" | "waves"> & { blueprint?: OrchestratorRunView["blueprint"] },
 ): OrchestratorArtifact[] {
@@ -478,7 +668,8 @@ function findUnresolvedVerifications(
       ) {
         return true;
       }
-      return false;
+      // After a second repair, the check of the last version also settles what the first repair had answered.
+      return foundationsOf(view.waves, later.verifiedArtifactId).has(v.artifactId);
     });
     return !verifiedLater;
   });
@@ -640,6 +831,24 @@ export function computeConvergenceMetrics(view: OrchestratorRunView): Orchestrat
   const hasHardContradiction = unresolvedVerifications.some((v) => v.verdict === "contradicted");
 
   const verifiedTargets = new Set(independentVerifications.map((v) => v.verifiedArtifactId!));
+  for (const a of primaryNonVisual) {
+    if (verifiedTargets.has(a.artifactId)) continue;
+    if (
+      (a.validityState === "valid" || a.validityState === "early-cutoff-preserved") &&
+      a.supersedesArtifactId
+    ) {
+      const oldArt = artById.get(a.supersedesArtifactId);
+      if (oldArt && oldArt.decisionDigest && oldArt.decisionDigest === a.decisionDigest) {
+        const oldVerifications = independentVerifications.filter(
+          (v) => v.verifiedArtifactId === oldArt.artifactId,
+        );
+        const latestOldVer = oldVerifications[oldVerifications.length - 1];
+        if (latestOldVer && latestOldVer.verdict === "verified") {
+          verifiedTargets.add(a.artifactId);
+        }
+      }
+    }
+  }
   const verificationCoverage =
     primaryNonVisual.length > 0
       ? Math.min(1, primaryNonVisual.filter((a) => verifiedTargets.has(a.artifactId)).length / primaryNonVisual.length)
@@ -899,15 +1108,77 @@ function hasActionableIssues(
   return Boolean(claimPool?.faultLines.some((f) => f.status !== "resolved"));
 }
 
+/** The files among these that lie in a folder, named from there; Ancilla's own are left out. */
+function filesWithin(folder: string, paths: readonly string[]): string[] {
+  const names = paths.flatMap((path) => {
+    if (path.startsWith(`${folder}/`) || path.startsWith(`${folder}\\`)) return [path.slice(folder.length + 1)];
+    return /^(?:[a-z]:)?[\\/]/i.test(path) ? [] : [path];
+  });
+  return [...new Set(names)].filter((name) => !name.startsWith(".ancilla"));
+}
+
+interface StepsAfterChanges {
+  /** The wave whose steps they follow, and what it was for. */
+  wave: number;
+  decision: OrchestratorWaveDecision;
+  steps: Array<{ step: PlannedDispatch; after: number[] }>;
+}
+
+/** Takes the steps out of a wave that follow a change to files in the same wave. Indices stay within each part. */
+function splitAfterChanges(
+  dispatches: readonly PlannedDispatch[],
+  changesFiles: (d: PlannedDispatch) => boolean,
+): { now: PlannedDispatch[]; later: StepsAfterChanges["steps"] } {
+  const waits = new Set<number>();
+  dispatches.forEach((d, i) => {
+    if (d.dependsOnDispatchIndices?.some((j) => j < i && (waits.has(j) || changesFiles(dispatches[j]!)))) waits.add(i);
+  });
+  const order = [dispatches.flatMap((_, i) => (waits.has(i) ? [] : [i])), [...waits]];
+  const indices = (i: number, part: number): number[] =>
+    (dispatches[i]!.dependsOnDispatchIndices ?? []).map((j) => order[part]!.indexOf(j)).filter((j) => j >= 0);
+  return {
+    now: order[0]!.map((i) => ({ ...dispatches[i]!, dependsOnDispatchIndices: indices(i, 0) })),
+    later: order[1]!.map((i) => ({ step: { ...dispatches[i]!, dependsOnDispatchIndices: indices(i, 1) }, after: indices(i, 0) })),
+  };
+}
+
+/** Those steps, now that the changes they follow are in the project; null if one of the changes failed. */
+function stepsThatFollow(planned: StepsAfterChanges, waves: readonly OrchestratorWaveRecord[]): OrchestratorWaveDecision | null {
+  const made = waves.find((w) => w.wave === planned.wave)?.dispatches ?? [];
+  const dispatches: PlannedDispatch[] = [];
+  for (const { step, after } of planned.steps) {
+    const read = new Set(step.dependsOnArtifacts);
+    for (const i of after) {
+      const artifactId = made[i]?.status === "completed" ? made[i].artifactId : null;
+      if (!artifactId) return null;
+      read.add(artifactId);
+    }
+    dispatches.push({ ...step, dependsOnArtifacts: [...read] });
+  }
+  return { ...planned.decision, dispatches };
+}
+
+type AutoRefinementResult =
+  | { kind: "decision"; decision: OrchestratorWaveDecision; addressedVerificationId: string; repairedRootId: string }
+  | { kind: "capped"; cappedRootId: string; reason: string };
+
 function buildAutoRefinementDecision(
   view: OrchestratorRunView,
   executors: readonly CompiledExecutorSpec[],
   attemptedRefineVerificationIds: ReadonlySet<string>,
-  opts: { includeIssuesFound: boolean; maxDispatches: number; claimPool?: ClaimPoolSummary | null },
-): { decision: OrchestratorWaveDecision; addressedVerificationId: string } | null {
+  opts: {
+    includeIssuesFound: boolean;
+    maxDispatches: number;
+    claimPool?: ClaimPoolSummary | null;
+    repairAttemptsByRoot?: Map<string, { count: number; lastEpoch: number }>;
+    currentEpoch?: number;
+  },
+): AutoRefinementResult | null {
+  const answered = answeredVerifications(view);
   const unresolved = findUnresolvedVerifications(view).filter(
     (v) =>
       !attemptedRefineVerificationIds.has(v.artifactId) &&
+      !answered.has(v.artifactId) &&
       (v.verdict === "contradicted" ||
         (opts.includeIssuesFound &&
           v.verdict === "issues-found" &&
@@ -920,7 +1191,30 @@ function buildAutoRefinementDecision(
   );
   if (unresolved.length === 0) return null;
 
-  const targetVer = unresolved[0]!;
+  const epoch = opts.currentEpoch ?? 1;
+  const eligible: typeof unresolved = [];
+  const cappedRoots: string[] = [];
+  for (const v of unresolved) {
+    const rootId = resolveRootLineageId(v.verifiedArtifactId ?? v.artifactId, view.blackboard);
+    if (getRepairAttemptsForRoot(opts.repairAttemptsByRoot, rootId, epoch) >= MAX_REPAIRS_PER_ROOT_PER_EPOCH) {
+      if (!cappedRoots.includes(rootId)) cappedRoots.push(rootId);
+      continue;
+    }
+    eligible.push(v);
+  }
+  if (eligible.length === 0) {
+    if (cappedRoots.length > 0) {
+      return {
+        kind: "capped",
+        cappedRootId: cappedRoots[0]!,
+        reason: `Auto-repair/refinement cap reached for lineage ${cappedRoots.join(", ")} (max ${MAX_REPAIRS_PER_ROOT_PER_EPOCH} per epoch E${epoch}).`,
+      };
+    }
+    return null;
+  }
+
+  const targetVer = eligible[0]!;
+  const repairedRootId = resolveRootLineageId(targetVer.verifiedArtifactId ?? targetVer.artifactId, view.blackboard);
   const origArtifact = targetVer.verifiedArtifactId
     ? view.blackboard.find((a) => a.artifactId === targetVer.verifiedArtifactId) ?? null
     : null;
@@ -1001,7 +1295,9 @@ function buildAutoRefinementDecision(
       });
     }
     return {
+      kind: "decision",
       addressedVerificationId: targetVer.artifactId,
+      repairedRootId,
       decision: {
         thought: `Verification artifact ${targetVer.artifactId} (${targetVer.callsign}) contradicted ${origArtifact?.artifactId ?? "prior findings"}; initiating dialectical debate wave to reconcile opposing evidence before synthesis.`,
         action: "debate",
@@ -1017,10 +1313,11 @@ function buildAutoRefinementDecision(
       agentKey: builder.agentKey,
       taskTitle: `Refine ${origArtifact?.artifactId ?? "Deliverable"} per ${targetVer.artifactId}`,
       perspective: "Reflexive Repair Specialist",
-      instructions: `Address every issue, gap, or contradiction identified in verification artifact ${targetVer.artifactId} (${targetVer.callsign}) regarding ${origArtifact?.artifactId ?? "the prior deliverable"}. Verify each fix empirically and document clearly what changed.`,
+      instructions: `Address every issue, gap, or contradiction identified in verification artifact ${targetVer.artifactId} (${targetVer.callsign}) regarding ${origArtifact?.artifactId ?? "the prior deliverable"}. Verify each fix empirically and document clearly what changed.${origArtifact ? ` Your result takes the place of ${origArtifact.artifactId}: give again everything in it that still holds, not only the corrections.` : ""}`,
       mode: builder.executionMode,
       dependsOnArtifacts: deps,
       verifyArtifactId: null,
+      supersedesArtifactId: origArtifact && isArtifactActive(origArtifact) ? origArtifact.artifactId : null,
       expectedOutput: "Corrected, verified findings resolving every item flagged by the verifier.",
     },
   ];
@@ -1040,7 +1337,9 @@ function buildAutoRefinementDecision(
   }
 
   return {
+    kind: "decision",
     addressedVerificationId: targetVer.artifactId,
+    repairedRootId,
     decision: {
       thought: `Verification artifact ${targetVer.artifactId} (${targetVer.callsign}) returned ${targetVer.verdict?.toUpperCase()} on ${origArtifact?.artifactId ?? "prior work"}; triggering closed-loop reflexive refinement via ${builder.callsign} before synthesis.`,
       action: "refine",
@@ -1102,11 +1401,18 @@ function mergeMissionChecklist(
     const mergedEvidence = [
       ...new Set([...(prev?.evidenceArtifactIds ?? []), ...(item.evidenceArtifactIds ?? [])]),
     ];
+    const checkableCriterion = item.checkableCriterion ?? prev?.checkableCriterion;
+    const kind = item.kind ?? prev?.kind;
+    // The Lead may call a criterion met that nobody has checked, but not one that a check found unmet.
+    const refuted = item.status === "verified" && metByLastChecks(prev?.criterionResults) === false;
     byId.set(item.id, {
       id: item.id,
       label: item.label || prev?.label || item.id,
-      status: item.status,
+      ...(checkableCriterion ? { checkableCriterion } : {}),
+      ...(kind ? { kind } : {}),
+      status: refuted ? "in-progress" : item.status,
       ...(mergedEvidence.length > 0 ? { evidenceArtifactIds: mergedEvidence } : {}),
+      ...(prev?.criterionResults ? { criterionResults: prev.criterionResults } : {}),
     });
   }
   return [...byId.values()].slice(0, 12);
@@ -1149,6 +1455,8 @@ function buildAutoVerificationDecision(
     attemptedVerifyArtifactIds?: ReadonlySet<string>;
     unavailableAgentKeys?: ReadonlySet<string>;
     maxDispatches?: number;
+    /** Agents work in copies, so that a check can run what it checks without touching the project. */
+    inCopies?: boolean;
   } = {},
 ): OrchestratorWaveDecision | null {
   const artById = new Map(blackboard.map((a) => [a.artifactId, a]));
@@ -1308,7 +1616,11 @@ function buildAutoVerificationDecision(
           : `mean entropy ${target.certainty.meanEntropyNats.toFixed(2)} nats`
         : null;
     const verifyMode =
-      verifier.profile.supportsTools && verifier.executionMode !== "pure-inference" ? "read-only" : "pure-inference";
+      !verifier.profile.supportsTools || verifier.executionMode === "pure-inference"
+        ? "pure-inference"
+        : opts.inCopies && verifier.executionMode === "workspace-write"
+          ? "workspace-write"
+          : "read-only";
     return {
       agentKey: verifier.agentKey,
       taskTitle: `Verify Candidate ${target.artifactId}`,
@@ -1810,7 +2122,7 @@ function buildExtractiveProblemSpaceFallback(params: {
   lines.push(
     ``,
     `### Ensemble Synergy Summary`,
-    `- Synthesized ${pool.clusters.length} claim cluster(s), ${nonFalsifiedUnshared.length} unshared item(s), and ${pool.faultLines.length} fault line(s) across ${contributors.join(", ") || "active artifacts"}.`,
+    `- Synthesized ${pool.clusters.length} claim cluster(s), ${nonFalsifiedUnshared.length} unshared item(s), ${pool.faultLines.length} fault line(s), and ${allUncertainties.length} open uncertaint${allUncertainties.length === 1 ? "y" : "ies"} across ${contributors.join(", ") || "active artifacts"}.`,
   );
 
   return lines.join("\n");
@@ -2189,7 +2501,8 @@ function clampModeToAccess(mode: ExecutorMode, access: OrchestratorRunView["conf
 
 type AutoRecoveryResult =
   | { kind: "replan-restart" }
-  | { kind: "decision"; decision: OrchestratorWaveDecision };
+  | { kind: "decision"; decision: OrchestratorWaveDecision; repairedRootIds: string[] }
+  | { kind: "capped"; cappedRootId: string; reason: string };
 
 function buildAutoRecoveryWaveDecision(params: {
   tm: OrchestratorTruthMaintenanceGraph;
@@ -2198,8 +2511,9 @@ function buildAutoRecoveryWaveDecision(params: {
   objective: string;
   maxDispatches: number;
   nowIso: string;
+  repairAttemptsByRoot?: Map<string, { count: number; lastEpoch: number }>;
 }): AutoRecoveryResult | null {
-  const { tm, view, executors, objective, maxDispatches, nowIso } = params;
+  const { tm, view, executors, objective, maxDispatches, nowIso, repairAttemptsByRoot } = params;
   const recoveryPolicy = view.config.recoveryPolicy ?? "adaptive";
   if (recoveryPolicy === "off") return null;
 
@@ -2211,10 +2525,19 @@ function buildAutoRecoveryWaveDecision(params: {
   if (dirty.length === 0 && uncoveredReqs.length === 0) return null;
 
   const effectiveAccess = tm.getWorkspaceAccess();
+  const epoch = tm.getStateEpoch();
 
   // If no existing artifacts are dirty, but a brand-new or updated requirement arrived mid-run
   // that no active artifact covers yet, dispatch a targeted incremental wave while preserving all valid work!
   if (dirty.length === 0 && uncoveredReqs.length > 0) {
+    const reqRootId = `req:${uncoveredReqs.map((r) => r.id).sort().join(",")}`;
+    if (getRepairAttemptsForRoot(repairAttemptsByRoot, reqRootId, epoch) >= MAX_REPAIRS_PER_ROOT_PER_EPOCH) {
+      return {
+        kind: "capped",
+        cappedRootId: reqRootId,
+        reason: `Auto-repair/refinement cap reached for lineage ${reqRootId} (max ${MAX_REPAIRS_PER_ROOT_PER_EPOCH} per epoch E${epoch}).`,
+      };
+    }
     const viableExecs = executors.filter((e) => e.executionMode !== "visual");
     const chosenExec = viableExecs[0] ?? executors[0];
     if (!chosenExec) return null;
@@ -2222,7 +2545,7 @@ function buildAutoRecoveryWaveDecision(params: {
     const reqList = uncoveredReqs.map((r) => `- ${r.id} (E${r.epoch}): ${r.label}`).join("\n");
     const reqIds = [...new Set([...uncoveredReqs.map((r) => r.id), "req:mission", "perm:workspace"])];
     tm.recordDecision({
-      epoch: tm.getStateEpoch(),
+      epoch,
       action: "local-repair",
       blastRadius: 0,
       affectedArtifactIds: [],
@@ -2232,8 +2555,9 @@ function buildAutoRecoveryWaveDecision(params: {
     });
     return {
       kind: "decision",
+      repairedRootIds: [reqRootId],
       decision: {
-        thought: `Covering newly introduced/updated requirement(s) (${uncoveredReqs.map((r) => r.id).join(", ")}) under epoch E${tm.getStateEpoch()} while preserving existing valid artifacts.`,
+        thought: `Covering newly introduced/updated requirement(s) (${uncoveredReqs.map((r) => r.id).join(", ")}) under epoch E${epoch} while preserving existing valid artifacts.`,
         action: "repair",
         waveGoal: `Cover Updated Requirement (${uncoveredReqs.map((r) => r.id).join(", ")})`,
         dispatches: [
@@ -2241,7 +2565,7 @@ function buildAutoRecoveryWaveDecision(params: {
             agentKey: chosenExec.agentKey,
             taskTitle: `Cover requirement: ${uncoveredReqs[0]!.id}`.slice(0, 120),
             instructions: [
-              `Address the newly added or updated requirement(s) under state epoch E${tm.getStateEpoch()} while building on existing valid Blackboard artifacts:`,
+              `Address the newly added or updated requirement(s) under state epoch E${epoch} while building on existing valid Blackboard artifacts:`,
               reqList,
               `Original objective:\n${objective}`,
             ].join("\n\n"),
@@ -2272,13 +2596,16 @@ function buildAutoRecoveryWaveDecision(params: {
   const threshold = view.config.restartBlastRadiusThreshold ?? 0.62;
   const effectiveThreshold = tm.getCostBreakdown().implicitDepsCaught >= 2 ? Math.min(threshold, 0.5) : threshold;
 
+  // A fresh start is for news from outside. What the team changed itself is its progress, and would be thrown away.
+  const overtakenByOwnWork = tm.onlyOwnWritesSince(Math.min(...dirty.map((a) => a.epoch ?? 1)));
   const shouldRestart =
-    recoveryPolicy === "restart" || (recoveryPolicy === "adaptive" && blastRadius >= effectiveThreshold);
+    recoveryPolicy === "restart" ||
+    (recoveryPolicy === "adaptive" && blastRadius >= effectiveThreshold && !overtakenByOwnWork);
 
   if (shouldRestart) {
     tm.supersedeAllForRestart(
       recoveryPolicy === "restart"
-        ? `Recovery policy "restart": restarting cleanly under epoch E${tm.getStateEpoch()} after state invalidation.`
+        ? `Recovery policy "restart": restarting cleanly under epoch E${epoch} after state invalidation.`
         : `Blast radius ${Math.round(blastRadius * 100)}% >= ${Math.round(effectiveThreshold * 100)}% crossover threshold; clean-slate restart beats piecemeal repair.`,
       nowIso,
     );
@@ -2301,7 +2628,28 @@ function buildAutoRecoveryWaveDecision(params: {
     const upstreamDeps = (art.justifications ?? []).flatMap((j) => j.sourceArtifactIds);
     return !upstreamDeps.some((depId) => dirtyIdSet.has(depId));
   });
-  const orderedTargets = (readyFrontier.length > 0 ? readyFrontier : dirty).slice(0, Math.max(1, maxDispatches));
+  const candidateTargets = readyFrontier.length > 0 ? readyFrontier : dirty;
+  const eligibleTargets: OrchestratorArtifact[] = [];
+  const cappedRoots: string[] = [];
+  for (const art of candidateTargets) {
+    const rootId = resolveRootLineageId(art.artifactId, view.blackboard);
+    if (getRepairAttemptsForRoot(repairAttemptsByRoot, rootId, epoch) >= MAX_REPAIRS_PER_ROOT_PER_EPOCH) {
+      if (!cappedRoots.includes(rootId)) cappedRoots.push(rootId);
+      continue;
+    }
+    eligibleTargets.push(art);
+  }
+  if (eligibleTargets.length === 0) {
+    if (cappedRoots.length > 0) {
+      return {
+        kind: "capped",
+        cappedRootId: cappedRoots[0]!,
+        reason: `Auto-repair/refinement cap reached for lineage ${cappedRoots.join(", ")} (max ${MAX_REPAIRS_PER_ROOT_PER_EPOCH} per epoch E${epoch}).`,
+      };
+    }
+    return null;
+  }
+  const orderedTargets = eligibleTargets.slice(0, Math.max(1, maxDispatches));
 
   // Check if simplifying to a single agent makes sense when permissions/failures collapse viable executors.
   const viableExecs = executors.filter((e) => e.executionMode !== "visual");
@@ -2316,7 +2664,7 @@ function buildAutoRecoveryWaveDecision(params: {
       "Permission downgrade / narrow repair scope simplified execution to direct-single regime.",
     );
     tm.recordDecision({
-      epoch: tm.getStateEpoch(),
+      epoch,
       action: "simplify-single",
       blastRadius,
       affectedArtifactIds: orderedTargets.map((a) => a.artifactId),
@@ -2326,7 +2674,7 @@ function buildAutoRecoveryWaveDecision(params: {
     });
   } else {
     tm.recordDecision({
-      epoch: tm.getStateEpoch(),
+      epoch,
       action: "local-repair",
       blastRadius,
       affectedArtifactIds: orderedTargets.map((a) => a.artifactId),
@@ -2343,7 +2691,9 @@ function buildAutoRecoveryWaveDecision(params: {
     .join("\n");
 
   const dispatches: PlannedDispatch[] = [];
+  const repairedRootIds: string[] = [];
   for (const target of orderedTargets) {
+    repairedRootIds.push(resolveRootLineageId(target.artifactId, view.blackboard));
     const origExec = executors.find((e) => e.agentKey === target.agentKey) ?? viableExecs[0] ?? executors[0]!;
     // If target was compromised via CAVEAT correlation group on its model family, prefer a distinct family!
     const compromisedByCorr = target.validityState === "correlated-compromised";
@@ -2351,16 +2701,27 @@ function buildAutoRecoveryWaveDecision(params: {
       ? (viableExecs.find((e) => e.profile.family !== origExec.profile.family) ?? origExec)
       : origExec;
 
+    // Whoever repairs it reads what the check found.
+    const triggeringVerificationIds = view.blackboard
+      .filter(
+        (v) =>
+          v.verifiedArtifactId === target.artifactId &&
+          (v.verdict === "issues-found" || v.verdict === "contradicted") &&
+          isArtifactActive(v),
+      )
+      .map((v) => v.artifactId);
+
     const validDeps = [
-      ...new Set(
-        (target.justifications ?? [])
+      ...new Set([
+        ...(target.justifications ?? [])
           .flatMap((j) => j.sourceArtifactIds)
           .map((id) => replacementByOldId.get(id) ?? id)
           .filter((id) => {
             const dep = tm.getArtifact(id);
             return Boolean(dep && isArtifactActive(dep));
           }),
-      ),
+        ...triggeringVerificationIds,
+      ]),
     ];
     const targetPremises = [
       ...new Set(
@@ -2383,7 +2744,7 @@ function buildAutoRecoveryWaveDecision(params: {
       agentKey: chosenExec.agentKey,
       taskTitle: `Repair ${target.artifactId}: ${target.taskTitle}`.slice(0, 120),
       instructions: [
-        `Selectively repair invalidated artifact ${target.artifactId} ("${target.taskTitle}") under state epoch E${tm.getStateEpoch()}.`,
+        `Selectively repair invalidated artifact ${target.artifactId} ("${target.taskTitle}") under state epoch E${epoch}.`,
         invalidReasons.length > 0 ? `Invalidation cause(s):\n${invalidReasons.map((r) => `- ${r}`).join("\n")}` : "",
         recentChanges ? `Latest state changes:\n${recentChanges}` : "",
         `Original objective context:\n${objective}`,
@@ -2404,6 +2765,7 @@ function buildAutoRecoveryWaveDecision(params: {
 
   return {
     kind: "decision",
+    repairedRootIds,
     decision: {
       thought: `Targeted local repair of ${orderedTargets.map((t) => t.artifactId).join(", ")} (blast radius ${Math.round(blastRadius * 100)}%, preserving ${tm.getActiveArtifacts().length} unaffected artifact(s)).`,
       action: "repair",
@@ -2542,7 +2904,7 @@ export async function runOrchestratorEngine(
     try {
       const res = await deps.judgeClaims({
         kind: "judge-claims",
-        prompt: buildClaimJudgePrompt(input.prompt, claims),
+        prompt: buildClaimJudgePrompt(input.prompt, claims, view.blackboard),
         orchestrator: blueprint.orchestrator,
         jsonSchema: ORCHESTRATOR_CLAIM_JUDGMENT_JSON_SCHEMA as unknown as Record<string, unknown>,
         expectJsonSchema: true,
@@ -2648,6 +3010,9 @@ export async function runOrchestratorEngine(
     !input.taskProfile &&
     blueprint.executors.length >= 2 &&
     !blueprint.executors.some((e) => e.executionMode === "visual");
+  /** Agents that change files do so in copies of their own; what they change reaches the project when the wave ends. */
+  const worksInCopies = (): boolean =>
+    txnRun !== null && txnRun.txnMode !== "degraded-in-place" && deps.txnManager !== undefined && tm.getWorkspaceAccess() !== "read-only";
   /** Without a project: independent answers, then one reconciliation. */
   const canConverge = (): boolean => !input.hasWorkspace && teamConverges();
   /**
@@ -2672,6 +3037,7 @@ export async function runOrchestratorEngine(
     );
     return blueprint.executors.map((e) => latest.get(e.agentKey)).filter((a): a is OrchestratorArtifact => a !== undefined);
   };
+  const repairAttemptsByRoot = new Map<string, { count: number; lastEpoch: number }>();
   const stoppingGuard = new CrossInhibitoryStoppingGuard();
   const seenStoppingSourceLocators = new Set<string>();
   const lastClaimPolarityByKey = new Map<string, string>();
@@ -3834,6 +4200,7 @@ export async function runOrchestratorEngine(
     let lastRestartEpoch = -1;
     let lastEmptyRecoveryEpoch = -1;
     let finalSynthesis: string | null = null;
+    const next: { afterChanges: StepsAfterChanges | null } = { afterChanges: null };
     let concluded: Awaited<ReturnType<typeof concludeVersions>> = null;
 
     const buildEpochPrimaryRecoveryDecision = (reason: string): OrchestratorWaveDecision => {
@@ -3872,7 +4239,9 @@ export async function runOrchestratorEngine(
       for (; ; waveNum += 1) {
         // Compare the last wave's findings before anything is decided from them.
         await refreshClaimJudgment();
-        if (waveNum > config.maxWaves) {
+        if (waveNum > config.maxWaves && next.afterChanges) {
+          view.maxWaves = Math.max(view.maxWaves, waveNum);
+        } else if (waveNum > config.maxWaves) {
           const activeBoardForGrace = view.blackboard.filter((a) => isArtifactActive(a));
           const unresolvedForGrace = findUnresolvedVerifications(view).filter((v) =>
             isActionableVerificationIssue(v),
@@ -3895,6 +4264,15 @@ export async function runOrchestratorEngine(
           );
           const hasOpenHighFaultGrace =
             (view.claimPool?.faultLines.some((f) => isDebatableFaultLine(view, f, attemptedFaultKeys)) ?? false);
+          const epochNowForGrace = tm.getStateEpoch();
+          const hasUncappedUnresolvedGrace = unresolvedForGrace.some(
+            (uv) =>
+              getRepairAttemptsForRoot(
+                repairAttemptsByRoot,
+                resolveRootLineageId(uv.verifiedArtifactId ?? uv.artifactId, view.blackboard),
+                epochNowForGrace,
+              ) < MAX_REPAIRS_PER_ROOT_PER_EPOCH,
+          );
           const canUseContradictionGraceWave =
             graceWavesUsed < MAX_CONTRADICTION_GRACE_WAVES &&
             config.verificationPolicy !== "off" &&
@@ -3902,7 +4280,7 @@ export async function runOrchestratorEngine(
             !budgetLedger.exceeded &&
             !signal.aborted &&
             blueprint.executors.filter((e) => e.executionMode !== "visual").length >= 2 &&
-            (unresolvedForGrace.length > 0 || hasUnverifiedPostResForGrace || hasOpenHighFaultGrace);
+            (hasUncappedUnresolvedGrace || hasUnverifiedPostResForGrace || hasOpenHighFaultGrace);
           if (!canUseContradictionGraceWave) {
             break;
           }
@@ -3956,17 +4334,32 @@ export async function runOrchestratorEngine(
             objective: input.prompt,
             maxDispatches: maxWaveDispatches,
             nowIso: isoAt(deps.now()),
+            repairAttemptsByRoot,
           });
-          if (autoRec?.kind === "replan-restart") {
+          if (autoRec?.kind === "capped") {
+            partialReason = autoRec.reason;
+            deps.log?.(`orchestrator: ${autoRec.reason}`);
+            view.wave = view.waves.length;
+            break;
+          } else if (autoRec?.kind === "replan-restart") {
             hasVerificationWave = false;
             inRestartPhase = true;
             forcedParticipationAgentKeys.clear();
             // Sync superseded Blackboard & resilience telemetry BEFORE Lead planning / peer-handoff reads it!
             emitUpdate();
           } else if (autoRec?.kind === "decision") {
+            for (const rId of autoRec.repairedRootIds) {
+              recordRepairAttemptForRoot(repairAttemptsByRoot, rId, tm.getStateEpoch());
+            }
             decision = autoRec.decision;
           }
         }
+
+        // What the last plan put after its changes comes next, now that they are in the project. If one of them failed,
+        // or something else comes first, the Lead plans anew.
+        const following = !decision && next.afterChanges ? stepsThatFollow(next.afterChanges, view.waves) : null;
+        next.afterChanges = null;
+        if (following) decision = following;
 
         // 2. Direct single-agent regime: bypass permanent Lead orchestrator planning completely!
         if (!decision && tm.getRegime() === "direct-single") {
@@ -4289,9 +4682,17 @@ export async function runOrchestratorEngine(
               includeIssuesFound: hasActionableIssues(view, verifyState.claimPool),
               maxDispatches: maxWaveDispatches,
               claimPool: verifyState.claimPool,
+              repairAttemptsByRoot,
+              currentEpoch: tm.getStateEpoch(),
             });
-            if (autoRefine) {
+            if (autoRefine?.kind === "capped") {
+              partialReason = autoRefine.reason;
+              deps.log?.(`orchestrator: ${autoRefine.reason}`);
+              view.wave = view.waves.length;
+              break;
+            } else if (autoRefine?.kind === "decision") {
               attemptedRefineVerificationIds.add(autoRefine.addressedVerificationId);
+              recordRepairAttemptForRoot(repairAttemptsByRoot, autoRefine.repairedRootId, tm.getStateEpoch());
               deterministicFallback = autoRefine.decision;
             } else if (
               (!hasVerificationWave &&
@@ -4301,6 +4702,7 @@ export async function runOrchestratorEngine(
               const onlyCertaintyUncertain =
                 config.verificationPolicy !== "strict" && config.strategy !== "emergent-convergence";
               deterministicFallback = buildAutoVerificationDecision(activeForPlanFail, blueprint.executors, {
+                inCopies: worksInCopies(),
                 onlyCertaintyUncertain,
                 priorityArtifactIds: verifyState.priorityVerifyIds,
                 attemptedVerifyArtifactIds,
@@ -4447,8 +4849,14 @@ export async function runOrchestratorEngine(
             objective: input.prompt,
             maxDispatches: maxWaveDispatches,
             nowIso: isoAt(deps.now()),
+            repairAttemptsByRoot,
           });
-          if (autoRec?.kind === "replan-restart") {
+          if (autoRec?.kind === "capped") {
+            partialReason = autoRec.reason;
+            deps.log?.(`orchestrator: ${autoRec.reason}`);
+            view.wave = view.waves.length;
+            break;
+          } else if (autoRec?.kind === "replan-restart") {
             hasVerificationWave = false;
             inRestartPhase = true;
             forcedParticipationAgentKeys.clear();
@@ -4460,6 +4868,9 @@ export async function runOrchestratorEngine(
               continue;
             }
           } else if (autoRec?.kind === "decision") {
+            for (const rId of autoRec.repairedRootIds) {
+              recordRepairAttemptForRoot(repairAttemptsByRoot, rId, tm.getStateEpoch());
+            }
             decision = autoRec.decision;
           }
         }
@@ -4526,6 +4937,7 @@ export async function runOrchestratorEngine(
             hasVerificationWave) &&
           !hasUnverifiedPostResolutionArtifact;
         const autoVerify = buildAutoVerificationDecision(activeBoardForVerify, blueprint.executors, {
+          inCopies: worksInCopies(),
           onlyCertaintyUncertain,
           priorityArtifactIds: priorityVerifyIds,
           attemptedVerifyArtifactIds,
@@ -4549,9 +4961,17 @@ export async function runOrchestratorEngine(
           includeIssuesFound: hasActionableIssues(view, verifyState.claimPool),
           maxDispatches: maxWaveDispatches,
           claimPool: verifyState.claimPool,
+          repairAttemptsByRoot,
+          currentEpoch: tm.getStateEpoch(),
         });
-        if (autoRefine) {
+        if (autoRefine?.kind === "capped") {
+          partialReason = autoRefine.reason;
+          deps.log?.(`orchestrator: ${autoRefine.reason}`);
+          view.wave = view.waves.length;
+          break;
+        } else if (autoRefine?.kind === "decision") {
           attemptedRefineVerificationIds.add(autoRefine.addressedVerificationId);
+          recordRepairAttemptForRoot(repairAttemptsByRoot, autoRefine.repairedRootId, tm.getStateEpoch());
           decision = autoRefine.decision;
         }
       }
@@ -4668,6 +5088,7 @@ export async function runOrchestratorEngine(
         : priorityVerifyIds.size > 0;
       if (
         waveNum >= 2 &&
+        !following &&
         decision.action !== "synthesize" &&
         decision.action !== "verify" &&
         decision.action !== "refine" &&
@@ -4717,6 +5138,7 @@ export async function runOrchestratorEngine(
             newEvidenceSourcesCount: newSources,
             polarityFlips: flips,
             hasPendingVerification: false,
+            unresolvedCriteriaCount: openCriteria(view.missionChecklist, view.harborSummary).length,
             diffHash: `w${waveNum - 1}-fl${openHighFaults}-ns${newSources}`,
           });
           if (stopCheck.shouldStop) {
@@ -4807,6 +5229,21 @@ export async function runOrchestratorEngine(
         }
         hasVerificationWave = false;
         forcedParticipationAgentKeys.clear();
+      }
+
+      // An agent works on a copy, and its changes reach the project when the wave ends. A step that follows them, such as
+      // a check, would still look at the project without them, so it takes the next wave.
+      if (worksInCopies()) {
+        const { now, later } = splitAfterChanges(
+          decision.dispatches,
+          (d) =>
+            resolveEffectiveDispatchMode(d.mode, executorByKey.get(d.agentKey)!, `${d.taskTitle}\n${d.instructions}\n${input.prompt}`) ===
+            "workspace-write",
+        );
+        if (later.length > 0) {
+          next.afterChanges = { wave: waveNum, decision, steps: later };
+          decision = { ...decision, dispatches: now };
+        }
       }
 
       const waveKind: OrchestratorWaveRecord["kind"] =
@@ -5287,6 +5724,8 @@ export async function runOrchestratorEngine(
             waveKind: rec.costCategory === "preparation" ? "hedge" : waveKind,
             perspective: rec.perspective ?? null,
             threadContext: input.threadContext,
+            missionChecklist: view.missionChecklist,
+            inCopies: worksInCopies(),
           });
 
           const useIsolatedWorktree = Boolean(
@@ -5322,12 +5761,13 @@ export async function runOrchestratorEngine(
             // Fresh Verifier Invariant: never pass a warmLeaseKey on verify dispatches!
             const effectiveWarmKey = isVerifyDispatch ? null : warmLeaseKey;
             const effectiveTimeoutMs = dispatchTimeoutMs(rec, ex);
-            const executeTurn = (
+            const paths = wtLease && txnRun ? pathsOfCopy([deps.repoRoot ?? txnRun.repoRoot, txnRun.repoRoot], wtLease.worktreePath) : null;
+            const executeTurn = async (
               turnPrompt: string,
               targetExecutor: CompiledExecutorSpec = ex,
               placement?: { leaseId: string; hostId: string; gpuIds: number[] },
-            ) =>
-              deps.runExecutor({
+            ): Promise<ExecutorRunResult> => {
+              const result = await deps.runExecutor({
                 runId: input.runId,
                 wave: waveNum,
                 dispatchId: rec.dispatchId,
@@ -5336,8 +5776,8 @@ export async function runOrchestratorEngine(
                 workspaceAccess: tm.getWorkspaceAccess(),
                 getWorkspaceAccess: () => tm.getWorkspaceAccess(),
                 taskTitle: rec.taskTitle,
-                prompt: turnPrompt,
-                rawInstructions: rec.instructions,
+                prompt: paths ? paths.into(turnPrompt) : turnPrompt,
+                rawInstructions: paths ? paths.into(rec.instructions) : rec.instructions,
                 ...(inputMedia.length > 0 ? { inputMedia } : {}),
                 startEpoch,
                 premiseIds,
@@ -5369,6 +5809,14 @@ export async function runOrchestratorEngine(
                   emitStreamUpdate();
                 },
               });
+              if (!paths) return result;
+              return {
+                ...result,
+                text: paths.outOf(result.text),
+                ...(result.partialText !== undefined ? { partialText: paths.outOf(result.partialText) } : {}),
+                ...(result.toolTrace ? { toolTrace: result.toolTrace.map((line) => paths.outOf(line)) } : {}),
+              };
+            };
 
             let effectiveExecutor: CompiledExecutorSpec = ex;
             let activePlacement: { leaseId: string; hostId: string; gpuIds: number[] } | undefined;
@@ -5685,7 +6133,9 @@ export async function runOrchestratorEngine(
             let candidateBundle: CandidatePatchBundle | null = null;
             let harborOutcome: HarborVerificationSummary | null = null;
             let hostEscapeDetected = Boolean(result.hostEscapeDetected);
-            const mergedFilesModified = new Set<string>(result.filesModified ?? []);
+            // A check changes nothing: what it left in its copy goes away with it.
+            const checksInCopy = wtLease !== null && rec.verifyArtifactId !== null;
+            const mergedFilesModified = new Set<string>(checksInCopy ? [] : (result.filesModified ?? []));
 
             // Host Integrity Sentinel ALWAYS runs after isolated execution — even if the dispatch failed, timed out, or cancelled!
             if (wtLease && txnRun && deps.txnManager && beforeHostSnap) {
@@ -5706,7 +6156,7 @@ export async function runOrchestratorEngine(
             }
 
             // Authoritative ground-truth diff extraction + E_strict Harbor + Warm Micro-Loop
-            if (wtLease && txnRun && deps.txnManager && result.status === "completed") {
+            if (wtLease && txnRun && deps.txnManager && result.status === "completed" && !checksInCopy) {
               candidateBundle = await deps.txnManager.extractCandidatePatch(txnRun, wtLease, dispatchSignal);
               for (const f of candidateBundle.filesModified) {
                 mergedFilesModified.add(f);
@@ -5764,6 +6214,7 @@ export async function runOrchestratorEngine(
                     exitCodeNonZero: harborOutcome.exitCode ? 1 : 0,
                     unresolvedContradictions: 0,
                     diffHash: candidateBundle.diffHash,
+                    objectiveScore: harborOutcome.objectiveScore ?? null,
                   });
 
                   for (let mTurn = 1; mTurn <= maxWarmTurns && lyap.continueRepair; mTurn += 1) {
@@ -5826,6 +6277,7 @@ export async function runOrchestratorEngine(
                       exitCodeNonZero: harborOutcome.exitCode ? 1 : 0,
                       unresolvedContradictions: 0,
                       diffHash: candidateBundle.diffHash,
+                      objectiveScore: harborOutcome.objectiveScore ?? null,
                     });
                     if (lyap.livelockDetected) {
                       deps.log?.(`orchestrator: ${lyap.reason}`);
@@ -5991,9 +6443,13 @@ export async function runOrchestratorEngine(
                 classifyProviderIsolationProfile(effectiveExecutor.providerId, {
                   bwrapAvailable: deps.txnManager?.isBwrapAvailable() ?? false,
                 }).tier;
-              const rawArtifactText = promotionNote
-                ? `${result.text.trimEnd()}\n\n### Transactional Refinery Notice\n- ${promotionNote}`
-                : result.text;
+              const changedByCheck = checksInCopy ? filesWithin(wtLease!.worktreePath, result.filesModified ?? []) : [];
+              const notice =
+                promotionNote ??
+                (changedByCheck.length > 0
+                  ? `This check changed files in its own copy only. The project does not have these changes: ${changedByCheck.join(", ")}`
+                  : null);
+              const rawArtifactText = notice ? `${result.text.trimEnd()}\n\n### Transactional Refinery Notice\n- ${notice}` : result.text;
 
               const artifact = buildBlackboardArtifact({
                 artifactId,
@@ -6017,6 +6473,8 @@ export async function runOrchestratorEngine(
                 hostEscapeDetected,
                 createdAt: rec.endedAt,
               });
+              // What the copy shows is certain; what the report says of its files is not.
+              if (candidateBundle || checksInCopy) artifact.filesModified = authoritativeFilesModified;
               if (computed?.program !== undefined) {
                 artifact.program = computed.program;
                 if (computed.notes.length > 0 || checksItself(computed.program)) artifact.programNotes = computed.notes;
@@ -6066,13 +6524,16 @@ export async function runOrchestratorEngine(
                     unavailableAgentKeys: currentUnavailableAgentKeys,
                   })
                 ) {
+                  const targetDispatch = view.waves
+                    .flatMap((w) => w.dispatches)
+                    .find((d) => d.artifactId === targetArt.artifactId);
                   recordCalibrationOutcome({
                     ex: targetEx,
                     mode: targetArt.mode,
                     passed: artifact.verdict === "verified",
                     confidence: targetArt.confidence,
                     certainty: targetArt.certainty,
-                    tokens: callTokens,
+                    tokens: targetDispatch?.usage?.totalTokens ?? 0,
                     timestamp: rec.endedAt,
                   });
                 }
@@ -6192,6 +6653,21 @@ export async function runOrchestratorEngine(
               }
 
               view.blackboard.push(artifact);
+              const checkedAgentKey = view.blackboard.find((a) => a.artifactId === artifact.verifiedArtifactId)?.agentKey;
+              if (
+                artifact.criterionResults &&
+                view.missionChecklist &&
+                checkedAgentKey !== undefined &&
+                isIndependentVerification({
+                  verifierAgentKey: artifact.agentKey,
+                  targetAgentKey: checkedAgentKey,
+                  executors: blueprint.executors,
+                  allowSingleExecutorSelfAudit: false,
+                  unavailableAgentKeys: currentUnavailableAgentKeys,
+                })
+              ) {
+                view.missionChecklist = enterCriterionChecks(view.missionChecklist, artifact.criterionResults, artifact.wave);
+              }
               if (candidateBundle && heldChecks && txnRun && deps.txnManager?.changedFiles) {
                 heldVersions.set(artifactId, {
                   artifact,
@@ -6780,10 +7256,13 @@ export async function runOrchestratorEngine(
             if (!stripBaselineTests || candidate.touchedBaselineTests.length === 0) return;
             artifact.content = `${artifact.content.trimEnd()}\n\n### Transactional Refinery Notice\n- Changes to existing tests were not applied to the project: ${candidate.touchedBaselineTests.join(", ")}`;
           };
+          const rankedPromotions = [...pendingWavePromotions].sort((a, b) =>
+            compareHarborCandidates(a.artifact, b.artifact),
+          );
           const acceptedEntries: typeof pendingWavePromotions = [];
           const acceptedCandidates: CandidatePatchBundle[] = [];
 
-          for (const entry of pendingWavePromotions) {
+          for (const entry of rankedPromotions) {
             const compat = await deps.txnManager.checkMergeCompatibility(txnRun, [
               ...acceptedCandidates,
               entry.candidate,
@@ -6796,6 +7275,11 @@ export async function runOrchestratorEngine(
             }
             acceptedEntries.push(entry);
             acceptedCandidates.push(entry.candidate);
+          }
+
+          const bestAccepted = selectBestHarborCandidate(acceptedEntries.map((e) => e.artifact));
+          if (bestAccepted?.harbor) {
+            view.harborSummary = bestAccepted.harbor;
           }
 
           let anyPromoted = false;
@@ -6904,7 +7388,12 @@ export async function runOrchestratorEngine(
           sections.push(``, `### Partial Output`, salvage.text);
         }
         if (salvage.toolTrace.length > 0) {
-          sections.push(``, `### Completed Tool Trace`, ...salvage.toolTrace.map((t) => `- ${t}`));
+          const cleanedTrace = salvage.toolTrace
+            .map((t) => sanitizeToolTraceLocator(t)?.snippet ?? null)
+            .filter((t): t is string => Boolean(t));
+          if (cleanedTrace.length > 0) {
+            sections.push(``, `### Completed Tool Trace`, ...cleanedTrace.map((t) => `- ${t}`));
+          }
         }
         sections.push(``, `### Uncertainties`, `- Executor failed before completing full turn: ${rec.error ?? rec.status}`, ``, `Confidence: low`);
         const artifactId = `A${nextArtifactNumber++}`;
@@ -7487,10 +7976,14 @@ export async function runOrchestratorEngine(
     view.claimPool = finalClaimPool;
 
     if (enforceSelectedParticipation) {
+      // A check that led to a repair no longer stands once the repair does, but its author has contributed.
+      const builtOn = new Set(
+        view.waves.flatMap((w) => w.dispatches.flatMap((d) => (d.status === "completed" ? d.dependsOnArtifacts : []))),
+      );
       const missingFinal = getUnutilizedSelectedExecutors({
         executors: blueprint.executors,
         blackboard: activeArts,
-      });
+      }).filter((e) => !view.blackboard.some((a) => a.agentKey === e.agentKey && builtOn.has(a.artifactId)));
       if (missingFinal.length > 0) {
         const missingNote = `Selected executor(s) contributed 0 active artifacts: ${missingFinal.map((e) => `${e.callsign} (${e.displayLabel})`).join(", ")}.`;
         partialReason = partialReason ? `${partialReason} ${missingNote}` : missingNote;
@@ -7532,6 +8025,7 @@ export async function runOrchestratorEngine(
         });
       }
     }
+    view.synthesisCoherence = withOpenCriteria(view.synthesisCoherence, view.missionChecklist, view.harborSummary);
 
     finalizeEpisodeLearning();
     // A converging project run applies one result and says in its answer what was wrong with it, if anything.

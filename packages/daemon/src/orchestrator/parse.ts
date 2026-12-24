@@ -6,6 +6,7 @@ import type {
   AtomicClaim,
   ClaimJudgment,
   CompiledExecutorSpec,
+  CriterionEvaluationRecord,
   EvidenceSourceRef,
   ExecutorMode,
   OrchestratorArtifact,
@@ -34,13 +35,27 @@ export const ORCHESTRATOR_CLAIM_JUDGMENT_JSON_SCHEMA = {
 export const ORCHESTRATOR_VERDICT_JSON_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["verdict", "rationale", "keyFindings", "counterexamples", "confidence"],
+  required: ["verdict", "rationale", "keyFindings", "counterexamples", "confidence", "criterionResults"],
   properties: {
     verdict: { type: "string", enum: ["verified", "issues-found", "contradicted"] },
     rationale: { type: "string" },
     keyFindings: { type: "array", items: { type: "string" } },
     counterexamples: { type: "array", items: { type: "string" } },
     confidence: { type: "string", enum: ["high", "medium", "low"] },
+    criterionResults: {
+      type: ["array", "null"],
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["criterionId", "satisfied", "rationale", "evidenceSource"],
+        properties: {
+          criterionId: { type: "string" },
+          satisfied: { type: "boolean" },
+          rationale: { type: "string" },
+          evidenceSource: { type: ["string", "null"] },
+        },
+      },
+    },
   },
 } as const;
 
@@ -75,6 +90,7 @@ export const ORCHESTRATOR_WAVE_JSON_SCHEMA = {
           "instructions",
           "mode",
           "dependsOnArtifacts",
+          "dependsOnDispatchIndices",
           "verifyArtifactId",
           "expectedOutput",
           "perspective",
@@ -89,6 +105,7 @@ export const ORCHESTRATOR_WAVE_JSON_SCHEMA = {
           instructions: { type: "string" },
           mode: { type: "string", enum: ["workspace-write", "read-only", "pure-inference", "visual"] },
           dependsOnArtifacts: { type: "array", items: { type: "string" } },
+          dependsOnDispatchIndices: { type: ["array", "null"], items: { type: "integer" } },
           verifyArtifactId: { type: ["string", "null"] },
           expectedOutput: { type: ["string", "null"] },
           perspective: { type: ["string", "null"] },
@@ -106,10 +123,12 @@ export const ORCHESTRATOR_WAVE_JSON_SCHEMA = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["id", "label", "status", "evidenceArtifactIds"],
+        required: ["id", "label", "checkableCriterion", "kind", "status", "evidenceArtifactIds"],
         properties: {
           id: { type: "string" },
           label: { type: "string" },
+          checkableCriterion: { type: ["string", "null"] },
+          kind: { type: ["string", "null"], enum: ["constraint", "evidence", "method", "analysis", null] },
           status: { type: "string", enum: ["pending", "in-progress", "verified", "blocked"] },
           evidenceArtifactIds: { type: "array", items: { type: "string" } },
         },
@@ -203,6 +222,144 @@ export function isIndependentVerification(params: {
     }
   }
   return true;
+}
+
+const PLACEHOLDER_EVIDENCE_VALUES = new Set([
+  "",
+  "none",
+  "n/a",
+  "na",
+  "nil",
+  "null",
+  "nothing",
+  "no files modified",
+  "no files changed",
+  "no files touched",
+  "no uncertainties",
+  "no open uncertainties",
+  "unknown",
+  "tbd",
+  "-",
+  "--",
+  "—",
+]);
+
+function safeSliceEnd(text: string, end: number): number {
+  if (
+    end > 0 &&
+    end < text.length &&
+    text.charCodeAt(end - 1) >= 0xd800 &&
+    text.charCodeAt(end - 1) <= 0xdbff &&
+    text.charCodeAt(end) >= 0xdc00 &&
+    text.charCodeAt(end) <= 0xdfff
+  ) {
+    return end - 1;
+  }
+  return end;
+}
+
+export function clipAtWordBoundary(text: string, maxChars: number): string {
+  const clean = text.trim();
+  if (maxChars <= 0) return "";
+  if (clean.length <= maxChars) return clean;
+  if (maxChars === 1) return clean.slice(0, safeSliceEnd(clean, 1));
+  const limit = safeSliceEnd(clean, maxChars - 1);
+  const slice = clean.slice(0, limit);
+  const minKeep = Math.floor(limit * 0.6);
+  let cut = -1;
+  for (let i = slice.length - 1; i >= minKeep; i -= 1) {
+    const ch = slice[i]!;
+    if ((ch === "." || ch === "!" || ch === "?") && (i === slice.length - 1 || /\s/.test(slice[i + 1]!))) {
+      cut = i + 1;
+      break;
+    }
+  }
+  if (cut < minKeep) {
+    const lastSpace = slice.search(/\s+\S*$/);
+    if (lastSpace >= minKeep) {
+      cut = lastSpace;
+    }
+  }
+  const baseEnd = cut >= minKeep ? safeSliceEnd(slice, cut) : slice.length;
+  const base = slice.slice(0, baseEnd).trimEnd();
+  return base.length < clean.length ? `${base}…` : base;
+}
+
+export function isPlaceholderEvidenceValue(raw: string): boolean {
+  const norm = raw
+    .trim()
+    .replace(/^[`*_~"'(\[]+|[`*_~"')\]]+$/g, "")
+    .replace(/[.,;:!?]+$/g, "")
+    .replace(/^[`*_~"'(\[]+|[`*_~"')\]]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+  return PLACEHOLDER_EVIDENCE_VALUES.has(norm);
+}
+
+const SHELL_TOOL_NAMES = new Set(["shell", "bash", "sh", "exec", "run_command", "command", "terminal"]);
+const SHELL_TARGET_RE =
+  /(?:[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)+(?:\.[a-zA-Z0-9]{1,8})?(?::\d+(?:-\d+)?)?|\b[a-zA-Z0-9_.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|sh|rs|go|json|yaml|yml|toml|md|csv|tsv|txt|log)\b|(?:npm|pnpm|yarn)\s+(?:test|run\s+[\w:-]+)|node\s+--test(?:\s+\S+)?|pytest(?:\s+\S+)?|vitest(?:\s+\S+)?|jest(?:\s+\S+)?|cargo\s+test(?:\s+\S+)?)/i;
+const SHELL_BOILERPLATE_RE = /^(?:ls|pwd|cd|echo|true|false|which|type|whoami|date|uname|env|printenv)(?:\s|$)/i;
+
+export function sanitizeToolTraceLocator(raw: string): { locator: string; snippet: string } | null {
+  const clean = raw.trim();
+  if (!clean || isPlaceholderEvidenceValue(clean)) return null;
+  if (/^running\s+[\w.:-]+(?:\s*=>\s*(?:none\.?|n\/a|null|))?$/i.test(clean)) {
+    return null;
+  }
+
+  const arrowIdx = clean.indexOf(" => ");
+  const head = (arrowIdx >= 0 ? clean.slice(0, arrowIdx) : clean).trim();
+  const tail = (arrowIdx >= 0 ? clean.slice(arrowIdx + 4) : "").trim();
+  const meaningfulTail = tail && !isPlaceholderEvidenceValue(tail) ? tail : "";
+
+  if (/^running\s+/i.test(head) && !meaningfulTail) {
+    return null;
+  }
+
+  const colonMatch = /^([a-zA-Z_][\w.-]{0,40})\s*:\s*(.*)$/.exec(head);
+  const spaceMatch = !colonMatch ? /^([a-zA-Z_][\w.-]{0,40})\s+(.+)$/.exec(head) : null;
+  const toolName = (colonMatch?.[1] ?? spaceMatch?.[1] ?? "").trim();
+  const rawTarget = (colonMatch?.[2] ?? spaceMatch?.[2] ?? head).trim();
+
+  if (toolName && SHELL_TOOL_NAMES.has(toolName.toLowerCase())) {
+    const targetMatch = SHELL_TARGET_RE.exec(rawTarget);
+    if (targetMatch) {
+      const locator = clipAtWordBoundary(`shell: ${targetMatch[0].trim()}`, 120);
+      const snippet = meaningfulTail
+        ? clipAtWordBoundary(`${locator} => ${meaningfulTail}`, 280)
+        : clipAtWordBoundary(locator, 280);
+      return { locator, snippet };
+    }
+    if (!meaningfulTail || SHELL_BOILERPLATE_RE.test(rawTarget) || isPlaceholderEvidenceValue(rawTarget)) {
+      return null;
+    }
+    const locator = clipAtWordBoundary(`shell: ${rawTarget}`, 120);
+    return {
+      locator,
+      snippet: clipAtWordBoundary(`${locator} => ${meaningfulTail}`, 280),
+    };
+  }
+
+  if (toolName) {
+    const target = isPlaceholderEvidenceValue(rawTarget) ? "" : rawTarget;
+    if (!target && !meaningfulTail) return null;
+    const locator = target
+      ? clipAtWordBoundary(`${toolName}: ${target}`, 120)
+      : clipAtWordBoundary(toolName, 120);
+    const snippet = meaningfulTail
+      ? clipAtWordBoundary(`${locator} => ${meaningfulTail}`, 280)
+      : clipAtWordBoundary(locator, 280);
+    return { locator, snippet };
+  }
+
+  if (isPlaceholderEvidenceValue(head) && !meaningfulTail) return null;
+  const locator = clipAtWordBoundary(head, 120);
+  const snippet = meaningfulTail
+    ? clipAtWordBoundary(`${locator} => ${meaningfulTail}`, 280)
+    : clipAtWordBoundary(locator, 280);
+  return { locator, snippet };
 }
 
 export function stripThinkBlocks(raw: string): string {
@@ -879,6 +1036,15 @@ export function parseWaveDecision(
       const rawSt = typeof rec["status"] === "string" ? rec["status"].trim().toLowerCase() : "pending";
       const status: OrchestratorMissionItem["status"] =
         rawSt === "verified" || rawSt === "in-progress" || rawSt === "blocked" ? rawSt : "pending";
+      const rawCheckable =
+        typeof rec["checkableCriterion"] === "string" && rec["checkableCriterion"].trim()
+          ? clipAtWordBoundary(rec["checkableCriterion"].trim(), 240)
+          : undefined;
+      const rawKind = typeof rec["kind"] === "string" ? rec["kind"].trim().toLowerCase() : "";
+      const kind: OrchestratorMissionItem["kind"] =
+        rawKind === "constraint" || rawKind === "evidence" || rawKind === "method" || rawKind === "analysis"
+          ? rawKind
+          : undefined;
       const evidenceArtifactIds = Array.isArray(rec["evidenceArtifactIds"])
         ? rec["evidenceArtifactIds"]
             .filter((x): x is string => typeof x === "string")
@@ -888,6 +1054,8 @@ export function parseWaveDecision(
       missionChecklist.push({
         id,
         label,
+        ...(rawCheckable ? { checkableCriterion: rawCheckable } : {}),
+        ...(kind ? { kind } : {}),
         status,
         ...(evidenceArtifactIds && evidenceArtifactIds.length > 0 ? { evidenceArtifactIds } : {}),
       });
@@ -994,8 +1162,8 @@ function extractSectionLines(text: string, headingPattern: RegExp): string[] {
       const remainder = (boldHeadingMatch[2] ?? "").replace(/^\s*:\s*/, "").trim();
       if (headingPattern.test(label)) {
         capturing = true;
-        if (remainder && remainder.toLowerCase() !== "none" && remainder !== "—") {
-          out.push(remainder.slice(0, 320));
+        if (remainder && !isPlaceholderEvidenceValue(remainder)) {
+          out.push(clipAtWordBoundary(remainder, 400));
           if (out.length >= 12) break;
         }
         continue;
@@ -1008,8 +1176,8 @@ function extractSectionLines(text: string, headingPattern: RegExp): string[] {
       const remainder = (plainLabelMatch[2] ?? "").trim();
       if (headingPattern.test(label)) {
         capturing = true;
-        if (remainder && remainder.toLowerCase() !== "none" && remainder !== "—") {
-          out.push(remainder.slice(0, 320));
+        if (remainder && !isPlaceholderEvidenceValue(remainder)) {
+          out.push(clipAtWordBoundary(remainder, 400));
           if (out.length >= 12) break;
         }
         continue;
@@ -1023,8 +1191,8 @@ function extractSectionLines(text: string, headingPattern: RegExp): string[] {
       break;
     }
     const bullet = trimmed.replace(/^[-*•]\s+|^\d+\.\s+/, "").trim();
-    if (bullet && bullet.toLowerCase() !== "none" && bullet !== "—") {
-      out.push(bullet.slice(0, 320));
+    if (bullet && !isPlaceholderEvidenceValue(bullet)) {
+      out.push(clipAtWordBoundary(bullet, 400));
     }
     if (out.length >= 12) break;
   }
@@ -1083,6 +1251,63 @@ function tryExtractJsonVerdict(text: string): VerificationVerdict | null {
       }
     } catch {
       /* ignore malformed JSON candidates */
+    }
+  }
+  return null;
+}
+
+function tryExtractVerdictCriterionResults(content: string): CriterionEvaluationRecord[] | null {
+  const candidates: string[] = [];
+  const fenceRe = /```(?:json)?\s*([\s\S]*?)```/gi;
+  const fenced: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = fenceRe.exec(content)) !== null) {
+    if (match[1]?.trim()) fenced.push(match[1].trim());
+  }
+  for (let i = fenced.length - 1; i >= 0; i -= 1) {
+    candidates.push(fenced[i]!);
+  }
+  const trimmed = content.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    candidates.push(trimmed);
+  }
+  const allBalanced = extractAllBalancedJson(content);
+  for (let i = allBalanced.length - 1; i >= 0; i -= 1) {
+    candidates.push(allBalanced[i]!);
+  }
+
+  for (const cand of candidates) {
+    if (!cand.includes("criterionResults")) continue;
+    for (const attempt of [cand, sanitizeJsonCandidate(cand)]) {
+      try {
+        const parsed = JSON.parse(attempt) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        const rawList = (parsed as Record<string, unknown>)["criterionResults"];
+        if (!Array.isArray(rawList)) continue;
+        const out: CriterionEvaluationRecord[] = [];
+        for (const item of rawList) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+          const rec = item as Record<string, unknown>;
+          const criterionId = typeof rec["criterionId"] === "string" ? rec["criterionId"].trim() : "";
+          if (!criterionId || typeof rec["satisfied"] !== "boolean") continue;
+          const rationale =
+            typeof rec["rationale"] === "string" ? clipAtWordBoundary(rec["rationale"], 400) : "";
+          const rawEv = rec["evidenceSource"];
+          const evidenceSource =
+            typeof rawEv === "string" && rawEv.trim() && !isPlaceholderEvidenceValue(rawEv)
+              ? clipAtWordBoundary(rawEv.trim(), 200)
+              : null;
+          out.push({
+            criterionId,
+            satisfied: rec["satisfied"],
+            rationale,
+            ...(evidenceSource !== null ? { evidenceSource } : rawEv === null ? { evidenceSource: null } : {}),
+          });
+        }
+        if (out.length > 0) return out;
+      } catch {
+        // Try next candidate
+      }
     }
   }
   return null;
@@ -1165,13 +1390,13 @@ export function extractVerdict(text: string, isVerification: boolean): Verificat
 
 function buildCompactSummary(text: string, keyFindings: readonly string[]): string {
   if (keyFindings.length > 0) {
-    return keyFindings.slice(0, 2).join(" · ").slice(0, 280);
+    return clipAtWordBoundary(keyFindings.slice(0, 2).join(" · "), 280);
   }
   const paragraphs = stripThinkBlocks(text)
     .split(/\n{2,}/)
     .map((p) => p.replace(/^#+\s*/, "").replace(/\s+/g, " ").trim())
     .filter((p) => p.length > 0 && !p.startsWith("```"));
-  return (paragraphs[0] ?? text.trim()).slice(0, 280);
+  return clipAtWordBoundary(paragraphs[0] ?? text.trim(), 280);
 }
 
 const SIGNED_TOKEN_RE = /(?:^|[\s(,;\[])([+-][A-Za-z][A-Za-z0-9_-]{1,24})\b/g;
@@ -1305,8 +1530,8 @@ function tryExtractTier1JsonBlock(text: string): {
         const cleanStrList = (val: unknown, cap = 12): string[] =>
           Array.isArray(val)
             ? val
-                .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-                .map((x) => x.trim().slice(0, 320))
+                .filter((x): x is string => typeof x === "string" && !isPlaceholderEvidenceValue(x))
+                .map((x) => clipAtWordBoundary(x, 400))
                 .slice(0, cap)
             : [];
 
@@ -1314,8 +1539,8 @@ function tryExtractTier1JsonBlock(text: string): {
         const counterexamples = cleanStrList(rec["counterexamples"], 8);
         const rawClaims = Array.isArray(rec["claims"]) ? rec["claims"] : [];
         const stringClaims = rawClaims
-          .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-          .map((x) => x.trim().slice(0, 320));
+          .filter((x): x is string => typeof x === "string" && !isPlaceholderEvidenceValue(x))
+          .map((x) => clipAtWordBoundary(x, 400));
         const rawAtomicClaims: Array<{
           statement: string;
           polarity?: AtomicClaim["polarity"];
@@ -1325,7 +1550,10 @@ function tryExtractTier1JsonBlock(text: string): {
         for (const item of [...(Array.isArray(rec["atomicClaims"]) ? rec["atomicClaims"] : []), ...rawClaims]) {
           if (!item || typeof item !== "object" || Array.isArray(item)) continue;
           const cr = item as Record<string, unknown>;
-          const statement = typeof cr["statement"] === "string" ? cr["statement"].trim().slice(0, 360) : "";
+          const statement =
+            typeof cr["statement"] === "string" && !isPlaceholderEvidenceValue(cr["statement"])
+              ? clipAtWordBoundary(cr["statement"], 480)
+              : "";
           if (!statement) continue;
           const pol = cr["polarity"] === "assert" || cr["polarity"] === "caveat" || cr["polarity"] === "refute"
             ? cr["polarity"]
@@ -1340,7 +1568,7 @@ function tryExtractTier1JsonBlock(text: string): {
         }
         const mergedClaims = [
           ...stringClaims,
-          ...rawAtomicClaims.map((c) => c.statement.slice(0, 320)),
+          ...rawAtomicClaims.map((c) => clipAtWordBoundary(c.statement, 400)),
         ].slice(0, 12);
         const uncertainties = [
           ...cleanStrList(rec["uncertainties"], 12),
@@ -1356,11 +1584,14 @@ function tryExtractTier1JsonBlock(text: string): {
         }> = [];
         if (Array.isArray(rec["evidenceSources"])) {
           for (const es of rec["evidenceSources"]) {
-            if (typeof es === "string" && es.trim()) {
+            if (typeof es === "string" && !isPlaceholderEvidenceValue(es)) {
               rawEvidenceSources.push({ locator: es.trim().slice(0, 200) });
             } else if (es && typeof es === "object" && !Array.isArray(es)) {
               const er = es as Record<string, unknown>;
-              const locator = typeof er["locator"] === "string" ? er["locator"].trim().slice(0, 200) : "";
+              const locator =
+                typeof er["locator"] === "string" && !isPlaceholderEvidenceValue(er["locator"])
+                  ? er["locator"].trim().slice(0, 200)
+                  : "";
               if (!locator) continue;
               const kind =
                 er["kind"] === "file" ||
@@ -1371,10 +1602,11 @@ function tryExtractTier1JsonBlock(text: string): {
                 er["kind"] === "reasoning"
                   ? er["kind"]
                   : undefined;
+              const rawSnippet = typeof er["snippet"] === "string" ? er["snippet"].trim() : "";
               rawEvidenceSources.push({
                 kind,
                 locator,
-                snippet: typeof er["snippet"] === "string" ? er["snippet"].trim().slice(0, 280) : undefined,
+                snippet: rawSnippet && !isPlaceholderEvidenceValue(rawSnippet) ? clipAtWordBoundary(rawSnippet, 280) : undefined,
                 verifiedByTool: typeof er["verifiedByTool"] === "boolean" ? er["verifiedByTool"] : undefined,
               });
             }
@@ -1404,6 +1636,19 @@ function tryExtractTier1JsonBlock(text: string): {
  * full content, inline visual Markdown links, modified files, uncertainties, atomic claims,
  * evidence source refs, and verification verdict.
  */
+/** The path that an entry in a report's list of files begins with, or null if it is a sentence. */
+function listedPath(entry: string): string | null {
+  const path = entry
+    .trim()
+    .split(/\s+/)[0]!
+    .replace(/^[`"'*([]+/, "")
+    .replace(/\]\(.*$/, "")
+    .replace(/[`"'*)\],;:.]+$/, "")
+    .replace(/:\d+(?:-\d+)?$/, "");
+  const isPath = /[\\/]|^\.\w|\w{2,}\.[a-z]\w{0,7}$/i.test(path) || /^(?:Makefile|Dockerfile|LICENSE|README|Gemfile|Rakefile|Procfile)$/.test(path);
+  return isPath && !isPlaceholderEvidenceValue(path) ? path : null;
+}
+
 export function buildBlackboardArtifact(params: {
   artifactId: string;
   wave: number;
@@ -1574,7 +1819,7 @@ export function buildBlackboardArtifact(params: {
       const seenClips = new Set<string>(proseFindings);
       for (const item of scored) {
         if (picked.length >= slots) break;
-        const clipped = item.sentence.slice(0, 320);
+        const clipped = clipAtWordBoundary(item.sentence, 400);
         if (!seenClips.has(clipped)) {
           seenClips.add(clipped);
           picked.push({ idx: item.idx, clipped });
@@ -1592,7 +1837,7 @@ export function buildBlackboardArtifact(params: {
       for (const sentence of candidateLines) {
         if (hedgeOut.length >= 6) break;
         if (EPISTEMIC_HEDGE_RE.test(sentence)) {
-          const clipped = sentence.slice(0, 320);
+          const clipped = clipAtWordBoundary(sentence, 400);
           if (!hedgeOut.includes(clipped)) {
             hedgeOut.push(clipped);
           }
@@ -1612,12 +1857,12 @@ export function buildBlackboardArtifact(params: {
   }
 
   const filesSet = new Set<string>([
-    ...(params.extraFilesModified ?? []),
-    ...parsedFiles.map((f) => f.replace(/^`|`$/g, "").split(/\s+/)[0] ?? f).filter(Boolean),
+    ...(params.extraFilesModified ?? []).filter((f) => !isPlaceholderEvidenceValue(f)),
+    ...parsedFiles.flatMap((entry) => listedPath(entry) ?? []),
   ]);
   const filesReadSet = new Set<string>([
-    ...(params.extraFilesRead ?? []),
-    ...extractFileReferencesFromText(content).filter((f) => !filesSet.has(f)),
+    ...(params.extraFilesRead ?? []).filter((f) => !isPlaceholderEvidenceValue(f)),
+    ...extractFileReferencesFromText(content).filter((f) => !filesSet.has(f) && !isPlaceholderEvidenceValue(f)),
   ]);
 
   const certainty = params.certainty ?? null;
@@ -1625,6 +1870,11 @@ export function buildBlackboardArtifact(params: {
   const confidence = params.salvagedPartial ? "low" : certainty?.shouldVerify === true ? "low" : parsedConf;
   const verdictMeta = classifyVerificationVerdict(content, Boolean(params.verifyArtifactId));
   const verdict = verdictMeta.verdict;
+  const criterionResults = tryExtractVerdictCriterionResults(content);
+  const rubricScore =
+    criterionResults && criterionResults.length > 0
+      ? criterionResults.filter((c) => c.satisfied).length / criterionResults.length
+      : undefined;
   const summary = buildCompactSummary(content, keyFindings);
   const filesModified = [...filesSet];
   const filesRead = [...filesReadSet];
@@ -1634,6 +1884,7 @@ export function buildBlackboardArtifact(params: {
   const seenSourceKeys = new Set<string>();
   const pushSource = (ref: Omit<EvidenceSourceRef, "sourceId">): void => {
     if (evidenceSources.length >= 32) return;
+    if (isPlaceholderEvidenceValue(ref.locator)) return;
     const normKey = `${ref.kind}:${ref.locator.toLowerCase()}`;
     if (seenSourceKeys.has(normKey)) return;
     seenSourceKeys.add(normKey);
@@ -1670,12 +1921,12 @@ export function buildBlackboardArtifact(params: {
     });
   }
   for (const tr of params.toolTrace ?? []) {
-    const clean = tr.trim();
-    if (!clean) continue;
+    const sanitized = sanitizeToolTraceLocator(tr);
+    if (!sanitized) continue;
     pushSource({
       kind: "tool",
-      locator: clean.slice(0, 120),
-      snippet: clean.slice(0, 280),
+      locator: sanitized.locator,
+      snippet: sanitized.snippet,
       verifiedByTool: true,
     });
   }
@@ -1738,7 +1989,7 @@ export function buildBlackboardArtifact(params: {
         agentKey: params.executor.agentKey,
         canonicalModelId,
         correlationGroup,
-        statement: rc.statement.slice(0, 360),
+        statement: clipAtWordBoundary(rc.statement, 480),
         polarity: rc.polarity ?? inferClaimPolarity(rc.statement),
         confidence: rc.confidence ?? confidence,
         evidenceSourceIds:
@@ -1751,8 +2002,8 @@ export function buildBlackboardArtifact(params: {
   } else {
     const claimTexts = (explicitClaims.length > 0 ? explicitClaims : keyFindings).slice(0, 16);
     for (const text of claimTexts) {
-      const statement = text.trim().slice(0, 360);
-      if (!statement) continue;
+      const statement = clipAtWordBoundary(text, 480);
+      if (!statement || isPlaceholderEvidenceValue(statement)) continue;
       atomicClaims.push({
         claimId: `${params.artifactId}:C${atomicClaims.length + 1}`,
         artifactId: params.artifactId,
@@ -1816,6 +2067,7 @@ export function buildBlackboardArtifact(params: {
           verdictParseAmbiguous: verdictMeta.ambiguous,
         }
       : {}),
+    ...(criterionResults && criterionResults.length > 0 ? { criterionResults, rubricScore } : {}),
     decisionDigest,
     createdAt: params.createdAt,
   };

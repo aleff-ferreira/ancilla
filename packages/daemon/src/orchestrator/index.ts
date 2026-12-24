@@ -7,6 +7,7 @@ export * from "./parse.js";
 export * from "./programs.js";
 export * from "./prompts.js";
 export * from "./resilience.js";
+export * from "./copyPaths.js";
 export * from "./engine.js";
 export * from "./benchmark.js";
 export * from "./mixedBenchmark.js";
