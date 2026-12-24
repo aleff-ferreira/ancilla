@@ -5,6 +5,7 @@
 ### Fixed
 
 - **The API agent's shell tool says how a command really ended (`packages/server/src/providers/apiAgentHost.ts`, `packages/daemon/src/providers/processTree.ts`).** A command that was killed, as in a crash, read as `exit 0`. A server that a command started with `&` held the call for as long as it ran, past the time limit and through a cancel. Now the call answers when the command has ended, and the server goes on running. At the time limit, or when you cancel, everything that the running command started is stopped, also what ignores the first request.
+- **A check that is killed while the assistant changes a project counts as failed (`packages/server/src/assistant/brain-step.ts`).** A test run or a build that was killed, as when it runs out of memory, read as `exit error` and did not count as a failure, and nor did one that could not be started: the assistant was not warned when it ran the same check again to no effect. Both count now, and a killed check names the signal.
 
 ## 1.2.0
 
