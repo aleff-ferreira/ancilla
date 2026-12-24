@@ -824,8 +824,8 @@ describe("M3 Area 5: Coding tools, malformed JSON feedback, PGID shell kill, web
       if (process.platform !== "win32") {
         const spawnedPid = Number((await readFile(pidFile, "utf8")).trim());
         assert.ok(Number.isFinite(spawnedPid) && spawnedPid > 0);
-        await new Promise((r) => setTimeout(r, 150));
-        assert.throws(() => process.kill(spawnedPid, 0));
+        // Well before its 30 seconds are over. In a container it may stay in the process table for a while after it has ended.
+        await waitFor(() => hasEnded(spawnedPid), "the background sleep to be stopped", 10_000);
       }
 
       await host.close();
