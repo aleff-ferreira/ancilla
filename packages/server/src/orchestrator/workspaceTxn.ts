@@ -1133,6 +1133,8 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
           : "";
       useGitWorktree = Boolean(realTop && realTop === repoRoot);
     }
+    // Git that was cut off has not said that this is no repository. Copying the whole folder instead would hold up the end.
+    if (params.signal?.aborted) throw new Error("the run has been stopped");
 
     if (useGitWorktree) {
       const commonDirRes = await execGit(repoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
@@ -2960,7 +2962,19 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       if (!run.baseTree || !tree) return { promoted: false, filesPromoted: [], conflicts: [], reason: "its files are gone" };
       return this.promoteTree(run, tree, options.whenApplied);
     }
-    const changes = (candidate.shadowChanges ?? []).filter((c) => !withoutTests || !Object.hasOwn(run.baselineTestManifest, c.relPath));
+    return this.promoteFolderChanges(run, [candidate], options);
+  }
+
+  /** In a folder without git, brings in what candidates changed that have no file in common. */
+  private async promoteFolderChanges(
+    run: TxnRunHandle,
+    candidates: readonly CandidatePatchBundle[],
+    options: PromotionOptions,
+  ): Promise<PromotionResult> {
+    const withoutTests = options.stripBaselineTests !== false;
+    const changes = candidates
+      .flatMap((c) => c.shadowChanges ?? [])
+      .filter((c) => !withoutTests || !Object.hasOwn(run.baselineTestManifest, c.relPath));
     const byPath = new Map(changes.map((c) => [c.relPath, c]));
     return this.applyToProject(
       run,
@@ -3082,14 +3096,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       return this.promoteTree(run, accTree, options.whenApplied);
     }
 
-    // Non-git shadow batch promotion: verify all touched files have no concurrent edits first, then apply sequentially.
-    const allPromoted: string[] = [];
-    for (const cand of candidates) {
-      const res = await this.promoteCandidate(run, cand, options);
-      if (!res.promoted) return res;
-      allPromoted.push(...res.filesPromoted);
-    }
-    return { promoted: true, filesPromoted: [...new Set(allPromoted)], conflicts: [] };
+    return this.promoteFolderChanges(run, candidates, options);
   }
 
   /**

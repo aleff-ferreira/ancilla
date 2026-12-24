@@ -6665,17 +6665,19 @@ export class AncillaServer {
   }
 
   /**
-   * Closes everything, in the order the data needs: the research runs first, then the hosts and the rest at once,
-   * the listener, the store, and the folder's lock last. With `freePortFirst` the listener goes right away instead,
-   * before the hosts are waited for: the desktop shell's next launch then finds the port free while this one winds
-   * down (it waits on the lock, whose record says the close has begun). Requests get no 503 in that mode, which is why
-   * the command line's signals keep the default.
+   * Closes everything, in the order the data needs: the Orchestrator's and the research runs first, then the hosts and
+   * the rest at once, the listener, the store, and the folder's lock last. With `freePortFirst` the listener goes right
+   * away instead, before the hosts are waited for: the desktop shell's next launch then finds the port free while this
+   * one winds down (it waits on the lock, whose record says the close has begun). Requests get no 503 in that mode,
+   * which is why the command line's signals keep the default.
    */
   async close(options: { freePortFirst?: boolean } = {}): Promise<void> {
     this.closed = true;
     // First of all: a launcher waiting on this folder reads the record, and keeps waiting instead of refusing.
     this.ownerLock.markClosing();
     this.shutdownSignal.abort();
+    // Before the agents' turns, the listener and the hosts go: what fails because of that would look like how a run went.
+    void this.orchestratorJobs?.beginClose();
     if (options.freePortFirst) {
       // Interrupt in-process API agent turns BEFORE tearing down loopback listener sockets
       // so turns calling /api/mesh/v1/* settle cleanly as 'cancelled' rather than racing socket drops.

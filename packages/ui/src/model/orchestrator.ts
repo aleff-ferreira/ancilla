@@ -438,6 +438,10 @@ function dispatchProgressScore(run: OrchestratorRunView): number {
  * (e.g., an HTTP POST response returning `queued / initializing` after SSE already delivered `running / planning`).
  */
 function isStaleRunSnapshot(current: OrchestratorRunView, candidate: OrchestratorRunView): boolean {
+  // A run starts again when it is resumed, and may start over: then there is less of it than before, but it is newer.
+  if (current.startedAt && candidate.startedAt && current.startedAt !== candidate.startedAt) {
+    return candidate.startedAt < current.startedAt;
+  }
   if (orchestratorEnded(current) && orchestratorLive(candidate)) {
     // Allow an explicitly resumed interrupted run to transition back to live running across HTTP & SSE updates.
     if (
