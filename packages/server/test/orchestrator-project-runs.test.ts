@@ -978,6 +978,24 @@ describe("Orchestrator runs in a project", () => {
     assert.ok(durable[0]!.versions?.appliedArtifactId);
   });
 
+  it("records the changes of a planned round as soon as they are in the project, and takes them back if it cannot", async () => {
+    const config = { executionRegime: "coordinated-team", verificationPolicy: "off", maxWaves: 1, executors: TEAM.slice(0, 2) } as const;
+    const agents = { strong: edit("src/add.mjs", FIXED), small: edit("src/other.mjs", "export const other = 2;\n") };
+    const team = (repo: string, cannotSave = false) =>
+      run({ repo, agents, config, cannotSave, plans: [[{ agentKey: "strong", mode: "workspace-write" }, { agentKey: "small", mode: "workspace-write" }]] });
+
+    const repo = project();
+    const { durable } = await team(repo);
+    assert.deepEqual([read(repo, "src/add.mjs"), read(repo, "src/other.mjs")], [FIXED, "export const other = 2;\n"]);
+    assert.deepEqual(durable.map((view) => view.waves.map((w) => [w.changedProject, w.endedAt !== null])), [[[true, false]], [[true, true]]]);
+
+    const other = project();
+    const { view } = await team(other, true);
+    assert.deepEqual([read(other, "src/add.mjs"), read(other, "src/other.mjs")], [ADD, "export const other = 1;\n"]);
+    assert.equal(view.waves[0]!.changedProject, undefined);
+    assert.ok(view.blackboard.every((a) => a.content.includes("the state of the run could not be saved (database or disk is full)")));
+  });
+
   it("leaves the project as it was when it cannot save that the result is applied", async () => {
     const repo = project();
     const agent = edit("src/add.mjs", FIXED, "Fixed.");

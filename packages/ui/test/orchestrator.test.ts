@@ -1686,6 +1686,16 @@ describe("orchestrator React component rendering (SSR)", () => {
     );
     assert.equal(sseResumed[0]?.status, "running");
 
+    // A resumed run may start over, so that there is less of it than before. What it says is newer all the same, and what
+    // was said before does not come back, whether the page still shows the run as interrupted or as resumed.
+    const shownBefore: OrchestratorRunView = { ...interruptedCalmRun, startedAt: "2026-12-24T10:00:00.000Z" };
+    const startsOver: OrchestratorRunView = { ...shownBefore, status: "running", phase: "planning", startedAt: "2026-12-24T11:00:00.000Z", endedAt: null, wave: 0, waves: [], blackboard: [] };
+    assert.ok(shownBefore.waves.length > 0);
+    for (const shown of [shownBefore, { ...shownBefore, status: "running" as const, phase: "initializing" as const, endedAt: null }]) {
+      assert.equal(reconcileOrchestratorRuns([shown], [startsOver])[0], startsOver);
+      assert.equal(reconcileOrchestratorRuns([startsOver], [shown])[0], startsOver);
+    }
+
     // Navigating between a General/Home route (hasWorkspace=false) and a Project workspace thread (hasWorkspace=true)
     // must automatically recompile the orchestrator blueprint with the new route's hasWorkspace context.
     const compileCalls: boolean[] = [];

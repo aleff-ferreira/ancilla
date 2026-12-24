@@ -50,8 +50,8 @@ SSE `/api/events` enforces backpressure limits (`4 MiB` queued frames or `90 s` 
 
 ## When the server stops
 
-- **Graceful shutdown (`SIGINT`, `SIGTERM`, `SIGHUP`, Windows `SIGBREAK`, or `--close-on-stdin-eof` from Tauri):** Immediately returns `503` on non-health routes while leaving `GET /api/health` reporting `closing: true`. Ongoing research runs mark themselves interrupted within `5 s`, active MSP hosts and foreground commands drain up to shutdown deadlines (`11.5 s` / `20 s` CLI, `25 s` desktop wrapper), and active process groups receive `SIGTERM` followed by `SIGKILL`.
-- **Hard kills:** `SIGKILL` or process termination prevents draining; interrupted research runs and unclosed turns are reconciled automatically at the next startup.
+- **Graceful shutdown (`SIGINT`, `SIGTERM`, `SIGHUP`, Windows `SIGBREAK`, or `--close-on-stdin-eof` from Tauri):** Immediately returns `503` on non-health routes while leaving `GET /api/health` reporting `closing: true`. Ongoing research and Orchestrator runs are marked interrupted within `5 s`, as their last checkpoint left them, so that Resume can go on with them after the next start. An Orchestrator run that was stopped before stays cancelled. Active MSP hosts and foreground commands drain up to shutdown deadlines (`11.5 s` / `20 s` CLI, `25 s` desktop wrapper), and active process groups receive `SIGTERM` followed by `SIGKILL`.
+- **Hard kills:** `SIGKILL` or process termination prevents draining; research and Orchestrator runs that were in flight and unclosed turns are reconciled automatically at the next startup.
 
 ## One server per data folder
 

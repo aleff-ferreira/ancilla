@@ -56,6 +56,7 @@ import {
   selectExecutionRegime,
   type DispatchLease,
 } from "./resilience.js";
+import { STOPPED_BY_USER, endedEarly } from "./types.js";
 import type {
   CandidatePatchBundle,
   EndedServer,
@@ -90,6 +91,7 @@ import type {
   OrchestratorEngineOutcome,
   OrchestratorHypothesis,
   OrchestratorMissionItem,
+  OrchestratorResilienceSummary,
   OrchestratorRunView,
   OrchestratorStrategy,
   OrchestratorTeamBlueprint,
@@ -2795,8 +2797,10 @@ export async function runOrchestratorEngine(
   }
 
   const startedAt = isoAt(deps.now());
+  const resilienceBefore = input.resumeFromView?.resilience;
   const tm = new OrchestratorTruthMaintenanceGraph({
-    workspaceAccess: config.workspaceAccess,
+    // A run that was limited to reading does not get its writes back by being resumed.
+    workspaceAccess: resilienceBefore?.effectiveWorkspaceAccess ?? config.workspaceAccess,
     correlationAware: config.correlationAware,
     dependencyAudit: config.dependencyAudit,
     epochFencing: config.epochFencing,
@@ -2805,6 +2809,11 @@ export async function runOrchestratorEngine(
     initialPremises: input.initialPremises,
     promptDigest: computeSemanticDigest({ text: input.prompt }),
   });
+  /** The state of affairs, for the Lead and for the record. What had changed before a resume stays part of it. */
+  const resilienceNow = (): OrchestratorResilienceSummary => {
+    const now = tm.buildSummary();
+    return { ...now, changeEvents: [...(resilienceBefore?.changeEvents ?? []), ...now.changeEvents] };
+  };
   const hedgeController = new AdaptiveVoIHedgeController(deps.policyState);
   const regimeChoice = selectExecutionRegime({
     config,
@@ -2834,7 +2843,7 @@ export async function runOrchestratorEngine(
     blackboard: [],
     synergiesTriggered: [],
     convergence: null,
-    resilience: tm.buildSummary(),
+    resilience: resilienceNow(),
     txnMode: null,
     harborSummary: null,
     budgetLedger,
@@ -2939,7 +2948,7 @@ export async function runOrchestratorEngine(
   const emitUpdate = (): void => {
     clearStreamThrottle();
     streamLastEmittedAt = deps.now();
-    view.resilience = tm.buildSummary();
+    view.resilience = resilienceNow();
     if (view.blackboard.length > 0) {
       view.claimPool = poolClaims();
     }
@@ -2970,7 +2979,7 @@ export async function runOrchestratorEngine(
   const checkpoint = async (options: { durable?: boolean } = {}): Promise<void> => {
     clearStreamThrottle();
     streamLastEmittedAt = deps.now();
-    view.resilience = tm.buildSummary();
+    view.resilience = resilienceNow();
     if (view.blackboard.length > 0) {
       view.claimPool = poolClaims();
     }
@@ -3078,10 +3087,7 @@ export async function runOrchestratorEngine(
   let synthesisInvalidatedByChange = false;
   let txnRun: TxnRunHandle | null = null;
   let runHostEscapeDetected = false;
-  /** Whether agents' changes have reached the project in this run. */
-  let projectChanged = false;
-  const stoppedByUser = (): string =>
-    `Orchestration stopped by user.${projectChanged ? " Changes that had already been made to the project stay." : ""}`;
+  const stoppedByUser = (): string => endedEarly(STOPPED_BY_USER, view);
 
   // A converging project run. Every agent does the whole request in a copy of its own; nothing reaches the project
   // until one agent has settled what the versions differ on.
@@ -3095,7 +3101,7 @@ export async function runOrchestratorEngine(
   const endedServers: EndedServer[] = [];
 
   // What the user told the run after it began, each with the state epoch from which an agent can know it.
-  const userChanges: Array<{ text: string; epoch: number }> = (input.resumeFromView?.resilience?.changeEvents ?? [])
+  const userChanges: Array<{ text: string; epoch: number }> = (resilienceBefore?.changeEvents ?? [])
     .filter((ev) => ev.kind !== "permission" && !SEEN_IN_PROJECT.test(ev.premiseId))
     .map((ev) => ({ text: ev.summary, epoch: 0 }));
   /** The request, with what the user has added to it since. */
@@ -3896,6 +3902,12 @@ export async function runOrchestratorEngine(
     );
   }
 
+  // A wave that was cut off before anything came of it is done again, so it counts for nothing.
+  const lostWaves = view.waves.filter((w) => w.endedAt === null && !view.blackboard.some((a) => a.wave === w.wave)).length;
+  const firstWave = lostWaves + 1;
+  const maxWaves = config.maxWaves + lostWaves;
+  view.maxWaves = maxWaves;
+
   const processChangeEvent = (ev: OrchestratorChangeEvent): void => {
     if (holdsChanges() && SEEN_IN_PROJECT.test(ev.premiseId)) {
       // Agents in copies of their own go on. Whether their result still fits is checked file by file when it is applied.
@@ -4233,15 +4245,15 @@ export async function runOrchestratorEngine(
       };
     };
 
-    const effectiveMaxWaves = () => config.maxWaves + graceWavesUsed;
+    const effectiveMaxWaves = () => maxWaves + graceWavesUsed;
 
     for (let synthCycle = 0; synthCycle < 3; synthCycle += 1) {
       for (; ; waveNum += 1) {
         // Compare the last wave's findings before anything is decided from them.
         await refreshClaimJudgment();
-        if (waveNum > config.maxWaves && next.afterChanges) {
+        if (waveNum > maxWaves && next.afterChanges) {
           view.maxWaves = Math.max(view.maxWaves, waveNum);
-        } else if (waveNum > config.maxWaves) {
+        } else if (waveNum > maxWaves) {
           const activeBoardForGrace = view.blackboard.filter((a) => isArtifactActive(a));
           const unresolvedForGrace = findUnresolvedVerifications(view).filter((v) =>
             isActionableVerificationIssue(v),
@@ -4489,7 +4501,7 @@ export async function runOrchestratorEngine(
 
         // 3b. Converging team: independent answers, then one reconciliation. No Lead planning.
         // A run that a Lead has planned so far, such as one begun by an earlier version, stays with its Lead.
-        if (!decision && canSettle() && (holdsChanges() || view.waves.length === 0)) {
+        if (!decision && canSettle() && (holdsChanges() || waveNum === firstWave)) {
           // The work before is void if it was cut off, or if the user changed what it rested on: then it starts again,
           // from the project as it is now. Agents that failed would only fail again.
           const failed = independentRounds > 0 && view.waves.at(-1)!.dispatches.every((d) => d.status === "failed" || d.status === "timed_out");
@@ -4515,7 +4527,7 @@ export async function runOrchestratorEngine(
         }
         if (!decision && canConverge()) {
           const answers = standingAnswers();
-          if (view.waves.length === 0) {
+          if (waveNum === firstWave) {
             const instructions = deps.runProgram ? `${INDEPENDENT_SOLUTION_INSTRUCTIONS}\n\n${PROGRAM_OPTION}` : INDEPENDENT_SOLUTION_INSTRUCTIONS;
             decision = buildIndependentSolutionWave(blueprint.executors, maxWaveDispatches, tm.getWorkspaceAccess(), instructions);
           } else if (answers.length > 0) {
@@ -4656,7 +4668,7 @@ export async function runOrchestratorEngine(
       }
 
       if (!decision) {
-        if (waveNum === 1) {
+        if (waveNum === firstWave) {
           deps.log?.(`orchestrator: falling back to complementary Wave 1 fan-out (${planError ?? "invalid plan"}).`);
           decision = buildFallbackWave1Dispatches(input.prompt, blueprint.executors, maxWaveDispatches);
         } else {
@@ -4762,7 +4774,7 @@ export async function runOrchestratorEngine(
             !deterministicFallback &&
             (config.recoveryPolicy ?? "adaptive") !== "off" &&
             !budgetLedger.exceeded &&
-            waveNum <= config.maxWaves &&
+            waveNum <= maxWaves &&
             tm.getStateEpoch() > 1 &&
             lastEmptyRecoveryEpoch !== tm.getStateEpoch()
           ) {
@@ -4812,7 +4824,7 @@ export async function runOrchestratorEngine(
 
       // Attach scheduled Wave 1 anticipatory hedges alongside Wave 1 primary dispatches so backup
       // justifications are acquired BEFORE mid-run invalidation hits!
-      if (waveNum === 1 && scheduledWave1Hedges.length > 0 && decision.action === "dispatch") {
+      if (waveNum === firstWave && scheduledWave1Hedges.length > 0 && decision.action === "dispatch") {
         decision = {
           ...decision,
           dispatches: [...decision.dispatches, ...scheduledWave1Hedges],
@@ -4839,7 +4851,7 @@ export async function runOrchestratorEngine(
           !holdsChanges() &&
           (tm.getDirtyPrimaryArtifacts().length > 0 || tm.getUncoveredRequirements().length > 0) &&
           !budgetLedger.exceeded &&
-          waveNum <= config.maxWaves &&
+          waveNum <= maxWaves &&
           (config.recoveryPolicy ?? "adaptive") !== "off"
         ) {
           const autoRec = buildAutoRecoveryWaveDecision({
@@ -5159,7 +5171,7 @@ export async function runOrchestratorEngine(
         const activePrimaryCount = tm
           .getActiveArtifacts()
           .filter((a) => a.verifiedArtifactId === null && a.costCategory !== "preparation").length;
-        if (waveNum === 1 && view.blackboard.length === 0) {
+        if (waveNum === firstWave && view.blackboard.length === 0) {
           // Ensure at least one executor contributes when the user explicitly ran Orchestrator Mode.
           decision = buildFallbackWave1Dispatches(input.prompt, blueprint.executors, maxWaveDispatches);
         } else if (
@@ -5754,6 +5766,10 @@ export async function runOrchestratorEngine(
               if (maxWarm > 0 && rec.verifyArtifactId === null) {
                 warmLeaseKey = `${input.runId}:${rec.dispatchId}`;
               }
+            } else if (rec.mode === "workspace-write") {
+              // It works in the project itself. Whatever cuts the run off from here on, its record tells so.
+              waveRecord.changedProject = true;
+              await checkpoint({ durable: true });
             }
 
             const inputMedia = referencedArtifacts.flatMap((a) => a.mediaMarkdown);
@@ -6785,7 +6801,9 @@ export async function runOrchestratorEngine(
               endedServers.push(...(await deps.txnManager.releaseWorktree(wtLease).catch(() => [])));
             }
           }
-          emitUpdate();
+          // What it did in the project itself is done, so its report does not wait for the wave to end.
+          if (rec.mode === "workspace-write" && !useIsolatedWorktree && rec.artifactId) await checkpoint({ durable: true });
+          else emitUpdate();
         };
 
         const runSerializedInPlace = rec.mode === "workspace-write" && (!txnRun || txnRun.txnMode === "degraded-in-place");
@@ -7245,6 +7263,7 @@ export async function runOrchestratorEngine(
         markQueuedCancelled(orphaned);
       }
 
+      let applied = false;
       // Wave-end atomic batch promotion: now that every parallel worktree and Harbor run in this wave has finished,
       // check pairwise merge compatibility, promote compatible candidates to M, and refresh txnRun's base snapshot
       // so subsequent waves see promoted edits while preserving the immutable Wave-0 baseline Vault!
@@ -7283,9 +7302,14 @@ export async function runOrchestratorEngine(
           }
 
           let anyPromoted = false;
+          // Saved before the changes become final: the run's record and the project agree, whatever cuts the run off.
+          const whenApplied = async (): Promise<void> => {
+            waveRecord.changedProject = true;
+            await checkpoint({ durable: true });
+          };
           if (acceptedEntries.length === 1) {
             const only = acceptedEntries[0]!;
-            const promo = await deps.txnManager.promoteCandidate(txnRun, only.candidate, { stripBaselineTests });
+            const promo = await deps.txnManager.promoteCandidate(txnRun, only.candidate, { stripBaselineTests, whenApplied });
             if (promo.promoted) {
               sayLeftOutTests(only);
               anyPromoted = promo.filesPromoted.length > 0;
@@ -7300,7 +7324,7 @@ export async function runOrchestratorEngine(
             }
           } else if (acceptedEntries.length > 1) {
             if (deps.txnManager.promoteBatch) {
-              const batchPromo = await deps.txnManager.promoteBatch(txnRun, acceptedCandidates, { stripBaselineTests });
+              const batchPromo = await deps.txnManager.promoteBatch(txnRun, acceptedCandidates, { stripBaselineTests, whenApplied });
               if (batchPromo.promoted) {
                 anyPromoted = batchPromo.filesPromoted.length > 0;
                 for (const entry of acceptedEntries) {
@@ -7319,7 +7343,7 @@ export async function runOrchestratorEngine(
               }
             } else {
               for (const entry of acceptedEntries) {
-                const promo = await deps.txnManager.promoteCandidate(txnRun, entry.candidate, { stripBaselineTests });
+                const promo = await deps.txnManager.promoteCandidate(txnRun, entry.candidate, { stripBaselineTests, whenApplied });
                 if (promo.promoted) {
                   sayLeftOutTests(entry);
                   if (promo.filesPromoted.length > 0) anyPromoted = true;
@@ -7336,7 +7360,9 @@ export async function runOrchestratorEngine(
             }
           }
 
-          projectChanged ||= anyPromoted;
+          if (!anyPromoted) delete waveRecord.changedProject;
+          else if (!waveRecord.changedProject) await whenApplied();
+          applied = anyPromoted;
           if (anyPromoted && deps.txnManager.refreshBaseSnapshot) {
             try {
               txnRun = await deps.txnManager.refreshBaseSnapshot(txnRun, signal);
@@ -7459,12 +7485,13 @@ export async function runOrchestratorEngine(
           }
         }
       }
-      await checkpoint();
+      // Along with the wave's changes goes what was said about them, such as which edits to tests were left out.
+      await checkpoint({ durable: applied });
 
       // Never advance into Wave 2 planning on a completely empty Blackboard when Wave 1 yielded zero artifacts
       // (unless Wave 1 was aborted mid-flight by a live state change, in which case Wave 2 recovers under the new epoch!).
       const hadMidFlightStaleAbort = waveRecord.dispatches.some((d) => d.abortedStale || d.staleRejected);
-      if (waveNum === 1 && view.blackboard.length === 0 && !hadMidFlightStaleAbort) {
+      if (waveNum === firstWave && view.blackboard.length === 0 && !hadMidFlightStaleAbort) {
         break;
       }
 
@@ -7509,7 +7536,7 @@ export async function runOrchestratorEngine(
       if (
         !signal.aborted &&
         (config.recoveryPolicy ?? "adaptive") !== "off" &&
-        waveNum <= config.maxWaves &&
+        waveNum <= maxWaves &&
         synthCycle < 2 &&
         (holdsChanges()
           ? newsFor(workSoFar()).length > 0 && !appliedArtifact()
@@ -7752,7 +7779,7 @@ export async function runOrchestratorEngine(
             tm.recordCost(staleAfterSynth ? "wasted-stale" : "coordination", 0, 1);
           }
           if (staleAfterSynth && !signal.aborted && !hardStopSignal.aborted) {
-            if (waveNum <= config.maxWaves && synthCycle < 2) {
+            if (waveNum <= maxWaves && synthCycle < 2) {
               finalSynthesis = null;
               continue;
             }
@@ -7925,7 +7952,7 @@ export async function runOrchestratorEngine(
           }
           if (synthesisInvalidatedByChange && !signal.aborted && !hardStopSignal.aborted) {
             tm.recordCost("wasted-stale", 0, 1);
-            if (waveNum <= config.maxWaves && synthCycle < 2) {
+            if (waveNum <= maxWaves && synthCycle < 2) {
               finalSynthesis = null;
               continue;
             }
@@ -7951,7 +7978,7 @@ export async function runOrchestratorEngine(
         (config.recoveryPolicy ?? "adaptive") !== "off" &&
         tm.getStateEpoch() > synthStartEpoch &&
         !tm.certifyCompletionValidity().valid &&
-        waveNum <= config.maxWaves &&
+        waveNum <= maxWaves &&
         synthCycle < 2
       ) {
         finalSynthesis = null;
