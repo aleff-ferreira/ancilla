@@ -2292,7 +2292,7 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
                           ? "bg-cyber-soft/60 text-cyber-text"
                           : "bg-raised/70 text-muted",
                   )}
-                  title={`${item.id}: ${item.label} (${item.status})`}
+                  title={`${item.id}: ${item.label}${item.checkableCriterion ? ` — ${item.checkableCriterion}` : ""} (${item.status})`}
                 >
                   <span className="font-mono text-[9.5px] font-semibold">{item.id}</span>
                   <span className="max-w-[180px] truncate">{item.label}</span>
@@ -2438,6 +2438,9 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
                   : ""}
                 {run.synthesisCoherence.unresolvedFaultLinesCount > 0
                   ? ` · ${run.synthesisCoherence.unresolvedFaultLinesCount} open fault${run.synthesisCoherence.unresolvedFaultLinesCount === 1 ? "" : "s"}`
+                  : ""}
+                {run.synthesisCoherence.openCriteriaCount
+                  ? ` · ${run.synthesisCoherence.openCriteriaCount} open criteri${run.synthesisCoherence.openCriteriaCount === 1 ? "on" : "a"}`
                   : ""}
               </span>
             ) : null}

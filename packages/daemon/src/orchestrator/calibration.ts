@@ -1,5 +1,5 @@
 import type { TokenUsage } from "../research/types.js";
-import { isActionableVerificationIssue, isIndependentVerification } from "./parse.js";
+import { clipAtWordBoundary, isActionableVerificationIssue, isIndependentVerification } from "./parse.js";
 import { resolveModelLineage } from "./profile.js";
 import { isArtifactActive } from "./resilience.js";
 import type {
@@ -283,6 +283,7 @@ export interface LyapunovState {
   exitCodeNonZero: number;
   unresolvedContradictions: number;
   diffHash: string;
+  objectiveScore?: number | null;
 }
 
 export interface LyapunovCheckResult {
@@ -334,7 +335,13 @@ export class LyapunovProgressGuard {
     this.history.push({ ...state, score });
 
     if (prev) {
-      if (score < prev.score) {
+      const objectiveImproved =
+        typeof state.objectiveScore === "number" &&
+        Number.isFinite(state.objectiveScore) &&
+        typeof prev.objectiveScore === "number" &&
+        Number.isFinite(prev.objectiveScore) &&
+        state.objectiveScore > prev.objectiveScore;
+      if (score < prev.score || objectiveImproved) {
         this.nonDecreasingStreak = 0;
       } else {
         this.nonDecreasingStreak += 1;
@@ -371,6 +378,7 @@ export interface CrossInhibitoryWaveState {
   newEvidenceSourcesCount: number;
   polarityFlips: number;
   hasPendingVerification?: boolean;
+  unresolvedCriteriaCount?: number;
   diffHash?: string;
 }
 
@@ -397,14 +405,17 @@ export class CrossInhibitoryStoppingGuard extends LyapunovProgressGuard {
       diffHash: state.diffHash ?? `wave-${state.wave}`,
     });
 
-    if (state.openFaultLines > 0 || state.hasPendingVerification) {
+    const unresolvedCriteria = state.unresolvedCriteriaCount ?? 0;
+    if (state.openFaultLines > 0 || state.hasPendingVerification || unresolvedCriteria > 0) {
       this.zeroDeltaStreak = 0;
       return {
         shouldStop: false,
         reason:
           state.openFaultLines > 0
             ? `Continue: ${state.openFaultLines} open fault line(s) require resolution.`
-            : "Continue: pending cross-family verification.",
+            : state.hasPendingVerification
+              ? "Continue: pending cross-family verification."
+              : `Continue: ${unresolvedCriteria} unresolved binary rubric criterion/criteria remain.`,
         zeroDeltaStreak: this.zeroDeltaStreak,
       };
     }
@@ -615,7 +626,7 @@ export function claimStatementsFor(art: OrchestratorArtifact): Array<{ claimId: 
     return art.atomicClaims.map((c) => ({ claimId: c.claimId, statement: c.statement }));
   }
   const texts = art.claims && art.claims.length > 0 ? art.claims : art.keyFindings;
-  return texts.map((text, idx) => ({ claimId: `${art.artifactId}:C${idx + 1}`, statement: text.slice(0, 360) }));
+  return texts.map((text, idx) => ({ claimId: `${art.artifactId}:C${idx + 1}`, statement: clipAtWordBoundary(text, 480) }));
 }
 
 /** Most claims one judgment covers. */
@@ -1084,7 +1095,7 @@ export function poolBlackboardClaims(params: {
         artifactId: art.artifactId,
         agentKey: art.agentKey,
         callsign: art.callsign,
-        summary: ue.slice(0, 320),
+        summary: clipAtWordBoundary(ue, 400),
         sourceLocators: [...(artifactLocators.get(art.artifactId) ?? [])].slice(0, 6),
         corroborationStatus:
           targetVer && !targetVer.resolved && targetVer.verdict === "contradicted"

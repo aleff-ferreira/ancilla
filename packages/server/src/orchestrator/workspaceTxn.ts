@@ -522,6 +522,26 @@ export function parseTestCountsFromOutput(output: string): {
   return { executedTests: null, passedTests: null, failedTests: null, skippedTests: null };
 }
 
+/**
+ * Parses an optional continuous objective metric (`ANCILLA_METRIC_SCORE=<float>`) from Harbor output,
+ * falling back to `passedTests / executedTests` when numeric test counts are available.
+ */
+export function parseMetricScoreFromOutput(output: string): number | null {
+  const clean = output.replace(/\u001B\[[0-9;]*m/g, "");
+  const matches = [...clean.matchAll(/ANCILLA_METRIC_SCORE\s*=\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g)];
+  if (matches.length > 0) {
+    const raw = Number(matches[matches.length - 1]![1]);
+    if (Number.isFinite(raw)) {
+      return raw;
+    }
+  }
+  const counts = parseTestCountsFromOutput(clean);
+  if (counts.executedTests !== null && counts.executedTests > 0 && counts.passedTests !== null) {
+    return Number((counts.passedTests / counts.executedTests).toFixed(6));
+  }
+  return null;
+}
+
 function scrubbedHarborEnv(options: {
   tmpDir: string;
   preserveSymlinks: boolean;
@@ -2530,6 +2550,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       const hostCheck = await this.verifyHostIntegrity(spec.run.repoRoot, beforeHost);
       const hostEscapeDetected = !hostCheck.intact;
       const counts = parseTestCountsFromOutput(execResult.output);
+      const objectiveScore = parseMetricScoreFromOutput(execResult.output);
       const structuredRunner = isStructuredTestRunnerCommand(cmd, baselineRootTestScript);
       const prematureNodeExit =
         spec.stage === "E_strict" && execResult.exitCode === 0
@@ -2617,6 +2638,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         durationMs: Date.now() - startedAt,
         command: cmd,
         outputExcerpt: excerptLines.join("\n"),
+        ...(objectiveScore !== null ? { objectiveScore } : {}),
         digest,
         testStatus,
       };

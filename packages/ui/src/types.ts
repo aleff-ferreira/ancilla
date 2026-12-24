@@ -2011,6 +2011,7 @@ export interface OrchestratorResilienceView {
 export interface OrchestratorMissionItemView {
   id: string;
   label: string;
+  checkableCriterion?: string;
   status: "pending" | "in-progress" | "verified" | "blocked";
   evidenceArtifactIds?: string[];
 }
@@ -2165,6 +2166,8 @@ export interface SynthesisCoherenceReport {
   fragmentationRiskScore: number;
   unsharedEvidenceRecall: number;
   unresolvedFaultLinesCount: number;
+  /** Checkable criteria that nobody has confirmed. */
+  openCriteriaCount?: number;
   detectedIssues: string[];
   repaired: boolean;
 }

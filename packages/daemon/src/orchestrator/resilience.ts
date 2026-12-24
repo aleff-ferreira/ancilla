@@ -1631,10 +1631,30 @@ export class OrchestratorTruthMaintenanceGraph {
         }
       }
 
+      const supersededAncestorsOf = (targetArt: OrchestratorArtifact): Set<string> => {
+        const ancestors = new Set<string>();
+        let cur = targetArt.supersedesArtifactId ?? null;
+        while (cur && !ancestors.has(cur)) {
+          ancestors.add(cur);
+          cur = this.artifacts.get(cur)?.supersedesArtifactId ?? null;
+        }
+        return ancestors;
+      };
+
       if (!hitReason && invalidatedIds.size > 0) {
+        const ancestors = supersededAncestorsOf(art);
         const mentioned = art.content.match(/\bA\d+\b/g) ?? [];
         for (const id of mentioned) {
-          if (id === art.artifactId || id === art.supersedesArtifactId) continue;
+          if (id === art.artifactId || id === art.supersedesArtifactId || ancestors.has(id)) continue;
+          const isDeclaredOrSupersedesSource = (art.justifications ?? []).some(
+            (j) =>
+              j.sourceArtifactIds.includes(id) ||
+              j.sourceArtifactIds.some((sid) => {
+                const srcArt = this.artifacts.get(sid);
+                return srcArt?.supersedesArtifactId === id || (srcArt ? supersededAncestorsOf(srcArt).has(id) : false);
+              }),
+          );
+          if (isDeclaredOrSupersedesSource) continue;
           const invEpoch = invalidatedIds.get(id);
           if (invEpoch !== undefined && invEpoch > artEpoch) {
             hitReason = `Implicit prose reference to invalidated/superseded artifact ${id}`;

@@ -24,6 +24,8 @@ export interface HarborVerificationSummary {
   durationMs: number;
   command: string[];
   outputExcerpt?: string;
+  /** What the test command reported as ANCILLA_METRIC_SCORE, or else the share of tests that passed. */
+  objectiveScore?: number | null;
   digest: string;
   /** What the tests themselves show, whatever else changed in the project while they ran. */
   testStatus?: HarborStatus;

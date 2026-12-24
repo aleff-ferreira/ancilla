@@ -141,6 +141,23 @@ function abandonWhileQueued<T>(call: Promise<T>, signal: AbortSignal, started: (
   });
 }
 
+const MAX_TOKENS_REFUSED = /max_completion_tokens|['"`]?max_tokens['"`]?\s+is\s+not\s+supported/i;
+const TEMPLATE_KWARGS_REFUSED = /chat_template_kwargs|enable_thinking/i;
+
+function isOpenAiReasoningOrGptModel(baseUrl: string, modelId: string | null, isLocal: boolean): boolean {
+  if (isLocal || !modelId) return false;
+  let hostname = "";
+  try {
+    hostname = new URL(baseUrl).hostname;
+  } catch {
+    return false;
+  }
+  const isOpenAiHost = /(?:^|\.)api\.openai\.com$/i.test(hostname);
+  if (!isOpenAiHost) return false;
+  const bareModel = modelId.replace(/^[^/]+\//, "");
+  return /^(?:gpt-[56]|o[134]|codex)/i.test(bareModel);
+}
+
 /**
  * Tool-less completions as turns in a research control session: the transport for prompts a command line cannot
  * carry (see `MAX_EXEC_PROMPT_CHARS_*`). Every call opens a session of its own and runs one `turn/start` in it,
@@ -155,6 +172,8 @@ function abandonWhileQueued<T>(call: Promise<T>, signal: AbortSignal, started: (
 export class MuseSessionModelClient implements ModelClient {
   /** Calls run one after another: a call that is waiting its turn is the one a stop reaches first. */
   private queue: Promise<unknown> = Promise.resolve();
+  private readonly maxTokensUnsupportedModels = new Set<string>();
+  private readonly templateKwargsUnsupportedModels = new Set<string>();
 
   constructor(private readonly options: MuseSessionModelClientOptions) {}
 
@@ -193,10 +212,16 @@ export class MuseSessionModelClient implements ModelClient {
     const timeout = AbortSignal.timeout(request.timeoutMs);
     const signal = AbortSignal.any([request.signal, timeout]);
     const schema = this.schemaForRole(request.role);
-    const body: Record<string, unknown> = {
+    const modelKey = `${endpoint.baseUrl}::${modelId ?? ""}`;
+    let useMaxCompletionTokens =
+      (endpoint.local === false && isOpenAiReasoningOrGptModel(endpoint.baseUrl, modelId, false)) ||
+      this.maxTokensUnsupportedModels.has(modelKey);
+    let useTemplateKwargs =
+      endpoint.local !== false && !this.templateKwargsUnsupportedModels.has(modelKey);
+    const buildBody = (): Record<string, unknown> => ({
       ...(modelId ? { model: modelId } : {}),
       messages: [{ role: "user", content: `${request.prompt}\n\n${CONTROL_TURN_INSTRUCTION}` }],
-      max_tokens: request.maxOutputTokens,
+      [useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"]: request.maxOutputTokens,
       ...(schema
         ? {
             response_format: {
@@ -205,11 +230,14 @@ export class MuseSessionModelClient implements ModelClient {
             },
           }
         : {}),
-      ...(endpoint.local !== false ? { chat_template_kwargs: { enable_thinking: false } } : {}),
-    };
+      ...(useTemplateKwargs ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+    });
     const retryDelays = this.options.directRetryDelaysMs ?? [250, 750];
+    const maxParamRetries = 2;
+    let busyAttempt = 0;
+    let paramRetries = 0;
     let response!: Response;
-    for (let attempt = 0; ; attempt += 1) {
+    for (;;) {
       try {
         response = await doFetch(`${endpoint.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
           method: "POST",
@@ -218,7 +246,7 @@ export class MuseSessionModelClient implements ModelClient {
             ...(endpoint.apiKey ? { authorization: `Bearer ${endpoint.apiKey}` } : {}),
             ...(endpoint.headers ?? {}),
           },
-          body: JSON.stringify(body),
+          body: JSON.stringify(buildBody()),
           redirect: "manual",
           signal,
         });
@@ -237,8 +265,9 @@ export class MuseSessionModelClient implements ModelClient {
       const retryableBusy =
         response.status === 503 ||
         (response.status === 409 && !isNonRetryable409Body(detail));
-      if (retryableBusy && attempt < retryDelays.length && !signal.aborted) {
-        const waitMs = retryDelays[attempt] ?? 250;
+      if (retryableBusy && busyAttempt < retryDelays.length && !signal.aborted) {
+        const waitMs = retryDelays[busyAttempt] ?? 250;
+        busyAttempt += 1;
         await new Promise<void>((resolve) => {
           if (waitMs <= 0) {
             resolve();
@@ -261,6 +290,22 @@ export class MuseSessionModelClient implements ModelClient {
           throw new ResearchFailure("timeout", "The direct control endpoint did not answer in time.");
         }
         continue;
+      }
+      if ((response.status === 400 || response.status === 422) && paramRetries < maxParamRetries) {
+        const maxTokensRefused = !useMaxCompletionTokens && MAX_TOKENS_REFUSED.test(detail);
+        const kwargsRefused = useTemplateKwargs && TEMPLATE_KWARGS_REFUSED.test(detail);
+        if (maxTokensRefused || kwargsRefused) {
+          paramRetries += 1;
+          if (maxTokensRefused) {
+            useMaxCompletionTokens = true;
+            this.maxTokensUnsupportedModels.add(modelKey);
+          }
+          if (kwargsRefused) {
+            useTemplateKwargs = false;
+            this.templateKwargsUnsupportedModels.add(modelKey);
+          }
+          continue;
+        }
       }
       if (response.status === 401 || response.status === 403) {
         throw new ResearchFailure("auth", `control endpoint refused (${response.status}): ${detail.slice(0, 200)}`);

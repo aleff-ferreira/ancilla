@@ -552,11 +552,23 @@ export interface OrchestratorChangeSource {
   drainPending(): OrchestratorChangeEvent[];
 }
 
+export interface CriterionEvaluationRecord {
+  criterionId: string;
+  satisfied: boolean;
+  rationale: string;
+  evidenceSource?: string | null;
+  /** The wave of the check that said so. */
+  wave?: number;
+}
+
 export interface OrchestratorMissionItem {
   id: string;
   label: string;
+  checkableCriterion?: string;
+  kind?: "constraint" | "evidence" | "method" | "analysis";
   status: "pending" | "in-progress" | "verified" | "blocked";
   evidenceArtifactIds?: string[];
+  criterionResults?: CriterionEvaluationRecord[];
 }
 
 export interface OrchestratorHypothesis {
@@ -698,7 +710,10 @@ export interface ClaimPoolSummary {
 }
 
 export interface SynthesisCoherenceReport {
+  /** The text holds together. */
   passed: boolean;
+  /** Checkable criteria that nobody has confirmed; absent when there are none. */
+  openCriteriaCount?: number;
   fragmentationRiskScore: number;
   unsharedEvidenceRecall: number;
   unresolvedFaultLinesCount: number;
@@ -753,6 +768,8 @@ export interface OrchestratorArtifact {
   hostEscapeDetected?: boolean;
   verdictParseFallback?: boolean;
   verdictParseAmbiguous?: boolean;
+  rubricScore?: number | null;
+  criterionResults?: CriterionEvaluationRecord[];
   createdAt: string;
 }
 

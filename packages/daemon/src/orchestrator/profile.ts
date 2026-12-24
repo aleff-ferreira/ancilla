@@ -217,7 +217,7 @@ function detectFamily(
   if (/(?:^|[\s/:_-])(?:gpt|o1|o3|o4|codex)/i.test(text) || providerId === "codex") return "gpt";
   if (/claude|sonnet|opus|haiku/i.test(text) || providerId === "claude") return "claude";
   if (/gemini/i.test(text) || providerId === "gemini") return "gemini";
-  if (/qwen|qwq/i.test(text) || providerId === "qwen") return "qwen";
+  if (/qwen|qwq|pesto/i.test(text) || providerId === "qwen") return "qwen";
   if (/gemma/i.test(text)) return "gemma";
   if (/deepseek/i.test(text)) return "deepseek";
   if (/llama/i.test(text)) return "llama";
@@ -240,7 +240,7 @@ export function resolveModelLineage(
   if (family === "other") {
     const text = `${modelId ?? ""} ${canonicalId ?? ""}`.toLowerCase();
     if (/gemma/i.test(text)) return "gemma";
-    if (/qwen|qwq/i.test(text)) return "qwen";
+    if (/qwen|qwq|pesto/i.test(text)) return "qwen";
     if (/deepseek/i.test(text)) return "deepseek";
     if (/llama/i.test(text)) return "llama";
     if (/claude|sonnet|opus|haiku/i.test(text)) return "claude";
@@ -296,9 +296,13 @@ export function inferAgentCapabilityProfile(input: ProfileInferenceInput): Agent
     (/\bA\d+B\b|moe|mot\b/i.test(`${input.modelId} ${input.canonicalId ?? ""} ${input.description ?? ""}`) ||
       isKnownMoeFamily);
 
+  const fullIdText = `${input.modelId} ${input.canonicalId ?? ""} ${input.displayLabel ?? ""}`;
+  const isResearchAdvisor =
+    !isVisualOnly && family !== "cellgemma" && family !== "medgemma" && /pesto|research[-_\s]?advisor/i.test(fullIdText);
+
   const supportedReasoningEfforts = [...(input.supportedReasoningEfforts ?? [])];
   const defaultReasoningEffort = input.defaultReasoningEffort ?? null;
-  const supportsReasoning = isVisualOnly
+  const supportsReasoning = isVisualOnly || isResearchAdvisor
     ? false
     : supportedReasoningEfforts.length > 0
       ? true
@@ -308,11 +312,13 @@ export function inferAgentCapabilityProfile(input: ProfileInferenceInput): Agent
 
   const supportsTools = isVisualOnly
     ? false
-    : input.supportsTools !== undefined
-      ? input.supportsTools
-      : family === "cellgemma"
-        ? false
-        : true;
+    : isResearchAdvisor
+      ? (input.supportsTools ?? false)
+      : input.supportsTools !== undefined
+        ? input.supportsTools
+        : family === "cellgemma"
+          ? false
+          : true;
 
   const isConversational = isVisualOnly
     ? false
@@ -481,6 +487,22 @@ export function inferAgentCapabilityProfile(input: ProfileInferenceInput): Agent
     defaultExecutionMode = "read-only";
     strengths.push("Large context ingestion, multimodal analysis, and rapid cross-document synthesis");
     optimalPromptingStyle = "Supply rich context or multimodal inputs and ask for structured synthesis and edge-case discovery.";
+  } else if (isResearchAdvisor) {
+    tier = "specialist";
+    domains.add("research-advising");
+    domains.add("architecture");
+    domains.add("experimental-design");
+    if (hasVision) domains.add("vision");
+    defaultRole = "Research Advisor & Experimental Strategist";
+    defaultExecutionMode = supportsTools ? "read-only" : "pure-inference";
+    strengths.push(
+      "Dedicated ~27B research advising, experimental design, and architectural critique",
+    );
+    if (isLocalWeight && estimatedVramMiB) {
+      constraints.push(`Local ~27B dense specialist (~${(estimatedVramMiB / 1024).toFixed(1)} GiB) — pair with tool-capable executors.`);
+    }
+    optimalPromptingStyle =
+      "Package workspace evidence, hypotheses, and candidate trade-offs directly in the prompt for rigorous advisory critique and experimental design.";
   } else if (family === "qwen") {
     const isUncensored = /uncensored/i.test(lower);
     const isLong = /long|128k/i.test(lower) || (contextWindowTokens ?? 0) >= 100_000;
@@ -577,6 +599,7 @@ function makeCallsign(modelId: string, family: AgentFamily, index: number, usedC
   let base: string;
   if (family === "cellgemma") base = "CELLGEMMA";
   else if (family === "medgemma") base = "MEDGEMMA";
+  else if (/pesto/i.test(leaf)) base = "PESTO";
   else if (/qwen4-uncensored/i.test(leaf)) base = "QWEN4-RED";
   else if (/qwen4-long/i.test(leaf)) base = "QWEN4-LONG";
   else if (/qwen4/i.test(leaf)) base = "QWEN4";
@@ -699,6 +722,16 @@ function localModelKey(
   if (model.profile.isLocalWeight) return name;
   return model.locality === "tailnet" ? `tailnet:${(model.accountId ?? "peer").toLowerCase()}:${name}` : null;
 }
+
+export const ORTHOGONAL_MECHANISM_AXES = [
+  "data-invariant/schema",
+  "concurrency/state-machine",
+  "algorithmic/objective",
+  "boundary/resource-guard",
+] as const;
+
+/** What sets parallel agents apart: code has the axes above, any other request its own aspects. */
+export const ORTHOGONAL_LENSES = `for code one of ${ORTHOGONAL_MECHANISM_AXES.map((a) => `\`${a}\``).join(", ")}; for anything else an independent aspect of the request itself`;
 
 function assignComplementaryRoles(
   entries: Array<{
@@ -827,7 +860,7 @@ function buildCompiledSystemBriefing(params: {
   lines.push(``);
   lines.push(`## ORCHESTRATION PRINCIPLES FOR EMERGENT INTELLIGENCE & CONVERGENCE`);
   lines.push(
-    `1. **Page's Diversity Principle & Full Team Participation**: Collective Error = Average Individual Error − Prediction Diversity. Every user-selected executor MUST participate in the analysis before synthesis (never leave selected peers idle when they can contribute independent evidence, inspection, or verification). Never send identical generic prompts to two executors — assign distinct, orthogonal epistemic lenses (e.g., empirical inspector vs. adversarial falsifier vs. clinical/domain specialist) via explicit \`perspective\` fields.`,
+    `1. **Page's Diversity Principle & Full Team Participation**: Collective Error = Average Individual Error − Prediction Diversity. Every user-selected executor MUST participate in the analysis before synthesis (never leave selected peers idle when they can contribute independent evidence, inspection, or verification). Never send identical generic prompts to two executors — assign distinct, orthogonal lenses (${ORTHOGONAL_LENSES}) via explicit \`perspective\` fields.`,
   );
   lines.push(
     `2. **Popperian Conjecture & Refutation**: Track explicit \`missionChecklist\` items and \`hypotheses\` across waves. Treat Wave 1 outputs as conjectures; when verification is enabled, dispatch an independent model family with \`verifyArtifactId\` to hunt for counterexamples, missing data, or edge cases.`,
@@ -1251,7 +1284,7 @@ export function compileTeamBlueprint(params: {
       summary: `Partitions the mission across ${nonVisualExecs.length} independent analytical lenses to maximize prediction diversity and prevent correlated blind spots.`,
       agents: nonVisualExecs.map((e) => e.callsign),
       directive:
-        "Assign each parallel executor a strictly non-overlapping scope or analytical lens (`perspective`) so independent errors cancel out during synthesis.",
+        `Assign each parallel executor a strictly non-overlapping lens (${ORTHOGONAL_LENSES}) via \`perspective\` so independent errors cancel out during synthesis.`,
     });
   }
 
@@ -1547,6 +1580,42 @@ export function buildSmartPresets(catalog: readonly OrchestratorCatalogEntry[]):
       orchestrator: toSel(primaryLead),
       executors: execs,
       tags: ["Visual Gen", "Multimodal"],
+    });
+  }
+
+  // Preset 5: Advisor-Executor Research & Coding Pair (when a pure-inference advisor/specialist and tool-capable coder coexist)
+  const advisorSpecialist = ready.find(
+    (m) =>
+      m.profile.canOrchestrate &&
+      !m.profile.supportsTools &&
+      (m.profile.domains.includes("research-advising") || m.profile.tier === "specialist"),
+  );
+  const toolCoder = textReady.find(
+    (m) =>
+      m.refKey !== advisorSpecialist?.refKey &&
+      m.profile.supportsTools &&
+      (m.profile.domains.includes("coding") || m.profile.tier !== "specialist"),
+  );
+  if (advisorSpecialist && toolCoder) {
+    const advisorLead =
+      textReady.find(
+        (m) =>
+          m.refKey !== advisorSpecialist.refKey &&
+          m.refKey !== toolCoder.refKey &&
+          m.profile.tier === "frontier",
+      ) ?? (primaryLead.refKey !== advisorSpecialist.refKey ? primaryLead : toolCoder);
+    presets.push({
+      id: "preset-advisor-executor",
+      name: "Advisor–Executor Research & Coding Pair",
+      tagline: "Pure-inference research advisor pairs with a tool-capable coding executor under closed-loop verification.",
+      strategy: "adaptive",
+      verificationPolicy: "auto",
+      orchestrator: toSel(advisorLead),
+      executors: [
+        toSel(advisorSpecialist, "Research Advisor & Experimental Strategist", "pure-inference"),
+        toSel(toolCoder, "Primary Implementation & Verification Engineer", "workspace-write"),
+      ],
+      tags: ["Advisor", "Tool-Bridged", "Research"],
     });
   }
 

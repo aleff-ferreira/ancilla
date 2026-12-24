@@ -19,6 +19,7 @@ import {
   type OrchestratorConfig,
   type OrchestratorControlRequest,
   type OrchestratorEngineDeps,
+  type OrchestratorMissionItem,
   type OrchestratorWaveRecord,
 } from "../src/index.js";
 
@@ -124,6 +125,7 @@ async function run(params: {
   config?: Partial<OrchestratorConfig>;
   certainty?: (agentKey: string) => ExecutorRunResult["certainty"];
   lead?: (prompt: string, call: number) => string;
+  missionChecklist?: OrchestratorMissionItem[];
   hasWorkspace?: boolean;
   runProgram?: OrchestratorEngineDeps["runProgram"];
 }) {
@@ -171,7 +173,13 @@ async function run(params: {
               }))
             : [];
         return {
-          text: JSON.stringify({ thought: "Plan.", action: planCalls === 1 ? "dispatch" : "synthesize", waveGoal: "Work", dispatches }),
+          text: JSON.stringify({
+            thought: "Plan.",
+            action: planCalls === 1 ? "dispatch" : "synthesize",
+            waveGoal: "Work",
+            dispatches,
+            ...(params.missionChecklist ? { missionChecklist: params.missionChecklist } : {}),
+          }),
           usage,
         };
       },
@@ -302,6 +310,120 @@ describe("Orchestrator collective reasoning", () => {
     const report = check(onlyFirst, [...arts, audit]);
     assert.equal(report.passed, false, "a checked finding may not be dropped");
     assert.equal(report.unsharedEvidenceRecall, 0);
+  });
+
+  it("keeps a finished answer when all that is open is a criterion", async () => {
+    // The two sides stay in conflict and the answer says so; nobody has confirmed the criterion.
+    const answer = "## Answer\nWhether the session store is thread-safe under concurrent writes is disputed; guard it with a lock.";
+    const { outcome, synthesisPrompts } = await run({
+      prompt: "Is the session store safe to share?",
+      config: { ...TEAM_DAG, verificationPolicy: "off" },
+      reply: (agent) =>
+        finding(
+          agent === "exec_1"
+            ? "The session store is thread-safe under concurrent writes."
+            : agent === "exec_2"
+              ? "The session store is not thread-safe under concurrent writes."
+              : "Log rotation runs daily.",
+        ),
+      missionChecklist: [
+        { id: "M1", label: "Locking", checkableCriterion: "Every write path takes the lock", kind: "constraint", status: "pending" },
+      ],
+      lead: () => answer,
+    });
+
+    assert.equal(outcome.view.synthesisCoherence?.unresolvedFaultLinesCount, 1, "the conflict is open");
+    assert.ok(outcome.synthesis?.startsWith(answer), outcome.synthesis ?? "no answer");
+    assert.equal(synthesisPrompts.length, 1, "writing the text anew cannot confirm a criterion");
+    assert.equal(outcome.view.synthesisCoherence?.passed, true);
+    assert.equal(outcome.view.synthesisCoherence?.openCriteriaCount, 1, "and the run says so");
+  });
+
+  it("has the author repair its work, in full, and credits whoever found the fault", async () => {
+    const config = normalizeOrchestratorConfig(
+      {
+        ...TEAM_DAG,
+        orchestrator: LEAD,
+        executors: [
+          { ...TEAM[0]!, executionMode: "workspace-write" },
+          { ...TEAM[1]!, executionMode: "read-only" },
+        ],
+        workspaceAccess: "workspace-write",
+        txnIsolation: "off",
+        harborPolicy: "off",
+        maxWaves: 3,
+      },
+      true,
+    );
+    const blueprint = compileTeamBlueprint({ ...config, catalog: CATALOG });
+    const sent: Array<{ agentKey: string; prompt: string }> = [];
+    let plans = 0;
+    const outcome = await runOrchestratorEngine(
+      {
+        runId: "run-repair",
+        sessionId: "s-repair",
+        prompt: "Make the session store safe to share.",
+        config,
+        blueprint,
+        workspaceSnapshot: null,
+        threadContext: null,
+        hasWorkspace: true,
+        createdAt: "2026-12-22T00:00:00.000Z",
+        stopWritesSynthesis: false,
+      },
+      {
+        now: () => 1_766_361_600_000,
+        onUpdate: () => {},
+        onCheckpoint: async () => {},
+        // Two tries say little about a model: one failed check must not hand its work to whoever failed less often.
+        getCalibration: (key) => ({
+          key,
+          attempts: 2,
+          harborPasses: key.includes("gpt") ? 0 : 2,
+          brierSum: 0.5,
+          meanTokens: 100,
+          updatedAt: "2026-12-22T00:00:00.000Z",
+        }),
+        callOrchestrator: async (req) => ({
+          text:
+            req.kind === "synthesize"
+              ? "## Answer\nGuard it with a lock."
+              : JSON.stringify({
+                  thought: "Plan.",
+                  action: ++plans === 1 ? "dispatch" : "synthesize",
+                  waveGoal: "Work",
+                  dispatches:
+                    plans === 1
+                      ? [{ agentKey: "exec_1", taskTitle: "Fix", instructions: "Fix it.", mode: "workspace-write", dependsOnArtifacts: [], verifyArtifactId: null, expectedOutput: "Findings" }]
+                      : [],
+                }),
+          usage,
+        }),
+        runExecutor: async (req) => {
+          sent.push({ agentKey: req.executor.agentKey, prompt: req.prompt });
+          const checks = req.prompt.includes("BLINDED ADVERSARIAL VERIFICATION TARGET");
+          return {
+            status: "completed",
+            text: checks
+              ? "Verdict: issues-found\n\n## Counterexamples\n- Two writers lose an update in src/store.ts:12."
+              : `${finding("Writes in src/store.ts take the lock.")}\n\n## Files Modified\n- src/store.ts`,
+            usage,
+            toolCalls: 1,
+            error: null,
+            // A repair changes the file that the check has read, and with that the check no longer stands.
+            ...(checks ? { filesRead: ["src/store.ts"] } : { filesModified: ["src/store.ts"] }),
+          };
+        },
+      },
+      new AbortController().signal,
+    );
+
+    assert.deepEqual(outcome.view.waves.map((w) => w.kind), ["dispatch", "verify", "refine", "verify", "refine"]);
+    assert.deepEqual(sent.map((c) => c.agentKey), ["exec_1", "exec_2", "exec_1", "exec_2", "exec_1"]);
+    assert.match(sent[2]!.prompt, /takes the place of A1: give again everything in it that still holds/);
+    assert.equal(outcome.view.blackboard.find((a) => a.artifactId === "A1")?.validityState, "superseded");
+    assert.doesNotMatch(outcome.failure ?? "", /contributed 0/, "its objection is why there is a repair");
+    assert.match(outcome.failure ?? "", /Unresolved contradiction/, "nobody has checked the last repair, and the run says so");
   });
 
   it("matches findings by meaning when the Lead judged them, and by wording otherwise", () => {
