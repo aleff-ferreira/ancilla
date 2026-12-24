@@ -3,7 +3,8 @@
 # user does, through the window, and checks what that leaves: the server gone within the app's grace, server-port as it
 # was, the stdin line in server.log, the owner record gone and no process of the tree left. A second copy started as
 # soon as the window is asked to close, while the first may still be closing, has to come up on the same port. The caller
-# provides the display (xvfb-run). With --bus the caller also provides a session bus (dbus-run-session): a second copy
+# provides the display (xvfb-run). The process that shows the page is killed once, as WebKitGTK ends it when it fails: the
+# window has to load the page again, or it could not even be closed. With --bus the caller also provides a session bus (dbus-run-session): a second copy
 # started while the first runs is then forwarded to it and exits, one started during the close is opened again by
 # the first once its server has stopped, and one that the running copy never answers, as a closing copy may not, starts
 # the app itself. Without --bus the app sees no bus, and the data folder lock alone keeps the two copies apart. With
@@ -202,6 +203,23 @@ echo "Ancilla $version started on port $port (instance $instance)"
 first_instance=$instance
 server="$(server_pid)"
 cp "$data/server-port" "$work/port-before"
+
+# Prints the process that shows the page of the window.
+page_process() {
+  tree_processes | awk '$2 ~ /^WebKitWebProc/ { print $1; exit }'
+}
+for _ in $(seq 1 40); do page="$(page_process)"; [ -n "$page" ] && break; sleep 0.25; done
+[ -n "$page" ] || fail 'no process shows the page'
+kill -KILL "$page"
+wait_gone "$page" 10 > /dev/null || fail 'the process of the page outlived being killed'
+for _ in $(seq 1 60); do page="$(page_process)"; [ -n "$page" ] && break; sleep 0.25; done
+[ -n "$page" ] || fail 'the window did not load its page again after the process of the page had ended'
+grep -q 'loading the page again' "$work/app-$launches.log" || fail 'the app did not notice that the process of the page had ended'
+# Closing asks the page, so it has to be there again by then.
+sleep 3
+wait_healthy "$first" || fail 'the app did not stay healthy when its page had ended'
+[ "$instance" = "$first_instance" ] || fail 'the server did not outlive the page'
+echo 'a page whose process had ended was loaded again'
 
 if $bus; then
   # A second copy while the first runs is forwarded to the first by the single-instance plugin and exits.

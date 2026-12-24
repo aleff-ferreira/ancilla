@@ -19,6 +19,8 @@ mod activity;
 #[cfg(target_os = "linux")]
 mod linux_desktop;
 #[cfg(target_os = "linux")]
+mod linux_page;
+#[cfg(target_os = "linux")]
 mod single_instance;
 
 /// The local server and the write end of its stdin. The pipe is kept for the child's whole life: the server
@@ -1317,7 +1319,10 @@ fn build_main_window(app: &tauri::AppHandle, initial_url: Url) -> tauri::Result<
 
     let win = window_config.build()?;
     #[cfg(target_os = "linux")]
-    attach_linux_media_permissions(&win, app);
+    {
+        attach_linux_media_permissions(&win, app);
+        linux_page::keep_alive(&win, app);
+    }
     Ok(win)
 }
 
@@ -1394,7 +1399,10 @@ fn toggle_companion_hud_window(app: &tauri::AppHandle) -> Result<bool, String> {
     }
     let win = builder.build().map_err(|e| e.to_string())?;
     #[cfg(target_os = "linux")]
-    attach_linux_media_permissions(&win, app);
+    {
+        attach_linux_media_permissions(&win, app);
+        linux_page::keep_alive(&win, app);
+    }
     #[cfg(not(target_os = "linux"))]
     let _ = &win;
     Ok(true)

@@ -2,8 +2,12 @@
 
 ## 1.2.1
 
+This release includes everything under 1.2.0.
+
 ### Fixed
 
+- **The window no longer freezes during Orchestrator runs on Linux (`apps/desktop/src-tauri/src/linux_page.rs`).** WebKitGTK shows the page of the window. Before version 2.52 it can lose count of the pictures that canvases keep on the graphics card, and then it ends the page. The interface of 1.2.0 has many canvases at work while agents are: on a test machine with the WebKitGTK that the AppImage brings along, 9 of 38 runs lost their page within seconds. The window showed its last picture from then on and could not be closed. Such versions now keep canvases in main memory, and none of 40 runs lost it. Where that makes drawing slow, Ancilla draws its plain versions.
+- **A window whose page has ended loads it again (`apps/desktop/src-tauri/src/linux_page.rs`).** Whatever ends the page on Linux, the window is back within seconds, with the same thread open and the run still at work. If it ends again and again, the window says so and can be closed.
 - **Closing Ancilla no longer ends an Orchestrator run for good (`packages/server/src/orchestrator/jobManager.ts`, `packages/server/src/server.ts`, `packages/daemon/src/orchestrator/engine.ts`).** A run that was still at work was stored as stopped by you, or as failed, and could not be resumed. It is now interrupted, as a research run is, and Resume goes on from its last checkpoint. The run says so if its changes are in your project already, and does not make them again. A run that you stopped yourself stays stopped, even if you close Ancilla right after.
 - **A resumed run goes on as it was (`packages/daemon/src/orchestrator/engine.ts`, `packages/ui/src/model/orchestrator.ts`).** The round in which it was cut off counted as used, so a run with a single round failed as soon as it was resumed. Agents could change files again although you had limited the run to reading, and the Lead forgot what you had added to your request. And the run's card stood still when the team had to start over.
 - **In a folder without git, the changes of a round are applied together or not at all (`packages/server/src/orchestrator/workspaceTxn.ts`).** If a file could not be changed because you had edited it meanwhile, the run said that the round's changes were refused, while those of another agent were already in your folder.
