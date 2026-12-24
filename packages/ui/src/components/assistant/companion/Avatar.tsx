@@ -278,7 +278,7 @@ export function Avatar({ spec, name = "Assistant", mood = "idle", burst = 0, siz
       priority={canvasPriority}
       fpsCap={resolvedFpsCap}
       prefer2D={true}
-      redrawKey={`${wears.kind}:${wears.kind === "companion" ? wears.companion.id : ""}:${spec.form}:${spec.hue}:${spec.glow}:${spec.detail}:${mood}:${stage ? 1 : 0}`}
+      redrawKey={`${wears.kind}:${wears.kind === "companion" ? wears.companion.id : ""}:${spec.form}:${spec.hue}:${spec.glow}:${spec.detail}:${mood}:${stage ? 1 : 0}:${solidStudio ? 1 : 0}`}
       onDrawCanvas2D={handleDraw2D}
       onFirstFrame={(tier) => {
         if (tier !== "static") setCanvasReady(true);
