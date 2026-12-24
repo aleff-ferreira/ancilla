@@ -1108,6 +1108,15 @@ function hasActionableIssues(
   return Boolean(claimPool?.faultLines.some((f) => f.status !== "resolved"));
 }
 
+/** The files among these that lie in a folder, named from there; Ancilla's own are left out. */
+function filesWithin(folder: string, paths: readonly string[]): string[] {
+  const names = paths.flatMap((path) => {
+    if (path.startsWith(`${folder}/`) || path.startsWith(`${folder}\\`)) return [path.slice(folder.length + 1)];
+    return /^(?:[a-z]:)?[\\/]/i.test(path) ? [] : [path];
+  });
+  return [...new Set(names)].filter((name) => !name.startsWith(".ancilla"));
+}
+
 interface StepsAfterChanges {
   /** The wave whose steps they follow, and what it was for. */
   wave: number;
@@ -6434,9 +6443,13 @@ export async function runOrchestratorEngine(
                 classifyProviderIsolationProfile(effectiveExecutor.providerId, {
                   bwrapAvailable: deps.txnManager?.isBwrapAvailable() ?? false,
                 }).tier;
-              const rawArtifactText = promotionNote
-                ? `${result.text.trimEnd()}\n\n### Transactional Refinery Notice\n- ${promotionNote}`
-                : result.text;
+              const changedByCheck = checksInCopy ? filesWithin(wtLease!.worktreePath, result.filesModified ?? []) : [];
+              const notice =
+                promotionNote ??
+                (changedByCheck.length > 0
+                  ? `This check changed files in its own copy only. The project does not have these changes: ${changedByCheck.join(", ")}`
+                  : null);
+              const rawArtifactText = notice ? `${result.text.trimEnd()}\n\n### Transactional Refinery Notice\n- ${notice}` : result.text;
 
               const artifact = buildBlackboardArtifact({
                 artifactId,
@@ -6460,6 +6473,8 @@ export async function runOrchestratorEngine(
                 hostEscapeDetected,
                 createdAt: rec.endedAt,
               });
+              // What the copy shows is certain; what the report says of its files is not.
+              if (candidateBundle || checksInCopy) artifact.filesModified = authoritativeFilesModified;
               if (computed?.program !== undefined) {
                 artifact.program = computed.program;
                 if (computed.notes.length > 0 || checksItself(computed.program)) artifact.programNotes = computed.notes;

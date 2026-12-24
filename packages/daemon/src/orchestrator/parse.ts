@@ -1636,6 +1636,19 @@ function tryExtractTier1JsonBlock(text: string): {
  * full content, inline visual Markdown links, modified files, uncertainties, atomic claims,
  * evidence source refs, and verification verdict.
  */
+/** The path that an entry in a report's list of files begins with, or null if it is a sentence. */
+function listedPath(entry: string): string | null {
+  const path = entry
+    .trim()
+    .split(/\s+/)[0]!
+    .replace(/^[`"'*([]+/, "")
+    .replace(/\]\(.*$/, "")
+    .replace(/[`"'*)\],;:.]+$/, "")
+    .replace(/:\d+(?:-\d+)?$/, "");
+  const isPath = /[\\/]|^\.\w|\w{2,}\.[a-z]\w{0,7}$/i.test(path) || /^(?:Makefile|Dockerfile|LICENSE|README|Gemfile|Rakefile|Procfile)$/.test(path);
+  return isPath && !isPlaceholderEvidenceValue(path) ? path : null;
+}
+
 export function buildBlackboardArtifact(params: {
   artifactId: string;
   wave: number;
@@ -1845,10 +1858,7 @@ export function buildBlackboardArtifact(params: {
 
   const filesSet = new Set<string>([
     ...(params.extraFilesModified ?? []).filter((f) => !isPlaceholderEvidenceValue(f)),
-    ...parsedFiles
-      .filter((f) => !isPlaceholderEvidenceValue(f))
-      .map((f) => f.replace(/^`|`$/g, "").split(/\s+/)[0] ?? f)
-      .filter((f) => Boolean(f) && !isPlaceholderEvidenceValue(f)),
+    ...parsedFiles.flatMap((entry) => listedPath(entry) ?? []),
   ]);
   const filesReadSet = new Set<string>([
     ...(params.extraFilesRead ?? []).filter((f) => !isPlaceholderEvidenceValue(f)),

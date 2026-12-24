@@ -415,6 +415,7 @@ describe("Orchestrator runs in a project", () => {
     const check = view.blackboard.find((a) => a.verdict === "verified");
     assert.ok(checked.some((c) => c.mode === "workspace-write" && c.own && c.code === FIXED), JSON.stringify(checked));
     assert.deepEqual(check?.filesModified, []);
+    assert.match(check?.content ?? "", /The project does not have these changes: src.add\.mjs/, "and whoever reads the check knows");
     assert.equal(read(repo, "src/add.mjs"), FIXED);
     assert.equal(existsSync(join(repo, "try.mjs")), false);
   });

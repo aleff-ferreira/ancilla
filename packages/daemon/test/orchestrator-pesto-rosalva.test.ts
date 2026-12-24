@@ -1096,6 +1096,31 @@ describe("PeSTO P0–P3 & Rosalva Acceptance & Regression Tests", () => {
       });
 
       assert.deepEqual(art.filesModified, []);
+
+      // Only what is a path goes into the list of files, not the words around it
+      const listed = buildBlackboardArtifact({
+        artifactId: "A2",
+        wave: 1,
+        dispatchId: "d2",
+        executor: blueprint.executors[0]!,
+        mode: "workspace-write",
+        taskTitle: "Fix",
+        rawText: [
+          "### Files Modified",
+          "- `src/transpose.py` (one line)",
+          "- **docs/a.md**: the example",
+          "- [src/grep.py](src/grep.py)",
+          "- src/two_bucket.py:12-14, src/x.py",
+          "- .gitignore",
+          "- __init__.py",
+          "- Makefile",
+          "- My scratch files are elsewhere.",
+          "- This and nothing else, e.g. no tests",
+        ].join("\n"),
+        verifyArtifactId: null,
+        createdAt: "2026-12-18T12:00:00.000Z",
+      });
+      assert.deepEqual(listed.filesModified, ["src/transpose.py", "docs/a.md", "src/grep.py", "src/two_bucket.py", ".gitignore", "__init__.py", "Makefile"]);
       assert.deepEqual(art.keyFindings, ["Real finding in src/app.ts:14"]);
       assert.deepEqual(art.uncertainties, ["Real caveat on retry budget"]);
       const locators = (art.evidenceSources ?? []).map((s) => s.locator);
