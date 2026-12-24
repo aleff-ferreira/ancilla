@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 1.2.0:** In Orchestrator mode, every model now does the whole request on its own, and only what they did differently is settled, by running it where that is possible. In a project, each agent works in its own copy, and your files change once, with the one result. Without a project, any model can answer with a small program that runs in a sandbox. [Release notes](docs/CHANGELOG.md#120).
+> **New in 1.2.0:** In Orchestrator mode, every model now does the whole request on its own, and only what they did differently is settled, by running it where that is possible. In a project, each agent works in its own copy, and your files change once, with the one result. Without a project, any model can answer with a small program that runs in a sandbox. The interface has one light and solid companions, and the view of a run moves only when something happens in it. [Release notes](docs/CHANGELOG.md#120).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is

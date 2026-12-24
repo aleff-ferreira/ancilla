@@ -41,6 +41,8 @@ env:
     - **Agreement saves a step:** When the strongest agent and another reach exactly the same result separately, that is the answer, and the run says how many agreed.
     - **Project runs keep your work:** Changes to existing tests that you asked for are applied, a test that failed before the run no longer blocks the result, and saving a file while agents work no longer costs you the result.
     - **More Orchestrator fixes:** Agents get the whole request and the conversation, a frontier model writes the final answer if the team has one, and contradictions stay open until something settles them.
+    - **One light for the whole interface:** Cards, menus and windows answer the same lamp in both themes, and the companions are solid. The Orchestrator and Crew views move only when something happens in a run. To calm the motion, use Visual effects in Settings, Appearance.
+    - **Backups of large databases:** Encrypted backups failed once the databases passed about 300 MB. They now work at any size, and your existing backups can still be restored. Earlier versions cannot read the new ones.
 
     Read [what changed in this release](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/CHANGELOG.md) or [explore the interface](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md).
 
