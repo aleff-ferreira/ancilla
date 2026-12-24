@@ -18,6 +18,8 @@ use tauri::Emitter;
 mod activity;
 #[cfg(target_os = "linux")]
 mod linux_desktop;
+#[cfg(target_os = "linux")]
+mod single_instance;
 
 /// The local server and the write end of its stdin. The pipe is kept for the child's whole life: the server
 /// closes itself when the pipe ends (`STDIN_WATCHDOG_FLAG`), which happens when the quit drops it here and, with
@@ -261,6 +263,8 @@ impl Quit {
 
 #[derive(Default)]
 struct ResidentState {
+    /// Set once setup has made the first window. A launch forwarded before then has nothing to bring forward.
+    window_made: AtomicBool,
     tray_ready: AtomicBool,
     voice_call_active: AtomicBool,
     linux_camera_consent: AtomicBool,
@@ -399,6 +403,11 @@ fn single_instance_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             quit.remember_launch(command);
         }
         if quit.phase() != QuitPhase::Idle {
+            return;
+        }
+        // A window made from here before setup has made the first one takes its label: setup then fails and the app
+        // ends, or two windows open.
+        if !app.try_state::<ResidentState>().is_some_and(|resident| resident.window_made.load(Ordering::SeqCst)) {
             return;
         }
         if argv.iter().any(|arg| arg == "--hud") {
@@ -1647,6 +1656,14 @@ fn is_external_link(url: &Url) -> bool {
 }
 
 fn main() {
+    let context = tauri::generate_context!();
+
+    // A second launch ends here once the running copy has taken it (single_instance.rs).
+    #[cfg(target_os = "linux")]
+    if linux_desktop::session_bus_likely() && single_instance::hand_over(&context.config().identifier) {
+        return;
+    }
+
     let mut app_builder = tauri::Builder::default();
 
     #[cfg(not(target_os = "linux"))]
@@ -1726,6 +1743,7 @@ fn main() {
 
             let splash_address = splash_page_url().parse()?;
             let primary_window = build_main_window(app.handle(), splash_address)?;
+            app.state::<ResidentState>().window_made.store(true, Ordering::SeqCst);
 
             let async_app_handle = app.handle().clone();
             std::thread::spawn(move || {
@@ -1829,7 +1847,7 @@ fn main() {
                 }
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("Ancilla failed to start")
         .run(|app_ref, app_event| match app_event {
             tauri::RunEvent::ExitRequested { code, api, .. } => {
@@ -1877,6 +1895,8 @@ fn main() {
                     AtExit::Nothing => {}
                 }
 
+                // The plugins' Exit handlers have run, so the single-instance name is given up: a launch that reaches
+                // this copy after the read below finds that out and starts by itself (single_instance.rs).
                 if let Some(mut relaunch_proc) = exit_quit_controller.take_relaunch() {
                     if let Err(relaunch_err) = relaunch_proc.spawn() {
                         eprintln!("Ancilla could not reopen: {relaunch_err}");

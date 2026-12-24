@@ -95,10 +95,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps/desktop/src-tauri
-      # Tauri links WebKitGTK and friends, which the Ubuntu runner does not ship.
+      # Tauri links WebKitGTK and friends, which the Ubuntu runner does not ship. dbus-daemon gives the launch handover
+      # test a session bus of its own.
       - name: Install Tauri Linux dependencies
         if: runner.os == 'Linux'
-        run: bash scripts/apt-install-ubuntu.sh libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+        run: bash scripts/apt-install-ubuntu.sh libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev dbus
       - run: npm ci
       - run: npm run build --workspace @ancilla/daemon --workspace @ancilla/ui --workspace @ancilla/server
       - run: npm run build --workspace @ancilla/web

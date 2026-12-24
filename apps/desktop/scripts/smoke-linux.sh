@@ -4,11 +4,12 @@
 # was, the stdin line in server.log, the owner record gone and no process of the tree left. A second copy started as
 # soon as the window is asked to close, while the first may still be closing, has to come up on the same port. The caller
 # provides the display (xvfb-run). With --bus the caller also provides a session bus (dbus-run-session): a second copy
-# started while the first runs is then forwarded to it and exits, and one started during the close is opened again by
-# the first once its server has stopped. Without --bus the app sees no bus, and the data folder lock alone keeps the
-# two copies apart. With --server, the server's own command line (the built cli.js) is started by hand over the
-# app's data folder and the app launched over it: its server is refused, its window shows that Ancilla is already
-# open and stays, and closing it ends the app while the server started by hand keeps serving.
+# started while the first runs is then forwarded to it and exits, one started during the close is opened again by
+# the first once its server has stopped, and one that the running copy never answers, as a closing copy may not, starts
+# the app itself. Without --bus the app sees no bus, and the data folder lock alone keeps the two copies apart. With
+# --server, the server's own command line (the built cli.js) is started by hand over the app's data folder and the app
+# launched over it: its server is refused, its window shows that Ancilla is already open and stays, and closing it
+# ends the app while the server started by hand keeps serving.
 #
 # usage: smoke-linux.sh [--bus] [--server <cli.js>] <app> [app arguments...]
 set -euo pipefail
@@ -69,8 +70,9 @@ server_log() {
 cleanup() {
   local entry
   while read -r entry; do
-    [ -n "$entry" ] && kill "${entry%% *}" 2>/dev/null || true
+    [ -n "$entry" ] && kill "${entry%% *}" 2>/dev/null && kill -CONT "${entry%% *}" 2>/dev/null || true
   done < <(tree_processes)
+  if [ -n "${monitor:-}" ]; then kill "$monitor" 2>/dev/null || true; fi
   if [ -n "$app" ]; then kill -- "-$app" 2>/dev/null || true; fi
   if [ -n "${cli_pid:-}" ]; then kill "$cli_pid" 2>/dev/null || true; fi
   rm -rf "$work"
@@ -179,6 +181,20 @@ d.sync()
 PY
 }
 
+# Quits the app through its window and requires what a quit leaves: no server, no app and no owner record.
+quit_app() {
+  local server _
+  server="$(server_pid)"
+  close_window
+  wait_gone "$server" 25 > /dev/null || fail 'the server outlived the 25 seconds the app gives it'
+  for _ in $(seq 1 40); do
+    [ -z "$(tree_processes)" ] && break
+    sleep 0.25
+  done
+  [ -z "$(tree_processes | awk '$2 == "node" || $2 == "ancilla"')" ] || fail "the app or its server outlived the quit: $(tree_processes)"
+  [ ! -e "$data/ancilla.owner" ] || fail 'ancilla.owner was left behind'
+}
+
 launch "${cmd[@]}"
 first=$app
 wait_healthy "$first" || fail 'The packaged app did not start a healthy server.'
@@ -197,6 +213,8 @@ if $bus; then
   [ "$instance" = "$first_instance" ] || fail 'the forwarded launch replaced the running server'
   cmp -s "$work/port-before" "$data/server-port" || fail 'the forwarded launch rewrote server-port'
   expect_one_app 'after the forwarded launch'
+  # The plugin would forward it too, and exit whatever came of the call.
+  grep -q 'has taken this launch' "$work/app-$launches.log" || fail 'the second launch reached the plugin: the handover before it did not find the running copy'
   echo 'a second launch was forwarded to the running copy'
 fi
 
@@ -239,6 +257,54 @@ left="$(tree_processes)"
 [ "$(grep -c 'stdin EOF received' "$(server_log)")" = 2 ] || fail 'server.log does not show both servers closing on stdin EOF'
 cmp -s "$work/port-before" "$data/server-port" || fail 'server-port changed across the second quit'
 [ ! -e "$data/ancilla.owner" ] || fail 'ancilla.owner was left behind'
+
+# A copy can end with a second launch's call unanswered, as a closing one does when the call comes last, and the launch
+# must not end with it. The running copy is frozen, so that the call stays queued at it, and killed once the call is on
+# the bus.
+if $bus; then
+  launch "${cmd[@]}"
+  ending=$app
+  wait_healthy "$ending" || fail 'the app did not start again'
+  ending_instance=$instance
+  server="$(server_pid)"
+  expect_one_app 'before it was frozen'
+  # Under an AppImage the app is a child of the process that was launched.
+  frozen="$(tree_processes | awk '$2 == "ancilla" { print $1 }')"
+  dbus-monitor --session "type='method_call',member='ExecuteCallback'" > "$work/monitor.log" 2>&1 &
+  monitor=$!
+  # Once it listens it says so, with lines about its own name.
+  for _ in $(seq 1 40); do [ -s "$work/monitor.log" ] && break; sleep 0.25; done
+  kill -STOP "$frozen"
+  launch "${cmd[@]}"
+  later=$app
+  for _ in $(seq 1 120); do
+    grep -q 'member=ExecuteCallback' "$work/monitor.log" && break
+    sleep 0.25
+  done
+  grep -q 'member=ExecuteCallback' "$work/monitor.log" || fail 'the second launch never called the frozen copy'
+  kill "$monitor"
+  kill -KILL "$frozen"
+  wait_gone "$server" 25 > /dev/null || fail 'the server of the killed copy outlived it by 25 seconds'
+  wait_healthy "$later" || fail 'the launch was lost with the copy that ended without answering it'
+  [ "$port" = "$(cat "$work/port-before")" ] || fail "the launch that took over came up on port $port instead of $(cat "$work/port-before")"
+  [ "$instance" != "$ending_instance" ] || fail 'the launch that took over answered with the server of the killed copy'
+  expect_one_app 'after the copy that never answered'
+  quit_app
+  echo 'a launch was not lost with a copy that ended before it answered'
+
+  # Two launches at once with nothing running, as a double click is, or two launches during a close: the second reaches
+  # the first while that one is still starting. A window made for it then would be a second one, or end the app.
+  launch "${cmd[@]}"
+  sleep 0.05
+  launch "${cmd[@]}"
+  wait_healthy || fail 'neither of two launches at once came up'
+  expect_one_app 'after two launches at once'
+  sleep 3
+  windows="$(xdotool search --onlyvisible --name 'Ancilla$' 2>/dev/null | wc -l || true)"
+  [ "$windows" = 1 ] || fail "two launches at once left $windows windows"
+  quit_app
+  echo 'two launches at once left one window'
+fi
 
 # A server started by hand over the app's data folder, and the app launched over it: the app's own server is
 # refused, the window shows that Ancilla is already open and stays (an app that aborts on that page is gone within
