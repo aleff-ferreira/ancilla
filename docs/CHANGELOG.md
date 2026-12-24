@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Encrypted backups no longer fail on large databases (`packages/server/src/cloud/backup.ts`).** Backup stopped with "Cannot create a string longer than 0x1fffffe8 characters" once the databases passed about 300 MB, because the whole archive was built as one string. Backup, verify and restore now work 1 MiB at a time, and Cloud Storage uploads and downloads stream from and to disk. New archives use the `ancilla.cloud.backup.v2` format and are about 44% smaller. Existing archives still verify and restore; versions up to 1.2.0 cannot read the new ones.
+
 ## 1.2.0
 
 This release includes everything under 1.1.0, which was not published on its own.
