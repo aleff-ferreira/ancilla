@@ -123,6 +123,7 @@ async function run(params: {
   });
   const requests: ExecutorRunRequest[] = [];
   const leadCalls: string[] = [];
+  const answerPrompts: string[] = [];
   const saved: OrchestratorRunView[] = [];
   const durable: OrchestratorRunView[] = [];
   const [stop, hardStop] = [new AbortController(), new AbortController()];
@@ -164,6 +165,7 @@ async function run(params: {
       txnManager,
       callOrchestrator: async (req) => {
         leadCalls.push(req.kind);
+        if (req.kind === "synthesize") answerPrompts.push(req.prompt);
         if (params.plans && req.kind !== "synthesize") {
           const dispatches = (params.plans.shift() ?? []).map((d) => ({
             taskTitle: "Work", instructions: "Do it.", mode: "read-only", dependsOnArtifacts: [], verifyArtifactId: null, expectedOutput: "Findings", ...d,
@@ -193,7 +195,7 @@ async function run(params: {
   assert.deepEqual(failures.filter((error) => !/refused|no script for|Timed out\.|Proactively aborted/.test(error)), [], "no agent fails because of us");
   const leftovers = readdirSync(stageBaseDir).flatMap((d) => readdirSync(join(stageBaseDir, d)));
   assert.deepEqual(leftovers, [], "no copy of the project is left behind");
-  return { outcome, requests, leadCalls, saved, durable, view: outcome.view, answer: outcome.synthesis ?? "" };
+  return { outcome, requests, leadCalls, answerPrompts, saved, durable, view: outcome.view, answer: outcome.synthesis ?? "" };
 }
 
 const read = (repo: string, path: string): string => readFileSync(join(repo, path), "utf8");
@@ -395,25 +397,36 @@ describe("Orchestrator runs in a project", () => {
 
   it("lets a check run what it checks, and leaves nothing of it in the project", async () => {
     const repo = project();
-    const checked: Array<{ mode: string; own: boolean; code: string }> = [];
+    const checked: Array<{ mode: string; own: boolean; code: string; asked: string; commit: string; status: string }> = [];
     const agent: Agent = (root, req) => {
       if (!req.prompt.includes("BLINDED ADVERSARIAL VERIFICATION TARGET")) {
         writeFileSync(join(root, "src/add.mjs"), FIXED);
         return "## Key Findings\n- add in src/add.mjs adds now.";
       }
-      checked.push({ mode: req.mode, own: Boolean(req.worktreePath), code: read(root, "src/add.mjs") });
+      const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" });
+      checked.push({
+        mode: req.mode, own: Boolean(req.worktreePath), code: read(root, "src/add.mjs"),
+        asked: req.prompt, commit: git("show", "--name-only", "--format=", "HEAD"), status: git("status", "--porcelain"),
+      });
       writeFileSync(join(root, "src/add.mjs"), "broken to see whether a test notices");
       writeFileSync(join(root, "try.mjs"), "console.log(1);");
       return "Verdict: verified";
     };
-    const { view } = await run({
+    const { view, answerPrompts } = await run({
       repo,
       plans: [[{ agentKey: "strong", mode: "workspace-write" }]],
       config: { executionRegime: "coordinated-team", verificationPolicy: "strict", executors: TEAM.slice(0, 2), maxWaves: 3 },
       agents: { strong: agent, small: agent },
     });
     const check = view.blackboard.find((a) => a.verdict === "verified");
-    assert.ok(checked.some((c) => c.mode === "workspace-write" && c.own && c.code === FIXED), JSON.stringify(checked));
+    const own = checked.find((c) => c.mode === "workspace-write" && c.own && c.code === FIXED);
+    assert.ok(own, JSON.stringify(checked));
+    // What the checker is told of its copy is so, and what the author of the answer is told of the project as well.
+    assert.match(own.asked, /its last commit holds the team's changes: `git show` has them, and `git status` is clean/);
+    assert.match(own.commit, /^src\/add\.mjs$/m);
+    assert.equal(own.status, "");
+    assert.match(answerPrompts[0] ?? "", /in the files of the user's project, and nothing has been committed/);
+    assert.match(execFileSync("git", ["-C", repo, "status", "--porcelain"], { encoding: "utf8" }), /^ M src\/add\.mjs$/m);
     assert.deepEqual(check?.filesModified, []);
     assert.match(check?.content ?? "", /The project does not have these changes: src.add\.mjs/, "and whoever reads the check knows");
     assert.equal(read(repo, "src/add.mjs"), FIXED);
