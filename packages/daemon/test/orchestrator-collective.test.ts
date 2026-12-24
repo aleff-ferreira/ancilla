@@ -463,7 +463,7 @@ describe("Orchestrator collective reasoning", () => {
     assert.match(outcome.failure ?? "", /Unresolved contradiction/, "nobody has checked the last repair, and the run says so");
   });
 
-  it("goes from audits to a confirmed second repair without starting over", async () => {
+  for (const leadRepairs of [false, true]) it(`goes from audits to a confirmed second repair without starting over${leadRepairs ? ", if the Lead plans the first" : ""}`, async () => {
     const config = normalizeOrchestratorConfig(
       {
         ...TEAM_DAG,
@@ -493,6 +493,7 @@ describe("Orchestrator collective reasoning", () => {
       [plan("exec_1", "read-only", []), plan("exec_2", "read-only", [])],
       [plan("exec_1", "workspace-write", ["A1"])],
       [plan("exec_2", "read-only", ["A3"], "A3")],
+      ...(leadRepairs ? [[plan("exec_1", "workspace-write", ["A3", "A4"])]] : []),
     ];
     const outcome = await runOrchestratorEngine(
       {
@@ -534,11 +535,14 @@ describe("Orchestrator collective reasoning", () => {
 
     assert.deepEqual(outcome.view.resilience?.recoveryDecisions.map((d) => d.action).filter((a) => a === "full-restart"), []);
     const repairs = outcome.view.waves.filter((w) => w.kind === "refine").flatMap((w) => w.dispatches);
-    assert.equal(repairs.length, 2);
-    const [first, second] = repairs.map((d) => sent.find((c) => c.prompt.includes(d.taskTitle))?.prompt ?? "");
-    assert.ok(first!.includes(objections[0]!));
-    assert.ok(second!.includes(objections[1]!), "the second repair answers the latest objection");
-    assert.equal(repairs[1]!.supersedesArtifactId, repairs[0]!.artifactId, "and improves on the first repair");
+    assert.equal(repairs.length, leadRepairs ? 1 : 2);
+    const orders = sent.filter((c) => c.prompt.includes("Address every issue"));
+    const last = orders[orders.length - 1]!.prompt;
+    assert.ok(last.includes(objections[1]!), "the second repair answers the latest objection");
+    if (!leadRepairs) {
+      assert.ok(orders[0]!.prompt.includes(objections[0]!));
+      assert.equal(repairs[1]!.supersedesArtifactId, repairs[0]!.artifactId, "and improves on the first repair");
+    }
     assert.equal(outcome.failure, null, "the check of the last version settles the earlier objections too");
     assert.equal(outcome.status, "completed");
   });

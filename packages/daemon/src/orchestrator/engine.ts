@@ -607,12 +607,19 @@ function tokenizeForNovelty(text: string): Set<string> {
   return new Set(tokens.slice(0, 600));
 }
 
-/** The checks that a repair or debate has read since. What is open then is how the repair fares, not the old check. */
-function answeredVerifications(view: Pick<OrchestratorRunView, "waves">): Set<string> {
+/**
+ * The checks that a repair or debate has read since, whatever the Lead called its wave. What is open then is how the
+ * repair fares, not the old check.
+ */
+function answeredVerifications(view: Pick<OrchestratorRunView, "waves" | "blackboard">): Set<string> {
+  const changedFiles = new Set(view.blackboard.filter((a) => a.filesModified.length > 0).map((a) => a.artifactId));
   return new Set(
-    view.waves
-      .filter((w) => w.kind === "refine" || w.kind === "debate" || w.kind === "repair")
-      .flatMap((w) => w.dispatches.flatMap((d) => (d.status === "completed" && !d.verifyArtifactId ? d.dependsOnArtifacts : []))),
+    view.waves.flatMap((w) =>
+      w.dispatches
+        .filter((d) => d.status === "completed" && !d.verifyArtifactId)
+        .filter((d) => w.kind === "refine" || w.kind === "debate" || w.kind === "repair" || changedFiles.has(d.artifactId ?? ""))
+        .flatMap((d) => d.dependsOnArtifacts),
+    ),
   );
 }
 
