@@ -1800,7 +1800,7 @@ function SidebarResizeGrip() {
       onPointerDown={onStartResize}
       onDoubleClick={() => ctrl.setSidebarWidth(DEFAULT_SIDEBAR_WIDTH)}
       onKeyDown={onKeyAdjustWidth}
-      className="absolute top-0 right-[-3px] z-[var(--z-resize)] h-full w-1.5 cursor-col-resize transition-colors duration-150 hover:bg-brand/35 focus-visible:bg-focus focus-visible:outline-none"
+      className="absolute top-0 right-[-2px] z-[var(--z-resize)] h-full w-1.5 cursor-col-resize transition-colors duration-150 hover:bg-brand/35 focus-visible:bg-focus focus-visible:outline-none"
     />
   );
 }

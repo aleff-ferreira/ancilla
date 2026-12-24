@@ -15,18 +15,22 @@ function travels(): Travels | null {
 /** How long after a message is sent its thread may still open and be what the message was sent to. */
 const DEPARTURE_MS = 6000;
 let departed = -Infinity;
+/** The threads there were when it left. The one it opens is none of them. */
+let there: Readonly<Record<string, unknown>> = {};
 
 /** A message is on its way out of this composer. If that opens a thread, the composer goes along. */
-export function departWith(composer: Element | null): void {
+export function departWith(composer: Element | null, threads: Readonly<Record<string, unknown>>): void {
   const at = composer?.getBoundingClientRect();
   if (!composer || !at || at.width === 0) return;
   // Only what is in plain view can be seen to travel: on a narrow window the sidebar may lie over it.
   const seen = document.elementFromPoint(at.left + Math.min(24, at.width / 2), at.top + at.height / 2);
-  if (seen && composer.contains(seen)) departed = performance.now();
+  if (!seen || !composer.contains(seen)) return;
+  departed = performance.now();
+  there = threads;
 }
 
 const isSend = (from: Route, to: Route): boolean =>
-  (from.kind === "home" || from.kind === "new") && to.kind === "thread" && performance.now() - departed < DEPARTURE_MS;
+  (from.kind === "home" || from.kind === "new") && to.kind === "thread" && !(to.sessionId in there) && performance.now() - departed < DEPARTURE_MS;
 
 /**
  * The route to show. A message sent from Home opens its thread, and the composer it was written in goes there with it:
@@ -39,7 +43,7 @@ export function useTravel(route: Route): Route {
   /** Where the slab is on its way to; one journey at a time, however often the page redraws under it. */
   const bound = useRef<Route | null>(null);
   const [, redraw] = useReducer((n: number) => n + 1, 0);
-  const leaves = shown.current !== route && isSend(shown.current, route) && (bound.current === route || travels() !== null);
+  const leaves = shown.current !== route && (bound.current === route || (isSend(shown.current, route) && travels() !== null));
   if (!leaves) shown.current = route;
 
   useLayoutEffect(() => {

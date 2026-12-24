@@ -855,7 +855,7 @@
     box-shadow: 0 1px 2px oklch(0.04 0.01 185 / 0.42), 0 0 0 0.5px oklch(0.04 0.01 185 / 0.14);
     transition: translate var(--t-snap) var(--spring-snap), scale 160ms var(--ease-out);
   }
-  .toggle-track:active .toggle-thumb {
+  .toggle-track:active:not(:disabled) .toggle-thumb {
     scale: 1.16 0.94;
   }
 
@@ -1027,6 +1027,10 @@
     background: none !important;
     box-shadow: none !important;
   }
+  /* The plate is not part of the button, so it does not fade with it by itself. */
+  .glide-row[data-glide]:has(> .selected-control:disabled)::before {
+    opacity: 0.4;
+  }
   .glide-rows::before {
     border-radius: 8px;
     background-color: var(--selection-bg);
@@ -1066,7 +1070,8 @@
   .glide-rows.menu::after {
     display: none;
   }
-  .glide-rows.menu > * {
+  .glide-rows.menu > *,
+  .glide-rows [role="option"] {
     position: relative;
   }
   .glide-rows[data-glide] .selection-row:is([aria-current="page"], [data-selected="true"]) {
@@ -1083,11 +1088,16 @@
    */
   @supports (animation-timeline: scroll()) {
     .scroll-depth {
-      -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 var(--sink-top), #000 calc(100% - var(--sink-end)), transparent 100%);
-      mask-image: linear-gradient(180deg, transparent 0, #000 var(--sink-top), #000 calc(100% - var(--sink-end)), transparent 100%);
+      -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 min(30px, 20%, var(--sink-top)), #000 calc(100% - min(30px, 20%, var(--sink-end))), transparent 100%);
+      mask-image: linear-gradient(180deg, transparent 0, #000 min(30px, 20%, var(--sink-top)), #000 calc(100% - min(30px, 20%, var(--sink-end))), transparent 100%);
       animation: ancilla-sink-top linear both, ancilla-sink-end linear both;
       animation-timeline: scroll(self), scroll(self);
-      animation-range: 0 48px, calc(100% - 48px) 100%;
+      /* Longer than any list. An animation that had run its course would hold the fade when the list comes to fit. */
+      animation-range: 0 1000000px, calc(100% - 1000000px) 100%;
+    }
+    /* A row that has the focus may stand right at the edge, and would sink with its outline. */
+    .scroll-depth:has(:focus-visible) {
+      mask-image: none;
     }
   }
   .command-palette [cmdk-group] + [cmdk-group] {
@@ -4634,18 +4644,19 @@
   }
 }
 
+/* How far a list has been scrolled, and how far it still can be. */
 @keyframes ancilla-sink-top {
   from {
     --sink-top: 0px;
   }
   to {
-    --sink-top: 30px;
+    --sink-top: 1000000px;
   }
 }
 
 @keyframes ancilla-sink-end {
   from {
-    --sink-end: 30px;
+    --sink-end: 1000000px;
   }
   to {
     --sink-end: 0px;
@@ -4654,10 +4665,16 @@
 
 /*
  * A message sent from Home takes the composer with it to the thread's dock (`app/travel.ts`). The slab is one object in
- * both views, so it moves between them; everything else gives way under it.
+ * both views, so it moves between them. Everything else is there at once, and can be pressed while the slab is on its way.
  */
+:root[data-travel="send"] {
+  view-transition-name: none;
+}
 :root[data-travel="send"] main .composer-surface {
   view-transition-name: composer;
+}
+::view-transition {
+  pointer-events: none;
 }
 ::view-transition-group(composer) {
   z-index: 1;
@@ -4672,10 +4689,6 @@
   inset-block-start: auto;
   inset-block-end: 0;
   animation-duration: 200ms;
-}
-::view-transition-old(root),
-::view-transition-new(root) {
-  animation-duration: 240ms;
 }
 
 @keyframes ancilla-spin {
@@ -6664,6 +6677,9 @@
     background: Highlight;
     forced-color-adjust: none;
   }
+  .scroll-depth {
+    mask-image: none;
+  }
   .glide-row:not([data-glide]) > .selected-control,
   .glide-rows:not([data-glide]) .selection-row:is([aria-current="page"], [data-selected="true"]),
   .selection-row[aria-current="page"] {
@@ -6675,8 +6691,10 @@
     outline: 1px solid ButtonBorder;
     outline-offset: -1px;
   }
+  /* What is chosen, except where a marker is on it already. */
   .key-on,
-  .choice[data-on="true"] {
+  .choice[data-on="true"],
+  :is([aria-pressed="true"], [aria-selected="true"], [role="radio"][aria-checked="true"], [role="checkbox"][aria-checked="true"]):not([data-glide] *) {
     outline: 2px solid Highlight;
     outline-offset: -2px;
   }

@@ -65,7 +65,7 @@ export function Tabs<T extends string>(props: { value: T; onChange: (value: T) =
           title={o.hint}
           onClick={() => props.onChange(o.value)}
           className={cn(
-            "h-8 rounded-lg px-3 text-sm font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-focus",
+            "h-8 rounded-lg px-3 text-sm font-medium whitespace-nowrap transition-colors",
             props.value === o.value ? "selected-control bg-raised text-fg shadow-btn" : "text-muted hover:text-fg",
           )}
         >

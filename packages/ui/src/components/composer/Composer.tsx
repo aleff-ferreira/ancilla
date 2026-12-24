@@ -482,7 +482,7 @@ export function Composer(props: ComposerProps) {
     if (!verifyFreshSubmission(outgoingText, outgoingAttachments)) return;
     const surface = textAreaRef.current?.closest(".composer-surface") ?? null;
     const slab = surface?.getBoundingClientRect();
-    departWith(surface);
+    departWith(surface, controller.store.get().sessions);
     if (slab) exciteSubstrate({ x: slab.right - 28, y: slab.bottom - 28, tone: isOrchestratorTurn ? "cyber" : "brand", energy: 1 });
 
     try {

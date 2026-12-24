@@ -114,7 +114,7 @@ export function ApprovalPanel(props: { request: ApprovalRequest; primary: boolea
 
   const stagesTotal = req.subject?.stages?.length ?? 0;
   const card = useRef<HTMLElement>(null);
-  useNotice(card, props.primary, "warn");
+  useNotice(card, "warn", req.approvalId);
 
   return (
     <section ref={card} aria-label="Approval needed" data-request-id={req.approvalId} className={REQUEST_CARD_BASE_CLASS}>
@@ -312,7 +312,8 @@ function QuestionOptionItem({
         )}
       >
         {isMultiple ? (
-          <CheckIcon size={11} />
+          // Unchosen, it is there but transparent, which forced colors do not know.
+          <CheckIcon size={11} className={isSelected ? undefined : "forced-colors:invisible"} />
         ) : (
           <span
             className="size-1.5 rounded-full bg-current transition-transform duration-200"
@@ -354,7 +355,7 @@ export function QuestionPanel(props: { request: UserInputRequest; keyboard: bool
   const [freeTextValues, setFreeTextValues] = useState<CustomInputMap>({});
   const autoAdvanceTimeout = useRef<number | null>(null);
   const card = useRef<HTMLElement>(null);
-  useNotice(card, props.keyboard, "warn");
+  useNotice(card, "warn", req.userInputId);
 
   useEffect(() => {
     return () => {

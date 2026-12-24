@@ -159,6 +159,7 @@ export function OrchestratorStrategyControls({
             <button
               key={st.value}
               type="button"
+              aria-pressed={draft.strategy === st.value}
               onClick={() => onUpdate({ strategy: st.value })}
               title={st.description}
               data-on={draft.strategy === st.value || undefined}
@@ -262,6 +263,7 @@ export function OrchestratorStrategyControls({
                 key={opt.value}
                 type="button"
                 title={opt.description}
+                aria-pressed={draft.verificationPolicy === opt.value}
                 onClick={() => onUpdate({ verificationPolicy: opt.value })}
                 data-on={draft.verificationPolicy === opt.value || undefined}
                 className={cn("choice h-7 rounded-lg px-2 text-xs font-medium", draft.verificationPolicy === opt.value && "text-brand-text")}
@@ -287,6 +289,7 @@ export function OrchestratorStrategyControls({
                 key={opt.value}
                 type="button"
                 title={opt.description}
+                aria-pressed={draft.workspaceAccess === opt.value}
                 onClick={() => onUpdate({ workspaceAccess: opt.value })}
                 className={cn(
                   "h-7 rounded-lg border px-2 text-xs font-medium transition-colors",
@@ -312,6 +315,7 @@ export function OrchestratorStrategyControls({
             <button
               key={n}
               type="button"
+              aria-pressed={draft.maxWaves === n}
               onClick={() => onUpdate({ maxWaves: n })}
               className={cn(
                 "inline-flex size-7 items-center justify-center rounded-lg font-mono text-xs font-semibold tabular-nums",
@@ -591,6 +595,7 @@ export function OrchestratorStudioContent() {
                 <button
                   key={tab.id}
                   type="button"
+                  aria-pressed={category === tab.id}
                   onClick={() => setCategory(tab.id)}
                   data-on={category === tab.id || undefined}
                   className={cn("h-7 rounded-lg px-2.5 text-xs font-medium", category === tab.id ? "choice text-brand-text" : "key key-ghost")}
@@ -976,10 +981,11 @@ export function OrchestratorStudioContent() {
             {/* Collapsible Compiled Briefing Inspector */}
             {briefingSyncedBlueprint ? (
               <div className="plate overflow-hidden rounded-xl">
+                {/* The card cuts off what reaches past it, so the focus outline lies inside the button, in forced colors too. */}
                 <button
                   type="button"
                   onClick={() => setShowBriefing((v) => !v)}
-                  className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-medium text-muted transition-colors hover:text-fg"
+                  className="flex w-full items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-left text-xs font-medium text-muted transition-colors hover:text-fg focus-visible:outline-offset-[-2px]!"
                 >
                   <span className="flex items-center gap-2">
                     <EyeIcon size={13} className="text-brand-text" />
