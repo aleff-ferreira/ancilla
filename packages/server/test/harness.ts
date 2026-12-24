@@ -249,6 +249,82 @@ export async function waitFor(cond: () => boolean | Promise<boolean>, what: stri
 }
 
 /**
+ * Follows `/api/events`. `next` resolves with the first event, already heard or still to come, that `match` accepts, so
+ * a test waits for the thing itself rather than for a deadline: a slow runner only makes it slower. The long guard is
+ * not a performance budget; it turns a hang into a failure that says what was being waited for.
+ */
+export async function followEvents(base: string, headers: Record<string, string> = {}) {
+  const abort = new AbortController();
+  const response = await fetch(`${base}/api/events`, { headers, signal: abort.signal });
+  if (!response.ok || !response.body) {
+    throw new Error(`/api/events answered ${response.status}`);
+  }
+  const reader = response.body.getReader();
+  const heard: any[] = [];
+  let ended: string | null = null;
+  let wake!: () => void;
+  let changed = new Promise<void>((resolve) => { wake = resolve; });
+  const announce = () => {
+    const wakeWaiters = wake;
+    changed = new Promise<void>((resolve) => { wake = resolve; });
+    wakeWaiters();
+  };
+  const pump = (async () => {
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        return;
+      }
+      const blocks = (buffer + decoder.decode(value, { stream: true })).split("\n\n");
+      buffer = blocks.pop() ?? "";
+      for (const block of blocks) {
+        const data = block.split("\n").find((line) => line.startsWith("data: "));
+        if (data) {
+          heard.push(JSON.parse(data.slice("data: ".length)));
+        }
+      }
+      announce();
+    }
+  })()
+    .then(() => { ended = "the event stream ended"; }, (error: unknown) => { ended = `the event stream broke: ${String(error)}`; })
+    .finally(announce);
+
+  async function next(match: (event: any) => boolean, what: string): Promise<any> {
+    let guard: ReturnType<typeof setTimeout> | undefined;
+    const hung = new Promise<never>((_, reject) => {
+      guard = setTimeout(() => reject(new Error(`timed out waiting for ${what}: nothing after 5 minutes`)), 300_000);
+    });
+    try {
+      for (let seen = 0; ; ) {
+        const update = changed;
+        for (; seen < heard.length; seen += 1) {
+          if (match(heard[seen])) {
+            return heard[seen];
+          }
+        }
+        if (ended) {
+          throw new Error(`waiting for ${what}, ${ended}`);
+        }
+        await Promise.race([update, hung]);
+      }
+    } finally {
+      clearTimeout(guard);
+    }
+  }
+
+  await next((event) => event.type === "hello", "the event stream to open");
+  return {
+    next,
+    async close(): Promise<void> {
+      abort.abort();
+      await pump;
+    },
+  };
+}
+
+/**
  * Opens the real `/api/events` SSE stream, waits for it to be live, runs `drive`, then returns every payload of
  * `type` that arrived. Uses the server's actual public event API rather than a test-only hook.
  */

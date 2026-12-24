@@ -32,7 +32,7 @@ import { runTurn } from "../src/research/turn.js";
 import { AncillaServer, type HostHandle } from "../src/server.js";
 import type { BrainEvent, BrainRequest } from "../src/voice/brain.js";
 import { COMPUTER_TOOLS } from "../src/voice/computer-tools.js";
-import { FakeConnection, fakeFactory, get, rawRequest, send, start, waitFor, type FactoryProbe } from "./harness.js";
+import { FakeConnection, fakeFactory, followEvents, get, rawRequest, send, start, waitFor, type FactoryProbe } from "./harness.js";
 
 function startMockOrchestratorOpenAi(opts: {
   models: string[];
@@ -172,69 +172,11 @@ async function sendOnce(base: string, path: string, body?: unknown): Promise<{ s
   return { status: reply.status, json: reply.json };
 }
 
-/**
- * Follows `/api/events` and resolves when a run reaches a terminal status. The wait is for the event itself, with no
- * performance budget: a runner with a slow disk makes this slower, not wrong. The guard only turns a hang into a
- * failure that names the run.
- */
-async function followRuns(base: string) {
-  const abort = new AbortController();
-  const reader = (await fetch(`${base}/api/events`, { signal: abort.signal })).body!.getReader();
-  const terminal = new Set<string>();
-  const waiting = new Map<string, () => void>();
-  let ended: Error | null = null;
-  let subscribed!: () => void;
-  const hello = new Promise<void>((resolve) => {
-    subscribed = resolve;
-  });
-  const pump = (async () => {
-    const decoder = new TextDecoder();
-    let buffer = "";
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return;
-      const frames = (buffer + decoder.decode(value, { stream: true })).split("\n\n");
-      buffer = frames.pop() ?? "";
-      for (const frame of frames) {
-        const data = frame.split("\n").find((line) => line.startsWith("data: "));
-        if (!data) continue;
-        const event = JSON.parse(data.slice("data: ".length)) as { type: string; run?: OrchestratorRunView };
-        if (event.type === "hello") subscribed();
-        const status = event.type === "orchestrator-run" ? event.run?.status : undefined;
-        if (status === "completed" || status === "partial" || status === "failed") {
-          terminal.add(event.run!.runId);
-          waiting.get(event.run!.runId)?.();
-        }
-      }
-    }
-  })().catch((error: unknown) => {
-    ended = error instanceof Error ? error : new Error(String(error));
-  });
-  const streamEnded = (what: string) =>
-    pump.then(() => {
-      throw new Error(`${what}: the event stream ended first${ended ? ` (${ended.message})` : ""}`);
-    });
-  await Promise.race([hello, streamEnded("subscribing to run events")]);
-  return {
-    async settled(runId: string, what: string): Promise<void> {
-      let guard: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        new Promise<void>((resolve) => {
-          if (terminal.has(runId)) resolve();
-          waiting.set(runId, resolve);
-        }),
-        streamEnded(what),
-        new Promise<never>((_, reject) => {
-          guard = setTimeout(() => reject(new Error(`${what}: no terminal status after 5 minutes`)), 300_000);
-        }),
-      ]).finally(() => clearTimeout(guard));
-    },
-    async close(): Promise<void> {
-      abort.abort();
-      await pump;
-    },
-  };
-}
+/** The event that says a run has reached a terminal status. */
+const settledRun = (runId: string) => (event: { type: string; run?: OrchestratorRunView }) =>
+  event.type === "orchestrator-run" &&
+  event.run?.runId === runId &&
+  (event.run.status === "completed" || event.run.status === "partial" || event.run.status === "failed");
 
 describe("decideExecutorApproval security boundaries", () => {
   it("denies every tool in pure-inference mode", () => {
@@ -1302,6 +1244,8 @@ describe("Orchestrator visual media SSRF protection & Bearer auth", () => {
 
     // Mock visual + chat API host on a distinct loopback port
     const mediaAndChatSrv: HttpServer = createServer((req, res) => {
+      // One connection per request, as in startMockOrchestratorOpenAi.
+      res.shouldKeepAlive = false;
       const path = req.url ?? "/";
       if (req.method === "GET" && path === mediaPath) {
         seenDirectMediaAuth.push(req.headers.authorization);
@@ -1404,8 +1348,10 @@ describe("Orchestrator visual media SSRF protection & Bearer auth", () => {
       });
       return { status: res.status, json: (await res.json()) as any };
     };
+    let events: Awaited<ReturnType<typeof followEvents>> | null = null;
 
     try {
+      events = await followEvents(base, { authorization: `Bearer ${serverToken}` });
       const acctResp = await authedFetch("/api/providers/accounts", {
         name: "Mock Visual API",
         providerId: "api",
@@ -1442,12 +1388,8 @@ describe("Orchestrator visual media SSRF protection & Bearer auth", () => {
       assert.equal(startResp.status, 200);
       const runId = startResp.json.run.runId as string;
 
-      let finalRun: any = null;
-      await waitFor(async () => {
-        const poll = await authedFetch(`/api/orchestrator/runs/${runId}`, undefined, "GET");
-        finalRun = poll.json.run;
-        return finalRun?.status === "completed" || finalRun?.status === "failed";
-      }, "authed visual run completes", 12_000);
+      await events.next(settledRun(runId), "the authed visual run to finish");
+      const finalRun = (await authedFetch(`/api/orchestrator/runs/${runId}`, undefined, "GET")).json.run;
 
       assert.equal(finalRun.status, "completed", `run failed: ${finalRun.failure}`);
       assert.equal(seenServerMediaReqs.length, 1, "must hit own AncillaServer /api/mesh/media/* first");
@@ -1468,6 +1410,7 @@ describe("Orchestrator visual media SSRF protection & Bearer auth", () => {
         "local server Bearer token must NEVER leak to a distinct directOrigin",
       );
     } finally {
+      await events?.close();
       await srv.close();
       await new Promise<void>((r) => mediaAndChatSrv.close(() => r()));
       await rm(dataDir, { recursive: true, force: true });
@@ -2688,11 +2631,11 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
       });
       const listened = await srv.listen();
       const base = `http://${listened.host}:${listened.port}`;
-      return { server: srv, base, runs: await followRuns(base) };
+      return { server: srv, base, events: await followEvents(base) };
     };
 
     const runEpisode = async (
-      { base, runs }: Awaited<ReturnType<typeof bootServer>>,
+      { base, events }: Awaited<ReturnType<typeof bootServer>>,
       sessionId: string,
       accountId: string,
       initialPremises: Array<Record<string, unknown>>,
@@ -2723,7 +2666,7 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
       const runId = startRes.json.run.runId as string;
       onStarted?.(runId);
 
-      await runs.settled(runId, `episode ${runCounter}`);
+      await events.next(settledRun(runId), `episode ${runCounter} to finish`);
       return (await sendOnce(base, `/api/orchestrator/runs/${runId}`)).json.run as OrchestratorRunView;
     };
 
@@ -2845,7 +2788,7 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
       assert.equal(corrEp1.status, "completed");
 
       // Shut down Server #1 completely
-      await srv1.runs.close();
+      await srv1.events.close();
       await srv1.server.close();
       srv1 = null;
 
@@ -2898,7 +2841,7 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
         "Rebooted server must record hedge-skip-correlated from hydrated groupCorrelation",
       );
 
-      await srv2.runs.close();
+      await srv2.events.close();
       await srv2.server.close();
       srv2 = null;
 
@@ -2926,7 +2869,7 @@ describe("Local native logprobs certainty gating in Orchestrator Runner & Server
       );
     } finally {
       for (const srv of [srv1, srv2, srv3]) {
-        await srv?.runs.close();
+        await srv?.events.close();
         await srv?.server.close();
       }
       await apiHost.close();

@@ -12,7 +12,7 @@ import {
   type ProviderId,
 } from "@ancilla/daemon";
 import { DB_FILE, type LoginChild } from "../src/server.js";
-import { FakeConnection, get, send, start, waitFor } from "./harness.js";
+import { FakeConnection, followEvents, get, send, start, waitFor } from "./harness.js";
 
 function startMockOpenAiServer(
   responder: (body: Record<string, unknown>, callIndex: number) => Record<string, unknown>[],
@@ -329,9 +329,11 @@ describe("end-to-end built-in API agent host (ApiAgentHost)", () => {
 
     const connection = new FakeConnection();
     let srvRef: Awaited<ReturnType<typeof start>>["server"] | null = null;
+    let events: Awaited<ReturnType<typeof followEvents>> | null = null;
     try {
       const { base, server } = await start(connection, { dataDir });
       srvRef = server;
+      events = await followEvents(base);
 
       const acctRes = await send(base, "/api/providers/accounts", {
         providerId: "api",
@@ -367,39 +369,31 @@ describe("end-to-end built-in API agent host (ApiAgentHost)", () => {
       });
       assert.equal(turnRes.status, 200);
 
-      // Wait for approval request to appear in resume transcript pending approvals
-      let approval: { approvalId: string; currentRequirementId: unknown; availableChoices: { choiceId: string; decision: string }[] } | null = null;
-      await waitFor(async () => {
-        const transcript = await send(base, `/api/sessions/${encodeURIComponent(sessionId)}/resume`, {});
-        const pending = transcript.json?.pending?.approvals;
-        if (Array.isArray(pending) && pending.length > 0) {
-          approval = pending[0];
-          return true;
-        }
-        const completed = Array.isArray(transcript.json?.events)
-          ? (transcript.json.events as { method: string; params: Record<string, unknown> }[]).find((e) => e.method === "turn/completed")
-          : undefined;
-        if (completed) {
-          throw new Error(`Turn completed early without approval: ${JSON.stringify(completed.params)}`);
-        }
-        return false;
-      }, "approval/requested from ApiAgentHost");
+      const sessionEvent = (...methods: string[]) => (event: { type: string; sessionId?: string; method?: string }) =>
+        event.type === "msp" && event.sessionId === sessionId && methods.includes(event.method ?? "");
 
-      const approveChoice = approval!.availableChoices.find((c) => c.decision === "approved") ?? approval!.availableChoices[0]!;
+      // The host asks for approval, or the turn ends without asking; then the resume transcript holds the request.
+      const asked = await events.next(sessionEvent("approval/requested", "turn/completed"), "approval/requested from ApiAgentHost");
+      assert.equal(asked.method, "approval/requested", `Turn completed early without approval: ${JSON.stringify(asked.params)}`);
+      const waiting = await send(base, `/api/sessions/${encodeURIComponent(sessionId)}/resume`, {});
+      const approval = waiting.json.pending?.approvals?.[0] as { approvalId: string; currentRequirementId: unknown; availableChoices: { choiceId: string; decision: string }[] };
+      assert.ok(approval, "the resume transcript lists the pending approval");
+
+      const approveChoice = approval.availableChoices.find((c) => c.decision === "approved") ?? approval.availableChoices[0]!;
       const approved = await send(base, "/api/approvals/decide", {
         sessionId,
-        approvalId: approval!.approvalId,
-        requirementId: approval!.currentRequirementId,
+        approvalId: approval.approvalId,
+        requirementId: approval.currentRequirementId,
         choiceId: approveChoice.choiceId,
       });
       assert.equal(approved.status, 200);
 
-      // Wait for turn/completed
-      await waitFor(async () => {
-        const transcript = await send(base, `/api/sessions/${encodeURIComponent(sessionId)}/resume`, {});
-        return Array.isArray(transcript.json?.events) &&
-          (transcript.json.events as { method: string }[]).some((e) => e.method === "turn/completed");
-      }, "turn/completed after approval");
+      await events.next(sessionEvent("turn/completed"), "turn/completed after approval");
+      const finished = await send(base, `/api/sessions/${encodeURIComponent(sessionId)}/resume`, {});
+      assert.ok(
+        (finished.json.events as { method: string }[]).some((e) => e.method === "turn/completed"),
+        "the resume transcript records the completed turn",
+      );
 
       const written = await readFile(join(workDir, "hello.txt"), "utf8");
       assert.equal(written, "Created via API host\n");
@@ -426,6 +420,7 @@ describe("end-to-end built-in API agent host (ApiAgentHost)", () => {
         (t) => t.sessionId === sessionId && t.providerId === "api",
       ));
     } finally {
+      await events?.close();
       await srvRef?.close().catch(() => undefined);
       await mockLlm.close();
       await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
