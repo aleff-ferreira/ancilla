@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { TEAMS, runEngine, runLead, runPooled, runSingle } from "./arms.mjs";
 import { createBackend } from "./backend.mjs";
-import { auditTask, ledgerTask, puzzleTask } from "./tasks.mjs";
+import { arcTask, auditTask, ledgerTask, puzzleTask } from "./tasks.mjs";
 
 const { values: args } = parseArgs({
   options: {
@@ -22,6 +22,7 @@ const { values: args } = parseArgs({
     cache: { type: "string", default: ".emergence-cache" },
     out: { type: "string" },
     "trace-dir": { type: "string" },
+    "arc-dir": { type: "string" },
     strategy: { type: "string" },
     concurrency: { type: "string", default: "6" },
     "parallel-tasks": { type: "string", default: "3" },
@@ -34,6 +35,7 @@ const FAMILIES = {
   audit: (seed) => auditTask(seed, { services: 60, depends: true, capacity: true }),
   ledger: (seed) => ledgerTask(seed, { items: 70 }),
   puzzle: (seed) => puzzleTask(seed, { size: 4 }),
+  arc: (index) => arcTask(resolve(args["arc-dir"]), index),
 };
 const tasks = args.tasks.split(",").flatMap((family) => seeds.map((seed) => FAMILIES[family](seed)));
 const team = args["team-json"] ? JSON.parse(args["team-json"]) : TEAMS[args.team];
@@ -78,6 +80,10 @@ const workers = Array.from({ length: Number(args["parallel-tasks"]) }, async () 
           const graded = task.score(result.answer);
           rows.push({ task: task.id, family: task.family, arm: arm.name, ...graded, calls: result.calls, tokens: result.usage.totalTokens,
             outputTokens: result.usage.outputTokens, ms: Date.now() - started, status: result.status, waves: result.waves });
+          // Each member's own answer in that run, with the same tools: what the team is compared with.
+          for (const { agent, model, answer } of result.alone ?? []) {
+            rows.push({ task: task.id, family: task.family, arm: `${arm.name} ${agent} alone (${model})`, ...task.score(answer) });
+          }
         } catch (error) {
           rows.push({ task: task.id, family: task.family, arm: arm.name, score: 0, exact: 0, error: String(error.message ?? error).slice(0, 300) });
         }
@@ -91,13 +97,14 @@ await Promise.all(workers);
 
 const mean = (list) => (list.length ? list.reduce((a, b) => a + b, 0) / list.length : 0);
 const report = [];
+const armNames = [...new Set([...arms.map((arm) => arm.name), ...rows.map((r) => r.arm)])];
 for (const family of [...args.tasks.split(","), "all"]) {
-  for (const arm of arms) {
-    const own = rows.filter((r) => r.arm === arm.name && (family === "all" || r.family === family));
+  for (const name of armNames) {
+    const own = rows.filter((r) => r.arm === name && (family === "all" || r.family === family));
     if (own.length === 0) continue;
     report.push({
       family,
-      arm: arm.name,
+      arm: name,
       tasks: own.length,
       score: Number(mean(own.map((r) => r.score)).toFixed(3)),
       exact: `${own.filter((r) => r.exact).length}/${own.length}`,

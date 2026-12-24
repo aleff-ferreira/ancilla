@@ -1631,7 +1631,7 @@ describe("orchestrator React component rendering (SSR)", () => {
         }),
       }),
     );
-    assert.match(calmRowHtml, /Worktree/, "OrchestratorRunRow must render Worktree txnMode badge");
+    assert.match(calmRowHtml, />In copies</, "OrchestratorRunRow must say where the agents work");
     assert.match(calmRowHtml, /E_strict.*14\/14/, "OrchestratorRunRow must render E_strict Harbor pass badge with counts");
     assert.match(calmRowHtml, /\$0\.125\/\$1\.50/, "OrchestratorRunRow must render USD budget ledger badge");
     assert.match(calmRowHtml, /Resume/, "OrchestratorRunRow must render Resume button for interrupted runs");

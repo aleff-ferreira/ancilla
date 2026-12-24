@@ -38,7 +38,7 @@ trap 'rm -rf "${STAGE_DIR}"' EXIT
 echo "[deploy] Building Node workspaces and web UI..."
 (cd "${REPO_ROOT}" && npm run build --workspace @ancilla/daemon --workspace @ancilla/ui --workspace @ancilla/server && npm run build --workspace @ancilla/web)
 
-echo "[deploy] Bundling single-file server.cjs and asr-worker.cjs..."
+echo "[deploy] Bundling single-file server.cjs, asr-worker.cjs and compute-worker.cjs..."
 (cd "${REPO_ROOT}" && node apps/desktop/scripts/bundle-server.mjs)
 
 echo "[deploy] Staging release archive ${RELEASE_ID}..."
@@ -46,6 +46,7 @@ REL_DIR="${STAGE_DIR}/${RELEASE_ID}"
 mkdir -p "${REL_DIR}/scripts/cloud" "${REL_DIR}/packages/server/dist/src/cloud" "${REL_DIR}/packages/server/dist/src/connectors" "${REL_DIR}/systemd"
 cp "${REPO_ROOT}/apps/desktop/src-tauri/resources/server.cjs" "${REL_DIR}/server.cjs"
 cp "${REPO_ROOT}/apps/desktop/src-tauri/resources/asr-worker.cjs" "${REL_DIR}/asr-worker.cjs"
+cp "${REPO_ROOT}/apps/desktop/src-tauri/resources/compute-worker.cjs" "${REL_DIR}/compute-worker.cjs"
 cp -R "${REPO_ROOT}/apps/desktop/src-tauri/resources/frontend" "${REL_DIR}/frontend"
 cp "${REPO_ROOT}/scripts/cloud/backup-restore.mjs" "${REL_DIR}/scripts/cloud/"
 cp "${REPO_ROOT}/scripts/cloud/reap-expired-workers.mjs" "${REL_DIR}/scripts/cloud/"

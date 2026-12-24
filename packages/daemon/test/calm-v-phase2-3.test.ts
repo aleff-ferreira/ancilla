@@ -168,6 +168,7 @@ function makeFakeTxnManager(overrides: Partial<WorkspaceTxnManager> = {}): Works
     },
     async releaseWorktree(lease) {
       events.push(`releaseWorktree:${lease.slot}`);
+      return [];
     },
     async endRun(run) {
       events.push(`endRun:${run.runId}`);

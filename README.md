@@ -18,7 +18,7 @@ Venice, OpenAI, Anthropic, Google Gemini, Ollama, LM Studio, llama.cpp, vLLM) on
 [Deep Research](#deep-research) · [Crew monitoring](#crew-agent-monitoring) ·
 [Build from source](#build-from-source) · [Changelog](docs/CHANGELOG.md)
 
-> **New in 1.1.0:** In threads without a project, Orchestrator mode now has every model answer the whole request on its own, then settles each point where the answers differ, instead of passing them round a chain of checks. When the Lead is not a frontier model and a member is, that member writes the final answer. Agents also get the whole request and the conversation, contradictions stay open until something settles them, and the final check no longer drops the answer. `scripts/emergence-eval/` measures the team against its members, including your own local models. [Release notes](docs/CHANGELOG.md#110).
+> **New in 1.2.0:** In Orchestrator mode, every model now does the whole request on its own, and only what they did differently is settled, by running it where that is possible. In a project, each agent works in its own copy, and your files change once, with the one result. Without a project, any model can answer with a small program that runs in a sandbox. [Release notes](docs/CHANGELOG.md#120).
 
 > **Unofficial community project.** Ancilla is an independent open-source project and is not made, endorsed, or
 > supported by Meta, OpenAI, Anthropic, Google, GitHub, Microsoft, Moonshot AI, Alibaba, OpenRouter, or Venice, and is

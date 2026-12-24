@@ -12,6 +12,7 @@ import {
   parseClaimJudgment,
   poolBlackboardClaims,
   runOrchestratorEngine,
+  sameResult,
   type OrchestratorArtifact,
   type ExecutorRunResult,
   type OrchestratorCatalogEntry,
@@ -124,6 +125,7 @@ async function run(params: {
   certainty?: (agentKey: string) => ExecutorRunResult["certainty"];
   lead?: (prompt: string, call: number) => string;
   hasWorkspace?: boolean;
+  runProgram?: OrchestratorEngineDeps["runProgram"];
 }) {
   const { config, blueprint } = team(params.config);
   const executorPrompts: Array<{ agentKey: string; wave: number; prompt: string }> = [];
@@ -148,6 +150,7 @@ async function run(params: {
       onUpdate: () => {},
       onCheckpoint: async () => {},
       ...(params.judgeClaims ? { judgeClaims: params.judgeClaims } : {}),
+      ...(params.runProgram ? { runProgram: params.runProgram } : {}),
       callOrchestrator: async (req) => {
         if (req.kind === "synthesize") {
           synthesisPrompts.push(req.prompt);
@@ -240,12 +243,13 @@ describe("Orchestrator collective reasoning", () => {
       author,
       objective: "Requirement line that must be read. ".repeat(900),
       threadContext: "Earlier turn. ".repeat(500),
-      answers: ["A".repeat(40_000), "B".repeat(40_000), "C".repeat(40_000)],
+      answers: [{ text: "A".repeat(40_000) }, { text: "B".repeat(40_000), program: "P".repeat(40_000) }, { text: "C".repeat(40_000) }],
+      mayCompute: true,
     });
 
     // About 70% of the window at 3 characters per token.
     assert.ok(prompt.length <= 33_600, `prompt is ${prompt.length} chars`);
-    for (const part of ["Requirement line", "AAAA", "BBBB", "CCCC", "GIVE THE ANSWER"]) assert.ok(prompt.includes(part), part);
+    for (const part of ["Requirement line", "AAAA", "BBBB", "PPPP", "CCCC", "GIVE THE ANSWER"]) assert.ok(prompt.includes(part), part);
   });
 
   it("keeps a contradiction open until a verdict bears on it", () => {
@@ -450,8 +454,8 @@ describe("Orchestrator collective reasoning", () => {
     assert.equal(outcome.status, "partial");
   });
 
-  it("keeps Lead-planned waves for Team DAG, strict verification and workspace runs", async () => {
-    for (const params of [{ config: TEAM_DAG }, { config: { verificationPolicy: "strict" as const } }, { hasWorkspace: true }]) {
+  it("keeps Lead-planned waves for Team DAG and strict verification", async () => {
+    for (const params of [{ config: TEAM_DAG }, { config: { verificationPolicy: "strict" as const } }, { config: TEAM_DAG, hasWorkspace: true }]) {
       const { planCalls, outcome } = await run({
         prompt: "Audit the module.",
         ...params,
@@ -488,6 +492,22 @@ describe("Orchestrator collective reasoning", () => {
     const frontierLead = await run(params);
     assert.deepEqual(frontierLead.synthesisModels, ["claude-opus-5"]);
     assert.equal(frontierLead.outcome.view.finalAnswerAuthor, undefined);
+  });
+
+  it("counts a difference as open until the team has its one answer", async () => {
+    const params = {
+      prompt: "Is the session store safe under concurrent writes?",
+      reply: (agent: string) => finding(`The session store is ${agent === "exec_1" ? "not " : ""}thread-safe under concurrent writes.`),
+    };
+    const settled = (await run(params)).outcome.view;
+    assert.equal(settled.settledBy, "writer");
+    assert.deepEqual(settled.claimPool?.faultLines.map((f) => f.status), ["resolved"]);
+    assert.equal(settled.synthesisCoherence?.unresolvedFaultLinesCount, 0);
+    assert.equal(settled.convergence?.status, "converged");
+
+    const unsettled = (await run({ ...params, lead: () => "" })).outcome.view;
+    assert.equal(unsettled.settledBy, undefined);
+    assert.deepEqual(unsettled.claimPool?.faultLines.map((f) => f.status), ["open"]);
   });
 
   it("audits an answer its author was uncertain about, and tells the Lead", async () => {
@@ -531,5 +551,156 @@ describe("Orchestrator collective reasoning", () => {
     assert.equal(synthesisPrompts.length, 2, "one repair");
     assert.match(synthesisPrompts[1]!, /kept-answer/, "the repair sees the end of the draft");
     assert.match(outcome.synthesis ?? "", /kept-answer/, "a repair that drops the answer is not used");
+  });
+
+  describe("answers that are computed", () => {
+    /** Stands in for the sandbox: a program `returns <text>`, `doubts <text>` (a check of its own failed) or `fails <reason>`. */
+    const runProgram: OrchestratorEngineDeps["runProgram"] = async ({ code, input }) => {
+      assert.equal(input, "Sum the 200 rows.");
+      const [, kind, text] = /(returns|doubts|fails) (.*) \*\//.exec(code)!;
+      return kind === "fails" ? { ok: false, error: text! } : { ok: true, output: text!, notes: kind === "doubts" ? ["example 2 differs"] : [] };
+    };
+    const program = (does: string): string => `Working it out.\n\n\`\`\`compute\nfunction solve(INPUT) { /* ${does} */ }\n\`\`\``;
+    const params = { prompt: "Sum the 200 rows.", runProgram };
+
+    it("takes a result that separate programs agree on, without asking a model to write it again", async () => {
+      const { outcome, executorPrompts, synthesisPrompts } = await run({
+        ...params,
+        reply: (agent) => (agent === "exec_3" ? "About 4,000." : program(agent === "exec_1" ? "returns 4117" : "returns  4117")),
+      });
+      assert.equal(outcome.synthesis, "4117");
+      assert.equal(outcome.status, "completed");
+      assert.equal(synthesisPrompts.length, 0);
+      assert.equal(executorPrompts.length, 3);
+      assert.match(executorPrompts[0]!.prompt, /```compute and defines the JavaScript function `solve\(INPUT\)`/);
+      assert.ok(outcome.view.synergiesTriggered.includes("Same result from 2 agents"));
+      assert.deepEqual([outcome.view.settledBy, outcome.view.convergence?.status, outcome.view.convergence?.score], ["agreement", "converged", 100]);
+
+      const byHand = await run({ ...params, reply: (agent) => (agent === "exec_1" ? program("returns 4117") : agent === "exec_2" ? "4117" : "4090") });
+      assert.equal(byHand.outcome.synthesis, "4117", "worked out by hand counts too, and one dissenter does not undo it");
+      const table = "north 12\nsouth 7\neast 9";
+      const typed = await run({ ...params, reply: (agent) => (agent === "exec_3" ? "I am not sure." : table) });
+      assert.equal(typed.outcome.synthesis, table);
+      assert.equal(typed.synthesisPrompts.length, 0);
+
+      const stockPhrase = await run({ ...params, reply: () => "Sorry, I cannot help with that." });
+      assert.equal(stockPhrase.synthesisPrompts.length, 1);
+      const weakPair = await run({
+        ...params,
+        config: { executors: [TEAM[0]!, { ...TEAM[1]!, providerId: "gemini", modelId: "gemini-3-flash" }, { ...TEAM[2]!, modelId: "gemini-3-flash" }] },
+        reply: (agent) => program(agent === "exec_1" ? "returns 4117" : "returns 4090"),
+      });
+      assert.equal(weakPair.synthesisPrompts.length, 1, "two weak models do not outvote the strongest");
+    });
+
+    it("shows the writer what each program returned, and lets it adopt one result unchanged", async () => {
+      const { outcome, synthesisPrompt } = await run({
+        ...params,
+        reply: (agent) => program(agent === "exec_2" ? "returns 4117" : agent === "exec_1" ? "returns 4090" : "returns 4080"),
+        lead: () => "The third rule excludes refunds, and only Analyst 2 does that.\n\nUSE ANALYST 2",
+      });
+      assert.match(synthesisPrompt, /## Analyst 2\nThis analyst answered with a program\. Run on the request, it returned:\n4117\n\nThe program:/);
+      assert.equal(outcome.synthesis, "4117");
+    });
+
+    it("runs the writer's own program, corrects it once, and falls back to a computed answer", async () => {
+      const reply = (agent: string): string => (agent === "exec_1" ? "Roughly 4,000." : program(agent === "exec_2" ? "returns 4117" : "returns 4090"));
+      const corrected = await run({ ...params, reply, lead: (prompt) => program(prompt.includes("Running it on the request failed:\nrow 7") ? "returns 4120" : "fails row 7") });
+      assert.equal(corrected.outcome.synthesis, "4120");
+      assert.equal(corrected.synthesisPrompts.length, 2);
+
+      const broken = await run({ ...params, reply, lead: () => program("fails always") });
+      assert.match(broken.outcome.synthesis ?? "", /could not be reconciled[\s\S]*\n\n4117$/, "a computed result before one worked out by hand");
+      assert.equal(broken.outcome.status, "partial");
+    });
+
+    it("has an agent correct a program that fails, once", async () => {
+      const { executorPrompts, synthesisPrompt } = await run({
+        ...params,
+        reply: (agent, _verify, prompt) => {
+          if (agent === "exec_1") return program(prompt.includes("Running it on the request failed:\nno header") ? "returns 1" : "fails no header");
+          return agent === "exec_2" ? program("fails always") : program("returns 2");
+        },
+      });
+      assert.equal(executorPrompts.length, 5);
+      assert.match(synthesisPrompt, /it returned:\n1\n/);
+      assert.match(synthesisPrompt, /\[Run on the request, this program failed: always\]/);
+    });
+
+    it("counts results as the same only if all of them is", () => {
+      const same: Array<[string, string]> = [
+        ["1 2  3\n4 5 6\n", "1 2 3\n\n4 5 6"],
+        ['{"a": 1, "b": [2, 3]}', '```json\n{"b":[2,3],"a":1}\n```'],
+        ['[{"id":1},{"id":2}]', '[ {"id": 1}, {"id": 2} ]'],
+      ];
+      const different: Array<[string, string]> = [
+        ["1 2 3\n4 5 6", "1 2\n3 4\n5 6"],
+        ['[{"id":1,"total":100},{"id":2,"total":7}]', '[{"id":1,"total":999},{"id":2,"total":7}]'],
+        ['{"id":1}\n{"id":3}', '{"id":2}\n{"id":3}'],
+        ['Total: 100\n{"unit":"EUR"}', 'Total: 999\n{"unit":"EUR"}'],
+      ];
+      for (const [a, b] of same) assert.ok(sameResult(a, b), a);
+      for (const [a, b] of different) assert.ok(!sameResult(a, b), a);
+    });
+
+    it("trusts what an answer rests on before who gave it", async () => {
+      const checked = (does: string): string => program(does).replace("/*", "note('sum differs') /*");
+      const small = { ...TEAM[2]!, modelId: "gemini-3-flash" };
+      const { outcome, synthesisPrompts } = await run({
+        ...params,
+        config: { executors: [TEAM[0]!, TEAM[1]!, small] },
+        reply: (agent) => (agent === "exec_1" ? "By hand: 4090" : agent === "exec_2" ? "4117" : checked("returns 4117")),
+      });
+      assert.equal(outcome.synthesis, "4117", "a small model's checked program, confirmed by an equal of the strongest");
+      assert.equal(synthesisPrompts.length, 0);
+
+      const unwritten = await run({
+        ...params,
+        config: { executors: [TEAM[0]!, TEAM[1]!, small] },
+        reply: (agent) => (agent === "exec_3" ? checked("returns 4117") : `By hand: ${agent}`),
+        lead: () => "",
+      });
+      assert.match(unwritten.outcome.synthesis ?? "", /could not be reconciled[\s\S]*\n\n4117$/);
+    });
+
+    it("takes an author's answer in words over the output of its program that failed a check", async () => {
+      const { synthesisPrompt } = await run({
+        ...params,
+        reply: (agent, _verify, prompt) => {
+          if (agent !== "exec_1") return agent === "exec_2" ? "By hand: 4090" : "By hand: 4091";
+          return prompt.includes("failed checks") ? "On reflection, 4117: refunds do not count." : program("doubts 4100");
+        },
+      });
+      assert.match(synthesisPrompt, /## Analyst 1\nOn reflection, 4117/);
+      assert.doesNotMatch(synthesisPrompt, /4100/);
+    });
+
+    it("keeps a result whose own check failed as evidence, not as a vote", async () => {
+      const { outcome, executorPrompts, synthesisPrompt } = await run({
+        ...params,
+        reply: (agent, _verify, prompt) => {
+          if (agent !== "exec_1") return program("returns 4090");
+          return prompt.includes("It ran, but reported these failed checks:\n- example 2 differs\n\nIt returned:\n4117") ? program("fails worse") : program("doubts 4117");
+        },
+        lead: () => "USE ANALYST 1",
+      });
+      assert.equal(executorPrompts.length, 4, "its author had one chance to correct it");
+      assert.equal(outcome.synthesis, "4090", "two sound programs agree");
+
+      const doubted = await run({ ...params, reply: (agent) => program(agent === "exec_3" ? "returns 4090" : "doubts 4117"), lead: () => "USE ANALYST 1" });
+      assert.equal(doubted.outcome.synthesis, "4117");
+      assert.match(doubted.synthesisPrompt, /## Analyst 1\n[^\n]*it returned:\n4117\n\nChecks of its own that failed: example 2 differs\n/);
+      assert.doesNotMatch(synthesisPrompt, /./, "no writer was needed for the first");
+    });
+
+    it("leaves code that was asked for alone, and offers nothing without a sandbox", async () => {
+      const code = "Here it is:\n\n```js\nexport function solve(board) {\n  return board;\n}\n```";
+      const asked = await run({ ...params, reply: () => code, runProgram: () => assert.fail("must not run") });
+      assert.equal(asked.outcome.synthesis, code);
+
+      const without = await run({ prompt: params.prompt, reply: () => program("returns 1") });
+      assert.doesNotMatch(without.executorPrompts[0]!.prompt, /INPUT/);
+      assert.doesNotMatch(without.synthesisPrompt, /COMPUTING THE ANSWER/);
+    });
   });
 });
