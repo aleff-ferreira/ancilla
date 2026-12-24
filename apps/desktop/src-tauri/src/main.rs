@@ -1770,9 +1770,8 @@ fn main() {
             if win_handle.label() == "main" {
                 match win_event {
                     tauri::WindowEvent::CloseRequested { api, .. } => {
-                        let hides = resident.should_hide_main_to_tray(&quit);
-                        quit.close_asked(!hides);
-                        if hides {
+                        if resident.should_hide_main_to_tray(&quit) {
+                            quit.close_asked(false);
                             api.prevent_close();
                             let _ = win_handle.hide();
                             let seq = resident.bump_hidden_seq();
@@ -1801,6 +1800,8 @@ fn main() {
                                     }
                                 });
                             });
+                        } else {
+                            quit.close_asked(true);
                         }
                     }
                     tauri::WindowEvent::Destroyed => {
