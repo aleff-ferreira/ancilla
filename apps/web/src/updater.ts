@@ -1,6 +1,7 @@
 // Ancilla Desktop Auto-Updater Integration
 // Bridges UI with Tauri native update manager plugin and window close events
 import { getVersion as queryDesktopAppVersion } from "@tauri-apps/api/app";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow as resolveCurrentTauriWindow } from "@tauri-apps/api/window";
 import { relaunch as triggerAppRelaunch } from "@tauri-apps/plugin-process";
 import { check as fetchRemoteUpdate, type Update as TauriReleaseRecord } from "@tauri-apps/plugin-updater";
@@ -67,6 +68,8 @@ export function desktopUpdater(): AppUpdater | undefined {
         },
         { timeout: UPDATE_DOWNLOAD_TIMEOUT_MS },
       );
+      // It is installed by the close that quits, so the shell must not tear this page down while the window is hidden.
+      await invoke("keep_window_for_update").catch(() => undefined);
     },
     // Apply downloaded release and optionally restart
     async install({ restart = false }: { restart?: boolean } = {}) {
@@ -84,7 +87,13 @@ export function desktopUpdater(): AppUpdater | undefined {
       // server to close by then: a second request waits for the first one's work, since a window that went at once
       // would end the app in the middle of an install, and a failing callback must not keep the window.
       let leaving: Promise<void> | null = null;
-      const unlistenPromise = windowRef.onCloseRequested(async () => {
+      const unlistenPromise = windowRef.onCloseRequested(async (event) => {
+        // Tauri gives the page every close request, also one the shell answers by hiding the window in the tray, and
+        // destroys the window unless the page declines. That would end the app, so ask the shell which close this is.
+        if (await invoke<boolean>("close_hides_window").catch(() => false)) {
+          event.preventDefault();
+          return;
+        }
         leaving ??= closeCallback()
           .catch(() => {})
           .finally(() => { leaving = null; });

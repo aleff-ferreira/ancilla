@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- **Closing the window leaves Ancilla in the tray instead of quitting it (`apps/web/src/{updater.ts,main.tsx}`, `apps/desktop/src-tauri/`).** On the AppImage, with a tray to bring the window back, the close button quit the app and installed a downloaded update on the way: the page closed the window that the app had just hidden. A close that hides the window now does only that. A downloaded update is installed by a close that quits, such as *Quit Ancilla* in the tray, and the hidden window is not unloaded to save memory while one is waiting. Closing the companion HUD also installed the update, while Ancilla kept running; it now only hides the HUD, which no longer downloads updates of its own. macOS shares this code and was not tried.
 - **Opening Ancilla again while it closes works without a session bus (`apps/desktop/src-tauri/src/main.rs`).** On Linux, a copy opened while the window was closing could find the old copy's server still live, stay on "Ancilla is already open" and never try again. It happened mostly with the AppImage, whose window goes only after its page has had its say. The server now begins its close when the window is asked to close, not once it has gone, so the new copy waits for it.
 
 ## 1.2.0
