@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   buildBlackboardArtifact,
+  buildClaimJudgePrompt,
   buildConvergencePrompt,
   buildExecutorTaskPrompt,
   compileTeamBlueprint,
@@ -589,6 +590,17 @@ describe("Orchestrator collective reasoning", () => {
       "The session store is not thread-safe under concurrent writes.",
     ] as const;
     assert.equal(pool(...negated, {}).faultLines.length, 1, "a lax judge cannot lose a plain negation");
+  });
+
+  it("tells the Lead what changed between the findings that it compares", () => {
+    const claims = [{ claimId: "A1:C1", statement: "Every call fails." }, { claimId: "A3:C1", statement: "No call fails." }];
+    const audits = [artifact("A1", 0, finding("Every call fails.")), artifact("A3", 1, finding("No call fails."), { wave: 3 })];
+    const fix = artifact("A2", 2, finding("Fixed it."), { wave: 2, changed: ["src/store.ts"] });
+
+    const prompt = buildClaimJudgePrompt("Fix the store.", claims, [audits[0]!, fix, audits[1]!]);
+    assert.match(prompt, /A1: round 1\nA2: round 2, changed src\/store\.ts\nA3: round 3\n/);
+    assert.match(prompt, /A fault said to be repaired, and a later finding that it is still there, are one\./);
+    assert.doesNotMatch(buildClaimJudgePrompt("Compare the stores.", claims, audits), /round|repaired/, "nothing changed, nothing to tell");
   });
 
   it("reads only usable claim judgments", () => {

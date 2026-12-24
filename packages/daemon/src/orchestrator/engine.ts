@@ -2889,7 +2889,7 @@ export async function runOrchestratorEngine(
     try {
       const res = await deps.judgeClaims({
         kind: "judge-claims",
-        prompt: buildClaimJudgePrompt(input.prompt, claims),
+        prompt: buildClaimJudgePrompt(input.prompt, claims, view.blackboard),
         orchestrator: blueprint.orchestrator,
         jsonSchema: ORCHESTRATOR_CLAIM_JUDGMENT_JSON_SCHEMA as unknown as Record<string, unknown>,
         expectJsonSchema: true,
