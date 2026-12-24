@@ -1,5 +1,6 @@
 import { addUsage, ZERO_USAGE } from "../research/types.js";
 import { classifyProviderIsolationProfile } from "../providers/types.js";
+import { pathsOfCopy } from "./copyPaths.js";
 import {
   CrossInhibitoryStoppingGuard,
   LyapunovProgressGuard,
@@ -5732,12 +5733,13 @@ export async function runOrchestratorEngine(
             // Fresh Verifier Invariant: never pass a warmLeaseKey on verify dispatches!
             const effectiveWarmKey = isVerifyDispatch ? null : warmLeaseKey;
             const effectiveTimeoutMs = dispatchTimeoutMs(rec, ex);
-            const executeTurn = (
+            const paths = wtLease && txnRun ? pathsOfCopy([deps.repoRoot ?? txnRun.repoRoot, txnRun.repoRoot], wtLease.worktreePath) : null;
+            const executeTurn = async (
               turnPrompt: string,
               targetExecutor: CompiledExecutorSpec = ex,
               placement?: { leaseId: string; hostId: string; gpuIds: number[] },
-            ) =>
-              deps.runExecutor({
+            ): Promise<ExecutorRunResult> => {
+              const result = await deps.runExecutor({
                 runId: input.runId,
                 wave: waveNum,
                 dispatchId: rec.dispatchId,
@@ -5746,8 +5748,8 @@ export async function runOrchestratorEngine(
                 workspaceAccess: tm.getWorkspaceAccess(),
                 getWorkspaceAccess: () => tm.getWorkspaceAccess(),
                 taskTitle: rec.taskTitle,
-                prompt: turnPrompt,
-                rawInstructions: rec.instructions,
+                prompt: paths ? paths.into(turnPrompt) : turnPrompt,
+                rawInstructions: paths ? paths.into(rec.instructions) : rec.instructions,
                 ...(inputMedia.length > 0 ? { inputMedia } : {}),
                 startEpoch,
                 premiseIds,
@@ -5779,6 +5781,14 @@ export async function runOrchestratorEngine(
                   emitStreamUpdate();
                 },
               });
+              if (!paths) return result;
+              return {
+                ...result,
+                text: paths.outOf(result.text),
+                ...(result.partialText !== undefined ? { partialText: paths.outOf(result.partialText) } : {}),
+                ...(result.toolTrace ? { toolTrace: result.toolTrace.map((line) => paths.outOf(line)) } : {}),
+              };
+            };
 
             let effectiveExecutor: CompiledExecutorSpec = ex;
             let activePlacement: { leaseId: string; hostId: string; gpuIds: number[] } | undefined;

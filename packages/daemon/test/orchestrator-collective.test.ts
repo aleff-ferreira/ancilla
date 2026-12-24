@@ -10,6 +10,7 @@ import {
   makeModelRefKey,
   normalizeOrchestratorConfig,
   parseClaimJudgment,
+  pathsOfCopy,
   poolBlackboardClaims,
   runOrchestratorEngine,
   sameResult,
@@ -287,6 +288,21 @@ describe("Orchestrator collective reasoning", () => {
     const sawBoth = [reads(3, { A4: ["A1", "A2"] })];
     assert.equal(status([safe, unsafe, arbiter], sawBoth), "open", "an unchecked arbiter");
     assert.equal(status([safe, unsafe, arbiter, verdict("V4", 0, "A4")], sawBoth), "resolved");
+  });
+
+  it("speaks of the project in terms of an agent's copy, and back", () => {
+    const { into, outOf } = pathsOfCopy(["/home/me/shop"], "/tmp/anc/d1");
+    assert.equal(into("Fix /home/me/shop/src/a.ts in /home/me/shop."), "Fix /tmp/anc/d1/src/a.ts in /tmp/anc/d1.");
+    assert.equal(into("See file:///home/me/shop/a.ts"), "See file:///tmp/anc/d1/a.ts");
+    for (const other of ["/home/me/shop-old/a.ts", "/home/me/shop.bak/a.ts", "/mnt/home/me/shop/a.ts", "/home/me/shopping"]) {
+      assert.equal(into(`Leave ${other} alone.`), `Leave ${other} alone.`);
+    }
+    assert.equal(outOf("Fixed /tmp/anc/d1/src/a.ts:12"), "Fixed /home/me/shop/src/a.ts:12");
+
+    const windows = pathsOfCopy(["C:\\Users\\me\\shop"], "D:\\tmp\\d1");
+    assert.equal(windows.into("Fix c:\\users\\me\\shop\\a.ts and C:/Users/me/shop/b.ts"), "Fix D:\\tmp\\d1\\a.ts and D:/tmp/d1/b.ts");
+    const report = JSON.stringify({ verdict: "verified", evidenceSource: "D:\\tmp\\d1\\src\\a.ts" });
+    assert.deepEqual(JSON.parse(windows.outOf(report)), { verdict: "verified", evidenceSource: "C:\\Users\\me\\shop\\src\\a.ts" });
   });
 
   it("does not take before and after a change for a contradiction", () => {

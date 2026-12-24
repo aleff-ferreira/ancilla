@@ -343,6 +343,36 @@ describe("Orchestrator runs in a project", () => {
     assert.ok(view.blackboard.some((a) => a.content.includes("Changes to existing tests were not applied to the project: test/add.test.mjs")));
   });
 
+  it("keeps agents in their copies when the request or the Lead names the project by its path", async () => {
+    // Does what it is told, where it is told to, and says where it did it.
+    const obedient: Agent = (_root, req) => {
+      const named = /Fix add in (\S+?)\/src\/add\.mjs/.exec(req.prompt)?.[1];
+      if (!named) return "Looked around.";
+      writeFileSync(join(named, "src/add.mjs"), FIXED);
+      return `Fixed ${named}/src/add.mjs`;
+    };
+    const agents = { small: obedient, strong: obedient, third: obedient };
+    for (const planned of [false, true]) {
+      const repo = project();
+      const order = `Fix add in ${repo}/src/add.mjs`;
+      const { view, answer } = await run({
+        repo,
+        agents,
+        ...(planned
+          ? {
+              plans: [[{ agentKey: "strong", mode: "workspace-write", instructions: order }]],
+              config: { executionRegime: "coordinated-team", verificationPolicy: "off", maxWaves: 1 },
+            }
+          : { prompt: order }),
+      });
+      assert.equal(read(repo, "src/add.mjs"), FIXED);
+      assert.equal(view.blackboard.some((a) => a.hostEscapeDetected), false, "nobody has left a copy");
+      const reports = view.blackboard.filter((a) => a.content.startsWith("Fixed "));
+      assert.ok(reports.length > 0 && reports.every((a) => a.content.startsWith(`Fixed ${repo}/src/add.mjs`)), "and their reports name the project");
+      if (!planned) assert.ok(answer.includes(`Fixed ${repo}/src/add.mjs`), answer);
+    }
+  });
+
   it("lets a check that was planned behind a change see the change", async () => {
     const planned = (): Array<Partial<PlannedDispatch>[]> => [
       [
