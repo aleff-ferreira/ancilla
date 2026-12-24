@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- **A touched file no longer reads as an agent escaping its worktree (`packages/server/src/orchestrator/{workspaceTxn,envSensor}.ts`).** In Orchestrator runs that edit a Git project, the integrity check's own `git status` could rewrite the repository index and then report the index as changed, which blocked the agent's edit and ended the run as partial. Both workspace checks now leave the index alone. ([#6](https://github.com/aleff-ferreira/ancilla/pull/6))
 - **Encrypted backups no longer fail on large databases (`packages/server/src/cloud/backup.ts`).** Backup stopped with "Cannot create a string longer than 0x1fffffe8 characters" once the databases passed about 300 MB, because the whole archive was built as one string. Backup, verify and restore now work 1 MiB at a time, and Cloud Storage uploads and downloads stream from and to disk. New archives use the `ancilla.cloud.backup.v2` format and are about 44% smaller. Existing archives still verify and restore; releases up to 1.1.0 cannot read the new ones.
 
 ## 1.1.0

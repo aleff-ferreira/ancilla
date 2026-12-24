@@ -64,7 +64,8 @@ async function computeGitHeadDigest(repoRoot: string, signal?: AbortSignal): Pro
 }
 
 async function computeDirtyStatusDigest(repoRoot: string, signal?: AbortSignal): Promise<string | null> {
-  const status = await runGitQuery(repoRoot, ["status", "--porcelain=v1"], signal);
+  // Runs while executors work: it must not rewrite the index the host-integrity check hashes.
+  const status = await runGitQuery(repoRoot, ["--no-optional-locks", "status", "--porcelain=v1"], signal);
   if (status === null) return null;
   return status.length === 0 ? "clean" : `dirty:${sha256Short(status)}`;
 }

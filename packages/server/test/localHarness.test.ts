@@ -395,7 +395,8 @@ describe("Local harness context budgeting, observation masking, splitting, and l
 });
 
 describe("ApiAgentHost end-to-end local-model harness and guaranteed compaction", () => {
-  it("resolves context limits for every model, refreshes on setModel, records per-call usage, and runs mid-turn compaction with summary", async () => {
+  // The timeout is a hang guard, far above any run: nothing this test checks has a deadline.
+  it("resolves context limits for every model, refreshes on setModel, records per-call usage, and runs mid-turn compaction with summary", { timeout: 300_000 }, async () => {
     const workDir = await mkdtemp(join(tmpdir(), "ancilla-harness-work-"));
     const dbPath = join(workDir, "journal.db");
     const store = new AncillaStore(dbPath);
@@ -513,8 +514,13 @@ describe("ApiAgentHost end-to-end local-model harness and guaranteed compaction"
         fetchImpl,
       });
       await host.start("test");
+      let completeTurn!: () => void;
+      const turnCompleted = new Promise<void>((resolve) => {
+        completeTurn = resolve;
+      });
       host.connection.onNotification((n) => {
         notifications.push({ method: n.method, params: (n.params ?? {}) as Record<string, unknown> });
+        if (n.method === "turn/completed") completeTurn();
       });
 
       const started = (await host.connection.command("session/start", {
@@ -532,10 +538,9 @@ describe("ApiAgentHost end-to-end local-model harness and guaranteed compaction"
         reasoningEffort: "max",
       });
 
-      await waitFor(
-        () => notifications.some((n) => n.method === "turn/completed"),
-        "mid-turn auto-compaction turn completion",
-      );
+      // The turn itself is awaited, with no time budget: every journal append is a SQLite commit, and on a runner with
+      // a slow disk this turn's commits alone take longer than a polling deadline allows.
+      await turnCompleted;
 
       const done = notifications.find((n) => n.method === "turn/completed");
       assert.equal(done?.params["error"], undefined);

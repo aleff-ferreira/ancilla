@@ -33,6 +33,23 @@ function makeCtx(overrides: Partial<MachineCallerContext> = {}): MachineCallerCo
   };
 }
 
+/**
+ * Evaluates one command and measures the CPU time this thread spent on it. The linear-time checks guard against
+ * super-linear scanning, so they bound the scanner's own work: wall time on a shared runner also counts the waits for a
+ * core, which is how a scan that takes 10 ms warm once read as 107 ms. A loose wall bound still catches one that blocks.
+ */
+async function evaluateTimed(gate: MachineSafetyGate, command: string) {
+  // `threadCpuUsage` arrived during Node 22; the process-wide figure also counts helper threads.
+  const threadCpu = (process as { threadCpuUsage?: () => NodeJS.CpuUsage }).threadCpuUsage;
+  const cpu = () => threadCpu?.call(process) ?? process.cpuUsage();
+  const before = cpu();
+  const started = performance.now();
+  const verdict = await gate.evaluate({ tool: "terminal_exec", action: "terminal_exec", tier: "os", args: { command } });
+  const after = cpu();
+  const cpuMs = (after.user - before.user + after.system - before.system) / 1000;
+  return { verdict, cpuMs, wallMs: performance.now() - started };
+}
+
 describe("F11: redact.ts — MachineSecretRedaction", () => {
   it("redacts explicit runtime secrets longest-first, PEM blocks, tokens, JWTs, headers, proxy URLs, and generic keys while preserving benign markers", () => {
     const shortSecret = "sec_123456";
@@ -1246,16 +1263,10 @@ describe("F11: MachineControlService Safety Integration & Policy Adapters", () =
     ];
 
     for (const tc of scalingInputs) {
-      const startNs = process.hrtime.bigint();
-      const res = await gate.evaluate({
-        tool: "terminal_exec",
-        action: "terminal_exec",
-        tier: "os",
-        args: { command: tc.command },
-      });
-      const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+      const { verdict: res, cpuMs, wallMs } = await evaluateTimed(gate, tc.command);
       assert.equal(res.verdict, tc.expectedVerdict, `Unexpected verdict for ${tc.name}: ${JSON.stringify(res)}`);
-      assert.ok(elapsedMs < 100, `Expected linear-time evaluation (<100ms) for ${tc.name}, took ${elapsedMs.toFixed(2)}ms`);
+      assert.ok(cpuMs < 100, `Expected linear-time evaluation (<100ms CPU) for ${tc.name}, took ${cpuMs.toFixed(2)}ms`);
+      assert.ok(wallMs < 5_000, `${tc.name} took ${wallMs.toFixed(0)}ms to return`);
     }
   });
 
@@ -1446,16 +1457,10 @@ describe("F11: MachineControlService Safety Integration & Policy Adapters", () =
     ];
 
     for (const tc of newScalingInputs) {
-      const startNs = process.hrtime.bigint();
-      const res = await gate.evaluate({
-        tool: "terminal_exec",
-        action: "terminal_exec",
-        tier: "os",
-        args: { command: tc.command },
-      });
-      const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+      const { verdict: res, cpuMs, wallMs } = await evaluateTimed(gate, tc.command);
       assert.equal(res.verdict, tc.expectedVerdict, `Unexpected verdict for ${tc.name}: ${JSON.stringify(res)}`);
-      assert.ok(elapsedMs < 250, `Expected linear-time evaluation (<250ms under parallel load) for ${tc.name}, took ${elapsedMs.toFixed(2)}ms`);
+      assert.ok(cpuMs < 250, `Expected linear-time evaluation (<250ms CPU) for ${tc.name}, took ${cpuMs.toFixed(2)}ms`);
+      assert.ok(wallMs < 5_000, `${tc.name} took ${wallMs.toFixed(0)}ms to return`);
     }
   });
 
@@ -1678,16 +1683,10 @@ describe("F11: MachineControlService Safety Integration & Policy Adapters", () =
     ];
 
     for (const tc of r6ScalingInputs) {
-      const startNs = process.hrtime.bigint();
-      const res = await gate.evaluate({
-        tool: "terminal_exec",
-        action: "terminal_exec",
-        tier: "os",
-        args: { command: tc.command },
-      });
-      const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+      const { verdict: res, cpuMs, wallMs } = await evaluateTimed(gate, tc.command);
       assert.equal(res.verdict, tc.expectedVerdict, `Unexpected verdict for ${tc.name}: ${JSON.stringify(res)}`);
-      assert.ok(elapsedMs < 100, `Expected O(N) evaluation (<100ms under parallel load) for ${tc.name}, took ${elapsedMs.toFixed(2)}ms`);
+      assert.ok(cpuMs < 100, `Expected O(N) evaluation (<100ms CPU) for ${tc.name}, took ${cpuMs.toFixed(2)}ms`);
+      assert.ok(wallMs < 5_000, `${tc.name} took ${wallMs.toFixed(0)}ms to return`);
     }
   });
 
@@ -1894,16 +1893,10 @@ describe("F11: MachineControlService Safety Integration & Policy Adapters", () =
     ];
 
     for (const tc of r7ScalingInputs) {
-      const startNs = process.hrtime.bigint();
-      const res = await gate.evaluate({
-        tool: "terminal_exec",
-        action: "terminal_exec",
-        tier: "os",
-        args: { command: tc.command },
-      });
-      const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+      const { verdict: res, cpuMs, wallMs } = await evaluateTimed(gate, tc.command);
       assert.equal(res.verdict, tc.expectedVerdict, `Unexpected verdict for ${tc.name}: ${JSON.stringify(res)}`);
-      assert.ok(elapsedMs < 100, `Expected O(N) evaluation (<100ms under parallel load) for ${tc.name}, took ${elapsedMs.toFixed(2)}ms`);
+      assert.ok(cpuMs < 100, `Expected O(N) evaluation (<100ms CPU) for ${tc.name}, took ${cpuMs.toFixed(2)}ms`);
+      assert.ok(wallMs < 5_000, `${tc.name} took ${wallMs.toFixed(0)}ms to return`);
     }
   });
 
@@ -2127,16 +2120,10 @@ describe("F11: MachineControlService Safety Integration & Policy Adapters", () =
     ];
 
     for (const tc of r8ScalingInputs) {
-      const startNs = process.hrtime.bigint();
-      const res = await gate.evaluate({
-        tool: "terminal_exec",
-        action: "terminal_exec",
-        tier: "os",
-        args: { command: tc.command },
-      });
-      const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+      const { verdict: res, cpuMs, wallMs } = await evaluateTimed(gate, tc.command);
       assert.equal(res.verdict, tc.expectedVerdict, `Unexpected verdict for ${tc.name}: ${JSON.stringify(res)}`);
-      assert.ok(elapsedMs < 100, `Expected O(N) evaluation (<100ms under parallel load) for ${tc.name}, took ${elapsedMs.toFixed(2)}ms`);
+      assert.ok(cpuMs < 100, `Expected O(N) evaluation (<100ms CPU) for ${tc.name}, took ${cpuMs.toFixed(2)}ms`);
+      assert.ok(wallMs < 5_000, `${tc.name} took ${wallMs.toFixed(0)}ms to return`);
     }
   });
 

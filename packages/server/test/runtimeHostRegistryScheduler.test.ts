@@ -852,7 +852,7 @@ describe("M1: HostRuntimeRegistry, Split-Server Reuse/Eviction/Adoption, VRAM At
     }
   });
 
-  it("enforces Gate 2 regressions: cmdline/probe kill-safety, x-forwarded-for rejection, orphan --fit on division, stale local lease reaping, strictContextLength/parallelSlots reuse, no duplicate boot spawn, and fleet residency telemetry", async () => {
+  it("enforces Gate 2 regressions: cmdline/probe kill-safety, x-forwarded-for rejection, orphan --fit on division, stale local lease reaping, strictContextLength/parallelSlots reuse, no duplicate boot spawn, and fleet residency telemetry", async (t) => {
     const dir = await makeTempDir("ancilla-gate2-reg-");
     const regPath = join(dir, "shared", "runtime-registry.json");
 
@@ -1038,6 +1038,10 @@ describe("M1: HostRuntimeRegistry, Split-Server Reuse/Eviction/Adoption, VRAM At
         },
       });
 
+      // Steps 3 to 5 turn on lease age (maxLeaseAgeMs is 120), in this manager and in the shared registry, so `Date` is
+      // the test's to move: on the real clock a slow runner reaps the lease before the telemetry that counts it.
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+
       try {
         // Trigger adoption by loading glm-4? No, first reuse qwen4-uncensored or status, wait: adoption happens in ensureModelReady under lock.
         // Force adoption via ensureModelReady("qwen4-uncensored", { acquireLease: true }) -> adopts 49152/2 = 24576!
@@ -1078,8 +1082,8 @@ describe("M1: HostRuntimeRegistry, Split-Server Reuse/Eviction/Adoption, VRAM At
         );
         assert.equal(forwardedUnload?.status, 403, "proxied request with x-forwarded-for must be rejected");
 
-        // 5. Do NOT release adoptedHandle -> wait > maxLeaseAgeMs (120ms) and verify leaked local lease is pruned in placement check without 30s interval!
-        await new Promise((r) => setTimeout(r, 180));
+        // 5. Do NOT release adoptedHandle -> pass maxLeaseAgeMs (120ms) and verify leaked local lease is pruned in placement check without 30s interval!
+        t.mock.timers.tick(121);
 
         // Load glm-4: stale local lease on qwen4-uncensored must be reaped immediately (without waiting 30s),
         // computeAppQueries must run even when siblingEntries.length === 0, and glm-4 spawns!
@@ -1087,6 +1091,7 @@ describe("M1: HostRuntimeRegistry, Split-Server Reuse/Eviction/Adoption, VRAM At
         const hGlm = await mgr.ensureModelReady("glm-4", { waitTimeoutMs: 1_500 });
         assert.equal(hGlm.resolvedModelId, "glm-4");
         assert.ok(computeAppQueries > beforeQueries, "queryComputeAppVramAttribution must run when owned instances exist even with 0 siblings");
+        t.mock.timers.reset();
 
         // 6. Strict contextLength & parallelSlots mismatch checks on exact instanceKey:
         const hFit = await mgr.ensureModelReady("qwen4-uncensored", { waitTimeoutMs: 2_000 });
