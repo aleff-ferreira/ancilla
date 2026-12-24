@@ -80,8 +80,15 @@ export function desktopUpdater(): AppUpdater | undefined {
     // Handle window close event subscription
     onClose(closeCallback) {
       const windowRef = resolveCurrentTauriWindow();
+      // The window goes once this handler has returned. When the close ends the app, the desktop shell has told its
+      // server to close by then: a second request waits for the first one's work, since a window that went at once
+      // would end the app in the middle of an install, and a failing callback must not keep the window.
+      let leaving: Promise<void> | null = null;
       const unlistenPromise = windowRef.onCloseRequested(async () => {
-        await closeCallback();
+        leaving ??= closeCallback()
+          .catch(() => {})
+          .finally(() => { leaving = null; });
+        await leaving;
       });
       return () => {
         unlistenPromise.then(

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Opening Ancilla again while it closes works without a session bus (`apps/desktop/src-tauri/src/main.rs`).** On Linux, a copy opened while the window was closing could find the old copy's server still live, stay on "Ancilla is already open" and never try again. It happened mostly with the AppImage, whose window goes only after its page has had its say. The server now begins its close when the window is asked to close, not once it has gone, so the new copy waits for it.
+
 ## 1.2.0
 
 This release includes everything under 1.1.0, which was not published on its own.

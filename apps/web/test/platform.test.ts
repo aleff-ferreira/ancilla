@@ -91,6 +91,35 @@ describe("Linux desktop integration", () => {
     assert.ok(desktopUpdater());
   });
 
+  it("holds the window for a second close request until the first one's work is over, and lets it go if that fails", async () => {
+    const calls: string[] = [];
+    let onCloseRequested: (event: { event: string; id: number; payload: null }) => Promise<void> = async () => assert.fail("no listener");
+    globals["window"] = {
+      __ANCILLA_LINUX_INSTALL__: "appimage",
+      __TAURI_INTERNALS__: {
+        metadata: { currentWindow: { label: "main" } },
+        transformCallback: (callback: typeof onCloseRequested) => { onCloseRequested = callback; return 1; },
+        invoke: async (command: string) => { calls.push(command); return 1; },
+      },
+    };
+    let asked = 0;
+    let fail: () => void = () => assert.fail("the close callback was not called");
+    desktopUpdater()!.onClose(() => {
+      asked += 1;
+      return new Promise<void>((_resolve, reject) => { fail = () => reject(new Error("the install failed")); });
+    });
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    await settle();
+    const event = { event: "tauri://close-requested", id: 1, payload: null };
+    const closes = [onCloseRequested(event), onCloseRequested(event)];
+    await settle();
+    assert.ok(!calls.includes("plugin:window|destroy"), "the window went before the work was over");
+    fail();
+    await Promise.all(closes);
+    assert.equal(asked, 1);
+    assert.ok(calls.includes("plugin:window|destroy"), calls.join(", "));
+  });
+
   it("keeps Linux integration out of browsers and other desktop platforms", () => {
     globals["window"] = {};
     assert.equal(appPlatform().linuxDesktop, undefined);
