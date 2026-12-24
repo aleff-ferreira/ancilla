@@ -7,7 +7,10 @@ import { useApp } from "./context.js";
 /** Whether this machine is running a model right now: one loading, one answering, one with a queue, or a run placed on its GPUs. */
 export function localInferenceBusy(state: Pick<AppState, "localRuntime" | "threads">): boolean {
   const runtime = state.localRuntime;
-  if (runtime && ((runtime.queueDepth ?? 0) > 0 || runtime.instances.some((i) => i.status === "starting" || i.activeRequests > 0))) return true;
+  if (runtime) {
+    const answering = runtime.answering ?? runtime.instances.some((i) => i.activeRequests > 0);
+    if (answering || (runtime.queueDepth ?? 0) > 0 || runtime.instances.some((i) => i.status === "starting")) return true;
+  }
   for (const thread of Object.values(state.threads)) {
     for (const run of thread.orchestratorRuns ?? []) {
       if (!orchestratorLive(run)) continue;

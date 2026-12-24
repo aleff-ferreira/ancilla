@@ -5,6 +5,7 @@ export {
   useRenderCapabilities,
   useReducedMotionPreference,
   hasSoftwareWebGL,
+  setPageZoom,
   type RenderCapabilities,
   type RenderTier,
   type SharedWebGPUContext,

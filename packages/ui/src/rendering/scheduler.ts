@@ -60,10 +60,17 @@ interface RegisteredSurface {
   onFrame: (dt: number, now: number, budget: RenderBudget) => void;
 }
 
+/** The pace that is expected, and how late and how punctual a frame is at that pace. */
+const FRAME_MS = 1000 / 60;
 const SLOW_FRAME_THRESHOLD_MS = 18;
 const SLOW_STREAK_LIMIT = 10;
 const FAST_FRAME_THRESHOLD_MS = 17.2;
 const FAST_STREAK_RECOVERY = 60;
+/** A display's own pace is read from this many frames. Below 45 a second it looks no different from a machine that is slow. */
+const PACE_FRAMES = 120;
+const SLOWEST_DISPLAY_MS = 1000 / 45;
+/** How long nothing must be drawn before a level of quality is given back untested. */
+const REST_RECOVERY_MS = 30_000;
 const MULTI_CANVAS_DPR_CLAMP_THRESHOLD = 12;
 const MULTI_CANVAS_LOW_QUALITY_THRESHOLD = 24;
 const MAX_VRAM_BUDGET_BYTES = 32 * 1024 * 1024;
@@ -83,6 +90,8 @@ class RenderScheduler {
   private frameMsEma = 16.6;
   private slowStreak = 0;
   private fastStreak = 0;
+  private readonly recentMs: number[] = [];
+  private restTimer: ReturnType<typeof setTimeout> | null = null;
   private qualityLevel = 0; // 0: high (scale 2), 1: medium (scale 1.35), 2: low (scale 1.0)
   private totalFrames = 0;
   private droppedFrames = 0;
@@ -322,7 +331,8 @@ class RenderScheduler {
   }
 
   private syncLoop(): void {
-    if (typeof window === "undefined" || typeof requestAnimationFrame !== "function") return;
+    // A tick that is under way sees to this when it ends.
+    if (this.ticking || typeof window === "undefined" || typeof requestAnimationFrame !== "function") return;
     this.reducedMotion = getRenderCapabilities().reducedMotion;
     const reason = this.pausedReason();
     if (reason !== null) {
@@ -332,29 +342,58 @@ class RenderScheduler {
         }
         this.rafId = null;
       }
-      this.lastTickMs = 0;
+      this.rest();
       return;
     }
-    if (this.rafId === null && !this.ticking) {
-      this.lastTickMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (this.rafId === null) {
+      this.stopResting();
+      // The wait for the first frame says nothing about the pace, and lateness does not add up across a rest.
+      this.lastTickMs = 0;
+      this.slowStreak = 0;
       this.rafId = requestAnimationFrame(this.tick);
     }
+  }
+
+  /** Nothing is drawn now, so no frame can show that the machine keeps up again: it is taken on trust, a level at a time. */
+  private rest(): void {
+    if (this.qualityLevel === 0 || this.restTimer !== null) return;
+    this.restTimer = setTimeout(() => {
+      this.restTimer = null;
+      this.qualityLevel -= 1;
+      this.tellQuality();
+      this.rest();
+    }, REST_RECOVERY_MS);
+    (this.restTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  private stopResting(): void {
+    if (this.restTimer !== null) clearTimeout(this.restTimer);
+    this.restTimer = null;
+  }
+
+  /** How much more time than a sixtieth of a second this display itself takes for a frame: its quickest frames tell. */
+  private displayStretch(frameMs: number): number {
+    this.recentMs.push(frameMs);
+    if (this.recentMs.length > PACE_FRAMES) this.recentMs.shift();
+    const own = [...this.recentMs].sort((a, b) => a - b)[Math.floor(this.recentMs.length / 10)] as number;
+    return own > FRAME_MS && own <= SLOWEST_DISPLAY_MS ? own / FRAME_MS : 1;
   }
 
   private readonly tick = (now: number) => {
     this.rafId = null;
     if (this.pausedReason() !== null) {
-      this.lastTickMs = 0;
+      this.rest();
       return;
     }
 
-    const rawDt = this.lastTickMs > 0 ? now - this.lastTickMs : 16.6;
+    const rawDt = this.lastTickMs > 0 ? now - this.lastTickMs : 0;
     this.lastTickMs = now;
     const clampedDt = Math.max(0.5, Math.min(50, rawDt));
 
     if (rawDt > 0 && rawDt < 120) {
       this.frameMsEma = this.frameMsEma * 0.85 + rawDt * 0.15;
-      if (rawDt > SLOW_FRAME_THRESHOLD_MS) {
+      const stretch = this.displayStretch(rawDt);
+      if (rawDt > SLOW_FRAME_THRESHOLD_MS * stretch) {
         this.droppedFrames += 1;
         this.slowStreak += 1;
         this.fastStreak = 0;
@@ -364,7 +403,7 @@ class RenderScheduler {
         }
       } else {
         this.slowStreak = 0;
-        if (rawDt < FAST_FRAME_THRESHOLD_MS && this.qualityLevel > 0) {
+        if (rawDt < FAST_FRAME_THRESHOLD_MS * stretch && this.qualityLevel > 0) {
           this.fastStreak += 1;
           if (this.fastStreak >= FAST_STREAK_RECOVERY) {
             this.qualityLevel -= 1;
@@ -426,7 +465,7 @@ class RenderScheduler {
     if (this.pausedReason() === null) {
       this.rafId = requestAnimationFrame(this.tick);
     } else {
-      this.lastTickMs = 0;
+      this.rest();
     }
   };
 
@@ -470,6 +509,7 @@ class RenderScheduler {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    this.stopResting();
     this.observer?.disconnect();
     this.observer = null;
     this.surfaces.clear();

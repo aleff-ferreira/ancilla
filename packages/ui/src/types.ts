@@ -2337,6 +2337,7 @@ export interface ServerProvidersChangedEvent {
 export interface ServerLocalRuntimeChangedEvent {
   readonly type: "local-runtime-changed";
   readonly status?: unknown;
+  /** False when no model came or went: one began to answer, or is done. */
   readonly fleetInvalidated?: boolean;
 }
 

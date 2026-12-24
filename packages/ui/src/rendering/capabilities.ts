@@ -90,6 +90,7 @@ let sharedWebGPUContext: SharedWebGPUContext | null = null;
 let sharedWebGPUPromise: Promise<SharedWebGPUContext | null> | null = null;
 let listenersBound = false;
 let cachedSnapshot: RenderCapabilities | null = null;
+let pageZoom = 1;
 
 const subscribers = new Set<() => void>();
 
@@ -405,7 +406,8 @@ function computeCapabilities(): RenderCapabilities {
   bindEnvironmentListeners();
 
   const effects = getEffectsPreference();
-  const dpr = Math.min(2, Math.max(1, Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1));
+  const screenDpr = Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+  const dpr = Math.min(2, Math.max(1, screenDpr * pageZoom));
   const reducedMotion = effects === "calm" || readMediaMatch(REDUCED_MOTION_QUERY);
   const forcedColors = readMediaMatch(FORCED_COLORS_QUERY);
   const hasWebGL2 = probeWebGL2() && (!(webgl2Software || webgl2ReadBack) || effects === "full");
@@ -468,6 +470,16 @@ export function hasSoftwareWebGL(): boolean {
 export function reportWebGLReadBack(): void {
   if (webgl2ReadBack) return;
   webgl2ReadBack = true;
+  notifySubscribers();
+}
+
+/**
+ * How far the page zooms itself. Canvases are laid out in the page's pixels and shown in the screen's, so they need that many
+ * more of their own, and no event tells of it. The desktop app zooms its window instead and leaves this at 1.
+ */
+export function setPageZoom(zoom: number): void {
+  if (zoom === pageZoom) return;
+  pageZoom = zoom;
   notifySubscribers();
 }
 

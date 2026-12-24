@@ -669,6 +669,7 @@ if (this.disposed || currentRev !== this.bootRev) return;
       void this.loadPlanUsage();
       void this.loadAccounts();
       void this.loadProviders();
+      void this.loadLocalRuntimeStatus();
       void this.readDesktop();
     } catch (err) {
       if (this.disposed || currentRev !== this.bootRev) return;
@@ -1985,6 +1986,7 @@ if (rev === this.yoloSettingsRev) {
           this.resyncAfterLost();
           void this.loadAssistantGlance();
           void this.loadMachineStatus();
+          void this.loadLocalRuntimeStatus();
           // Whatever the Sentinel found while the stream was down is news now.
           void this.readDesktop();
         }
@@ -2329,6 +2331,12 @@ if (rev === this.yoloSettingsRev) {
           (event.status as LocalRuntimeStatusView).hardware !== null
             ? (event.status as LocalRuntimeStatusView)
             : null;
+        // A status asked for earlier and still on its way is older than this one.
+        if (inlineStatus) this.localRuntimeRev += 1;
+        if (inlineStatus && event.fleetInvalidated === false) {
+          this.update((st) => ({ ...st, localRuntime: inlineStatus }));
+          break;
+        }
         this.update((st) => {
           const modelsStatus = { ...st.modelsStatus };
           let statusChanged = false;

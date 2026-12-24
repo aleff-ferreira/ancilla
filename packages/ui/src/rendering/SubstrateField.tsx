@@ -144,9 +144,11 @@ export function SubstrateField({ column = 0 }: SubstrateFieldProps) {
 
     const feel = (event: Excitation) => {
       const box = surface.getBoundingClientRect();
-      const x = event.x - box.left;
-      const y = event.y - box.top;
-      if (box.width < LATTICE_PITCH * 4 || x < -60 || y < -60 || x > box.width + 60 || y > box.height + 60) return;
+      // The page may be zoomed; the lattice is laid out in the surface's own pixels.
+      const zoom = box.width / surface.offsetWidth || 1;
+      const x = (event.x - box.left) / zoom;
+      const y = (event.y - box.top) / zoom;
+      if (surface.offsetWidth < LATTICE_PITCH * 4 || x < -60 || y < -60 || x > surface.offsetWidth + 60 || y > surface.offsetHeight + 60) return;
       wave ??= prepare();
       wave.excite(x + surface.scrollLeft, y + surface.scrollTop, event.energy, event.tone);
       task.setActive(true);
