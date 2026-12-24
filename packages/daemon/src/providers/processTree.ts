@@ -79,10 +79,37 @@ function signalTarget(child: KillableChildProcess, signal: NodeJS.Signals, detac
   }
 }
 
+/** Whether anything is left in the process group that `pgid` led. */
+function groupHasMembers(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A group can outlive its leader: what the leader started may ignore SIGTERM, or need longer to end. */
+async function endGroupStragglers(pgid: number, killAt: number): Promise<void> {
+  while (groupHasMembers(pgid)) {
+    if (Date.now() >= killAt) {
+      try {
+        process.kill(-pgid, "SIGKILL");
+      } catch {
+        /* the last one ended meanwhile */
+      }
+      return;
+    }
+    // Not unref'd: with the leader gone nothing else may be holding the event loop, and the kill is still owed.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
 /**
  * Cleanly terminates a spawned child process and any descendants without using PowerShell or native addons.
  * On Windows, invokes `taskkill.exe /PID <pid> /T /F`; on POSIX, signals the process group when detached
- * and escalates from SIGTERM to SIGKILL after `graceMs`.
+ * and escalates from SIGTERM to SIGKILL after `graceMs`, for what is left of the group even if the child itself
+ * has ended by then. A child that had already ended when this is called is left alone, with whatever it started.
  */
 export async function killProcessTree(
   child: KillableChildProcess | null | undefined,
@@ -118,10 +145,13 @@ export async function killProcessTree(
   }
 
   signalTarget(child, "SIGTERM", detached);
+  const killAt = Date.now() + graceMs;
   const exitedGracefully = await waitForChildExit(child, graceMs);
   if (!exitedGracefully) {
     signalTarget(child, "SIGKILL", detached);
     await waitForChildExit(child, Math.min(500, graceMs));
+  } else if (detached && typeof child.pid === "number" && child.pid > 0) {
+    await endGroupStragglers(child.pid, killAt);
   }
 }
 

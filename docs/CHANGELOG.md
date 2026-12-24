@@ -60,6 +60,7 @@ This release includes everything under 1.1.0, which was not published on its own
 - **The Orchestrator Studio fits its window at every zoom level (`packages/ui/src/components/orchestrator/OrchestratorStudioModal.tsx`).** At 160% it ran off both sides and hid its footer.
 - **The scrim behind a window fades out, and the remaining notices close the gap when one leaves (`packages/ui/src/components/ui/{overlays,Toasts}.tsx`).**
 - **Forced colors show what is chosen, pressed and focused (`apps/web/src/theme.css`).** Switches, buttons and the selected thread had no visible state.
+- **The API agent's shell tool says how a command really ended (`packages/server/src/providers/apiAgentHost.ts`, `packages/daemon/src/providers/processTree.ts`).** A command that was killed, as in a crash, read as `exit 0`. A server that a command started with `&` held the call for as long as it ran, past the time limit and through a cancel. Now the call answers when the command has ended, and the server goes on running. At the time limit, or when you cancel, everything that the running command started is stopped, also what ignores the first request.
 
 ### Changed
 
