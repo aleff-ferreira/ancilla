@@ -18,6 +18,8 @@ use tauri::Emitter;
 mod activity;
 #[cfg(target_os = "linux")]
 mod linux_desktop;
+#[cfg(target_os = "linux")]
+mod single_instance;
 
 /// The local server and the write end of its stdin. The pipe is kept for the child's whole life: the server
 /// closes itself when the pipe ends (`STDIN_WATCHDOG_FLAG`), which happens when the quit drops it here and, with
@@ -1647,6 +1649,14 @@ fn is_external_link(url: &Url) -> bool {
 }
 
 fn main() {
+    let context = tauri::generate_context!();
+
+    // A second launch ends here once the running copy has taken it (single_instance.rs).
+    #[cfg(target_os = "linux")]
+    if linux_desktop::session_bus_likely() && single_instance::hand_over(&context.config().identifier) {
+        return;
+    }
+
     let mut app_builder = tauri::Builder::default();
 
     #[cfg(not(target_os = "linux"))]
@@ -1829,7 +1839,7 @@ fn main() {
                 }
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("Ancilla failed to start")
         .run(|app_ref, app_event| match app_event {
             tauri::RunEvent::ExitRequested { code, api, .. } => {
@@ -1877,6 +1887,8 @@ fn main() {
                     AtExit::Nothing => {}
                 }
 
+                // The plugins' Exit handlers have run, so the single-instance name is given up: a launch that reaches
+                // this copy after the read below finds that out and starts by itself (single_instance.rs).
                 if let Some(mut relaunch_proc) = exit_quit_controller.take_relaunch() {
                     if let Err(relaunch_err) = relaunch_proc.spawn() {
                         eprintln!("Ancilla could not reopen: {relaunch_err}");
