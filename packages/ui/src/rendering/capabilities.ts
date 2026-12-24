@@ -81,6 +81,7 @@ const FORCED_COLORS_QUERY = "(forced-colors: active)";
 
 let webgl2Probed: boolean | null = null;
 let webgl2Software = false;
+let webgl2ReadBack = false;
 let webgpuSupported: boolean | null = null;
 let webgpuCompositingVerified: boolean | null = null;
 let webgpuProbeStarted = false;
@@ -407,7 +408,7 @@ function computeCapabilities(): RenderCapabilities {
   const dpr = Math.min(2, Math.max(1, Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1));
   const reducedMotion = effects === "calm" || readMediaMatch(REDUCED_MOTION_QUERY);
   const forcedColors = readMediaMatch(FORCED_COLORS_QUERY);
-  const hasWebGL2 = probeWebGL2() && (!webgl2Software || effects === "full");
+  const hasWebGL2 = probeWebGL2() && (!(webgl2Software || webgl2ReadBack) || effects === "full");
   // WebGL2 draws everything here through one context. A WebGPU device would cost memory and start-up time next to it for
   // the same picture, so one is asked for only where WebGL2 is missing altogether.
   if (webgl2Probed === false) scheduleWebGPUProbe();
@@ -457,6 +458,17 @@ export function getRenderCapabilities(): RenderCapabilities {
 /** True when this machine's WebGL is emulated on the CPU, so the 2D versions are drawn unless the user asks for all of it. */
 export function hasSoftwareWebGL(): boolean {
   return webgl2Software;
+}
+
+/**
+ * For what no API tells: a GPU draws here, but the browser puts its pages together on the CPU, so every picture has to come
+ * back before it can be shown. Whoever measures that says so once. From then on this machine counts as one without WebGL2,
+ * and the 2D versions are drawn unless the user asks for all of it.
+ */
+export function reportWebGLReadBack(): void {
+  if (webgl2ReadBack) return;
+  webgl2ReadBack = true;
+  notifySubscribers();
 }
 
 /** Reactive subscription to hardware render tier, clamped DPR, reduced motion, and forced colors. */

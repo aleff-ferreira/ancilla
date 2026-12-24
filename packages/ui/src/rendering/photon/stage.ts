@@ -1,4 +1,4 @@
-import { getRenderCapabilities } from "../capabilities.js";
+import { getRenderCapabilities, reportWebGLReadBack } from "../capabilities.js";
 import { renderScheduler } from "../scheduler.js";
 import { FULLSCREEN_VS, GLSL_COMMON, GLSL_HEAD } from "./glsl.js";
 
@@ -175,7 +175,31 @@ export interface ResolveOptions {
   readonly lattice?: { readonly pitch: number; readonly radius: number; readonly rest: number; readonly lit: number; readonly color: readonly [number, number, number] } | null;
 }
 
+/** How many copies are judged together, and what the middle one of them may take. */
+export const COPIES_JUDGED = 24;
+export const READ_BACK_MS = 3;
+
+/**
+ * Copying a picture to a 2D canvas is a note to the GPU and takes no time (0.1 ms at most, on a card that is busy with other
+ * work too), except where the browser composites on the CPU. There the copy waits for the pixels to come back: 7 to 10 ms for
+ * each surface, however small, on the thread everything else runs on. The middle of a run of copies tells the two apart, so
+ * a few late frames prove nothing.
+ */
+export class CopyJudge {
+  private readonly run: number[] = [];
+
+  /** Takes one copy's time; true when the run it completes came back through the CPU. */
+  slow(ms: number): boolean {
+    this.run.push(ms);
+    if (this.run.length < COPIES_JUDGED) return false;
+    const middle = this.run.sort((a, b) => a - b)[COPIES_JUDGED >> 1] as number;
+    this.run.length = 0;
+    return middle >= READ_BACK_MS;
+  }
+}
+
 export class PhotonStage {
+  private readonly copies = new CopyJudge();
   private canvas: HTMLCanvasElement | null = null;
   private context: WebGL2RenderingContext | null = null;
   private vao: WebGLVertexArrayObject | null = null;
@@ -345,7 +369,9 @@ export class PhotonStage {
     target.save();
     if (typeof target.setTransform === "function") target.setTransform(1, 0, 0, 1, 0, 0);
     target.clearRect(0, 0, bw, bh);
+    const asked = performance.now();
     target.drawImage(canvas, 0, canvas.height - bh, bw, bh, 0, 0, bw, bh);
+    if (this.copies.slow(performance.now() - asked)) reportWebGLReadBack();
     target.restore();
     renderScheduler.recordGpuMetrics(1, this.bytes);
     this.armRelease();

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The interface stays quick where the browser cannot show the graphics card's work directly (`packages/ui/src/rendering/{capabilities,photon/stage}.ts`).** Some setups, such as a page put together on the processor while the card draws, copy every picture back first. Each companion or Orchestrator field then held up the whole interface for 7 to 10 ms per frame. Ancilla now notices within a second and draws its plain versions there. Full effects still draw everything.
+
 ## 1.2.0
 
 This release includes everything under 1.1.0, which was not published on its own.
