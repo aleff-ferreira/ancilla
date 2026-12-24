@@ -291,6 +291,19 @@ if $bus; then
   expect_one_app 'after the copy that never answered'
   quit_app
   echo 'a launch was not lost with a copy that ended before it answered'
+
+  # Two launches at once with nothing running, as a double click is, or two launches during a close: the second reaches
+  # the first while that one is still starting. A window made for it then would be a second one, or end the app.
+  launch "${cmd[@]}"
+  sleep 0.05
+  launch "${cmd[@]}"
+  wait_healthy || fail 'neither of two launches at once came up'
+  expect_one_app 'after two launches at once'
+  sleep 3
+  windows="$(xdotool search --onlyvisible --name 'Ancilla$' 2>/dev/null | wc -l || true)"
+  [ "$windows" = 1 ] || fail "two launches at once left $windows windows"
+  quit_app
+  echo 'two launches at once left one window'
 fi
 
 # A server started by hand over the app's data folder, and the app launched over it: the app's own server is

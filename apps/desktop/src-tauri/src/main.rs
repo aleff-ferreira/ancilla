@@ -263,6 +263,8 @@ impl Quit {
 
 #[derive(Default)]
 struct ResidentState {
+    /// Set once setup has made the first window. A launch forwarded before then has nothing to bring forward.
+    window_made: AtomicBool,
     tray_ready: AtomicBool,
     voice_call_active: AtomicBool,
     linux_camera_consent: AtomicBool,
@@ -401,6 +403,11 @@ fn single_instance_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             quit.remember_launch(command);
         }
         if quit.phase() != QuitPhase::Idle {
+            return;
+        }
+        // A window made from here before setup has made the first one takes its label: setup then fails and the app
+        // ends, or two windows open.
+        if !app.try_state::<ResidentState>().is_some_and(|resident| resident.window_made.load(Ordering::SeqCst)) {
             return;
         }
         if argv.iter().any(|arg| arg == "--hud") {
@@ -1736,6 +1743,7 @@ fn main() {
 
             let splash_address = splash_page_url().parse()?;
             let primary_window = build_main_window(app.handle(), splash_address)?;
+            app.state::<ResidentState>().window_made.store(true, Ordering::SeqCst);
 
             let async_app_handle = app.handle().clone();
             std::thread::spawn(move || {
