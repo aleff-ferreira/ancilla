@@ -98,6 +98,23 @@ class RenderScheduler {
   private ticking = false;
   private stopEffects: (() => void) | null = null;
 
+  private readonly qualityListeners = new Set<(quality: QualityTier) => void>();
+  private toldQuality: QualityTier = "high";
+
+  /** Calls back when what this machine can keep up with changes, so that what the stylesheet draws can follow. */
+  subscribeQuality(listener: (quality: QualityTier) => void): () => void {
+    this.qualityListeners.add(listener);
+    listener(this.toldQuality);
+    return () => this.qualityListeners.delete(listener);
+  }
+
+  private tellQuality(): void {
+    const quality = QUALITY_BY_LEVEL[this.qualityLevel] ?? "low";
+    if (quality === this.toldQuality) return;
+    this.toldQuality = quality;
+    for (const listener of this.qualityListeners) listener(quality);
+  }
+
   private readonly handleFocus = () => {
     this.unfocused = false;
   };
@@ -357,6 +374,7 @@ class RenderScheduler {
           this.fastStreak = 0;
         }
       }
+      this.tellQuality();
     }
 
     if ((this.yielding || this.unfocused) && getEffectsPreference() !== "full" && now - this.lastDrawnMs < YIELD_INTERVAL_MS) {

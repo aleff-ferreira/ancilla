@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { localInferenceBusy } from "../src/app/LightGovernor.js";
+import { localInferenceBusy, sheetQuality } from "../src/app/LightGovernor.js";
 import { COMPANIONS } from "../src/components/assistant/companion/companions/catalog.js";
 import { COMPANION_RIG, loadRelief } from "../src/components/assistant/companion/companions/rig.js";
 import { BLINK_MS, CompanionBody, CompanionMind, lidAt, stillPose } from "../src/components/assistant/companion/presence.js";
@@ -278,6 +278,22 @@ describe("Companion presence", () => {
       assert.match((await loadRelief(companion.id)) ?? "", /^data:image\/webp;base64,/);
     }
     assert.equal(await loadRelief("nobody"), null);
+  });
+});
+
+describe("What the stylesheet may spend", () => {
+  it("is little while a local model works, whatever the frame rate, unless everything was asked for", () => {
+    assert.equal(sheetQuality("auto", true, "high"), "low");
+    assert.equal(sheetQuality("auto", false, "medium"), "medium");
+    assert.equal(sheetQuality("auto", false, "low"), "low");
+    assert.equal(sheetQuality("full", true, "low"), "high");
+  });
+
+  it("is told only when the pace changes, and at once to whoever starts listening", () => {
+    const heard: string[] = [];
+    const stop = renderScheduler.subscribeQuality((q) => heard.push(q));
+    assert.deepEqual(heard, ["high"]);
+    stop();
   });
 });
 

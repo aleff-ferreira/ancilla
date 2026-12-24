@@ -343,7 +343,7 @@ export function OrchestratorStudioModal() {
       title="Orchestrator Ensemble Studio"
       hideTitle
       bare
-      className="orchestrator-studio top-[12px] flex max-h-[calc(100dvh-24px)] w-[min(1120px,calc(100dvw-24px))] flex-col overflow-hidden sm:top-[max(12px,4dvh)]"
+      className="orchestrator-studio top-[12px] flex max-h-[calc(100dvh/var(--zoom,1)-24px)] w-[min(1120px,calc(100dvw/var(--zoom,1)-24px))] flex-col overflow-hidden sm:top-[max(12px,calc(4dvh/var(--zoom,1)))] sm:max-h-[calc(100dvh/var(--zoom,1)-max(24px,8dvh/var(--zoom,1)))]"
     >
       <OrchestratorStudioContent />
     </Modal>

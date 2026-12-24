@@ -8,6 +8,7 @@ import { CostMeter } from "./CostPanel.js";
 import { Popover, Slider, Switch } from "radix-ui";
 import { shallowEqual, useApp, useController } from "../../app/context.js";
 import { useSampled } from "../../app/sampled.js";
+import { departWith } from "../../app/travel.js";
 import { loadDraft, saveDraft } from "../../model/controller.js";
 import { basename, formatDuration, formatSpeed, formatTokens } from "../../model/format.js";
 import { MODEL_COPY, activeModel, anyWorkRunning, applyModelChoice, choiceDetail, choiceValue, effortLabel, effortNote, effortView, isLocalOrPrivateEndpointUrl, modelButtonLabel, modelCompletions, modelIdError, modelMenu, modelReadinessPills, modelsKey, modelsStanding, providerBadgeName, restartAction, scopeProviderLabel, selectedValue, sessionProviderDisplayName, tryTypedModel, type ModelChoice, type ModelCompletion, type ModelMenu, type ModelsScope, type ModelsState } from "../../model/models.js";
@@ -479,7 +480,9 @@ export function Composer(props: ComposerProps) {
     const outgoingAttachments = stagedFiles;
 
     if (!verifyFreshSubmission(outgoingText, outgoingAttachments)) return;
-    const slab = textAreaRef.current?.closest(".composer-surface")?.getBoundingClientRect();
+    const surface = textAreaRef.current?.closest(".composer-surface") ?? null;
+    const slab = surface?.getBoundingClientRect();
+    departWith(surface);
     if (slab) exciteSubstrate({ x: slab.right - 28, y: slab.bottom - 28, tone: isOrchestratorTurn ? "cyber" : "brand", energy: 1 });
 
     try {

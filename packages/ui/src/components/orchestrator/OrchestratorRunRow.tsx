@@ -592,18 +592,17 @@ function WaveSection({
               onClick={() => onSelectDispatch(d.dispatchId)}
               data-dispatch-status={d.status}
               data-aborted-stale={d.abortedStale ? "true" : undefined}
-              className={cn(
-                "orchestrator-node group flex flex-col gap-2 rounded-xl border p-3 text-left shadow-plate",
-                isSelected
-                  ? "border-cyber bg-raised shadow-[var(--shadow-soft)]"
-                  : d.abortedStale
-                    ? "border-warn-line/75 bg-raised/85"
-                    : d.status === "running" && runLive
-                      ? "border-cyber/55 bg-raised/90"
-                      : d.status === "failed" || d.status === "timed_out"
-                        ? "border-danger/40 bg-danger-soft/35"
-                        : "border-line/75 bg-raised/70 hover:border-line-strong hover:bg-raised",
-              )}
+              data-tone={
+                d.abortedStale
+                  ? "warn"
+                  : d.status === "running" && runLive
+                    ? "cyber"
+                    : d.status === "failed" || d.status === "timed_out"
+                      ? "danger"
+                      : undefined
+              }
+              aria-current={isSelected || undefined}
+              className="orchestrator-node plate plate-press group flex flex-col gap-2 rounded-xl p-3 text-left"
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-1 items-center gap-2">

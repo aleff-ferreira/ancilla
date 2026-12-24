@@ -165,6 +165,8 @@ function ZoomSync(): null {
     const docElement = document.documentElement;
     const styleRef = docElement.style as CSSStyleDeclaration & { zoom?: unknown };
     const isDesktopTauri = "__TAURI_INTERNALS__" in window;
+    // Viewport units ignore CSS zoom, so what is measured against the window divides by this.
+    docElement.style.setProperty("--zoom", !isDesktopTauri && "zoom" in styleRef ? String(zoomLevel) : "1");
 
     if (isDesktopTauri) {
       if ("zoom" in styleRef) {

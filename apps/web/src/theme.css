@@ -936,6 +936,11 @@
     -webkit-backdrop-filter: none;
     background-color: var(--bg-raised);
   }
+  /* Light that only says "this is alive", beside things that already say it, is the first to go. */
+  :root[data-quality="low"] :is(.run-card[data-live="true"]::after, .orchestrator-card[data-live="true"]::before, .composer-surface[data-running="true"]::after) {
+    animation-play-state: paused;
+    opacity: 0;
+  }
   /*
    * A window is a slab, not a pane: solid, a shade below the plates that lie on it, with the light along its edge. What is
    * behind it is already dimmed by the scrim, so it has nothing to blur and costs nothing to move.
@@ -1601,11 +1606,13 @@
     transform-origin: center;
     animation: ancilla-edge-sheen 12.1s var(--ease-in-out) infinite;
   }
-  .orchestrator-node {
-    transition: border-color 180ms var(--ease-out), box-shadow 180ms var(--ease-out), background-color 180ms var(--ease-out);
-  }
-  .orchestrator-node[data-dispatch-status="running"] {
-    box-shadow: var(--plate), 0 12px 24px -16px color-mix(in oklab, var(--cyber) 60%, transparent);
+  /* A dispatch, as a plate: its tone is its state. The one whose work is open below is held up, in the light of the panel. */
+  .orchestrator-node[aria-current="true"] {
+    --ea: color-mix(in oklab, var(--cyber) 88%, white);
+    --eb: color-mix(in oklab, var(--cyber) 74%, transparent);
+    --ec: color-mix(in oklab, var(--cyber) 52%, transparent);
+    --ed: color-mix(in oklab, var(--cyber) 70%, transparent);
+    box-shadow: var(--plate-shadow), 0 18px 30px -22px color-mix(in oklab, var(--cyber) 55%, transparent);
   }
   .orchestrator-studio {
     box-shadow: var(--shadow-float), 0 60px 120px -50px color-mix(in oklab, var(--cyber) 20%, oklch(0.03 0.01 185 / 0.7));
@@ -6478,6 +6485,18 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  /* Whatever the list below forgets still ends: nothing here goes round twice. */
+  *,
+  *::before,
+  *::after {
+    animation-iteration-count: 1 !important;
+  }
+  /* A pulse that no longer travels rests in the middle of its guide, so what is at work still looks lit. */
+  .monitor-progress-live::before,
+  .monitor-share-live::before {
+    animation: none;
+    transform: translateX(58%);
+  }
   .spin-ring,
   .attention-pulse,
   .telemetry-dot,
@@ -6641,6 +6660,63 @@
 
 /* Forced colours: cells are outlined shapes in the text colour, told apart by shape alone. */
 @media (forced-colors: active) {
+  /* Light and shadow are gone here, so everything they told is said with a line: what is chosen, what can be pressed, what has focus. */
+  /* A body made of gradients would be taken away with them, and what is behind would show through. */
+  .plate,
+  .run-card,
+  .request-card,
+  .orchestrator-card,
+  .crew-seg,
+  .composer-surface,
+  .slab-left,
+  .ancilla-surface-glass,
+  .ancilla-surface-elevated {
+    background: Canvas;
+  }
+  .glide-row::before,
+  .glide-rows::before {
+    border: 1px solid Highlight;
+    background: none;
+  }
+  .glide-rows::after {
+    background: Highlight;
+    forced-color-adjust: none;
+  }
+  .glide-row:not([data-glide]) > .selected-control,
+  .glide-rows:not([data-glide]) .selection-row:is([aria-current="page"], [data-selected="true"]),
+  .selection-row[aria-current="page"] {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+  .key:not(.key-ghost),
+  .choice {
+    outline: 1px solid ButtonBorder;
+    outline-offset: -1px;
+  }
+  .key-on,
+  .choice[data-on="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .toggle-track {
+    outline: 1px solid ButtonBorder;
+    outline-offset: -1px;
+  }
+  .toggle-track[data-state="checked"] {
+    background: Highlight;
+    forced-color-adjust: none;
+  }
+  .toggle-thumb {
+    background: ButtonText;
+    forced-color-adjust: none;
+  }
+  .groove-line {
+    background: CanvasText;
+  }
+  :focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 1px !important;
+  }
   .crew-cell,
   .crew-bin > span,
   .monitor-progress-track,

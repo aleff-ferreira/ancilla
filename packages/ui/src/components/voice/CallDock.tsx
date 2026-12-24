@@ -60,7 +60,6 @@ import {
   renderScheduler,
   resetVoiceTelemetry,
   useReducedMotionPreference,
-  useVoiceTelemetry,
 } from "../../rendering/index.js";
 import { callIsLive, closeCall, useCallSession, useCallView } from "./call.js";
 import { wantAssistantTab } from "./nav.js";
