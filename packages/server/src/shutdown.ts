@@ -46,6 +46,7 @@ export const LINUX_INSTALLER_STOP_MS = INSTALLER_KILL_GRACE_MS + LINUX_INSTALLER
  * The longest `AncillaServer.close()` can take with these waits (the defaults for what is left out). It runs in two
  * stages: the installer and the research runs one after the other, then the starts still open, every host close, the
  * title worker and the `!` commands still running all at once, so that stage lasts as long as the slowest of them.
+ * The Orchestrator's runs are ended beside the first stage, from the very start and within the same five seconds.
  * Closing the listener and the store take no time worth adding.
  */
 export function worstCaseCloseMs(waits: HostWaits = {}): number {

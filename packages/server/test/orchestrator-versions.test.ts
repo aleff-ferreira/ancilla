@@ -683,6 +683,33 @@ describe("putting a result into the project", () => {
     assert.deepEqual(readdirSync(elsewhere), []);
   });
 
+  for (const kind of ["git", "plain"] as const) {
+    it(`applies what several agents changed together or not at all, and records it once (${kind})`, async () => {
+      const repo = project(kind);
+      const txn = new NodeWorkspaceTxnManager({ dataDir: temp("data"), stageBaseDir: temp("stage") });
+      const run = await txn.beginRun({ runId: `batch-${kind}`, repoRoot: repo });
+      const both = [
+        await versionBy(txn, run, "one", (root) => writeFileSync(join(root, "src/a.txt"), "one\n")),
+        await versionBy(txn, run, "two", (root) => {
+          writeFileSync(join(root, "src/b.txt"), "two\n");
+          writeFileSync(join(root, "src/new.txt"), "new\n");
+        }),
+      ];
+      const holds = (): string[] => ["a.txt", "b.txt", "new.txt"].map((name) => (existsSync(join(repo, "src", name)) ? read(repo, "src", name) : ""));
+
+      writeFileSync(join(repo, "src/b.txt"), "mine\n");
+      const refused = await txn.promoteBatch(run, both);
+      assert.deepEqual([refused.promoted, holds()], [false, ["a\n", "mine\n", ""]]);
+
+      writeFileSync(join(repo, "src/b.txt"), "b\n");
+      const recorded: string[][] = [];
+      const applied = await txn.promoteBatch(run, both, { whenApplied: async () => void recorded.push(holds()) });
+      assert.deepEqual([applied.promoted, applied.filesPromoted.sort()], [true, ["src/a.txt", "src/b.txt", "src/new.txt"]]);
+      assert.deepEqual(recorded, [["one\n", "two\n", "new\n"]], "once, when all of it is in place");
+      await txn.endRun(run);
+    });
+  }
+
   it("does not take what the user does in a plain folder meanwhile for an agent's change", async () => {
     const repo = project("plain");
     if (posix) chmodSync(join(repo, "src", "a.txt"), 0o600);
