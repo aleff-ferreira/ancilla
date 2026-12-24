@@ -936,11 +936,6 @@
     -webkit-backdrop-filter: none;
     background-color: var(--bg-raised);
   }
-  /* Light that only says "this is alive", beside things that already say it, is the first to go. */
-  :root[data-quality="low"] :is(.run-card[data-live="true"]::after, .orchestrator-card[data-live="true"]::before, .composer-surface[data-running="true"]::after) {
-    animation-play-state: paused;
-    opacity: 0;
-  }
   /*
    * A window is a slab, not a pane: solid, a shade below the plates that lie on it, with the light along its edge. What is
    * behind it is already dimmed by the scrim, so it has nothing to blur and costs nothing to move.
@@ -953,6 +948,10 @@
       linear-gradient(var(--plate-rim) 0 0) border-box;
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
+  }
+  /* What stays while the page moves under it stands higher than the page, and its shadow falls on what passes. */
+  .pinned > * {
+    box-shadow: var(--shadow-pane);
   }
   /* A panel that comes in from the left edge: only its right edge is seen, so only that one is lit. */
   .slab-left {
@@ -6445,12 +6444,12 @@
 .assistant-float-aura[data-live]::before {
   opacity: calc(0.28 + var(--mic) * 0.65);
   transform: scale(calc(0.92 + var(--mic) * 0.28));
-  background: radial-gradient(circle, color-mix(in oklab, oklch(0.76 0.14 215) 48%, transparent) 0%, transparent 68%);
+  background: radial-gradient(circle, color-mix(in oklab, var(--brand) 40%, transparent) 0%, color-mix(in oklab, var(--brand) 14%, transparent) 40%, transparent 70%);
 }
 .assistant-float-aura[data-live]::after {
   opacity: calc(0.32 + var(--voice) * 0.68);
   transform: scale(calc(0.94 + var(--voice) * 0.34));
-  background: radial-gradient(circle, color-mix(in oklab, var(--accent) 56%, transparent) 0%, transparent 70%);
+  background: radial-gradient(circle, color-mix(in oklab, var(--accent) 50%, transparent) 0%, color-mix(in oklab, var(--accent) 18%, transparent) 42%, transparent 71%);
 }
 .assistant-float-aura[data-live][data-who="none"]::before,
 .assistant-float-aura[data-live][data-who="none"]::after {
@@ -6629,6 +6628,14 @@
     transition-timing-function: ease-out !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* When the machine is wanted elsewhere, light that only says "this is alive", beside things that already say it, goes first. */
+:root[data-quality="low"] .run-card[data-live="true"]::after,
+:root[data-quality="low"] .orchestrator-card[data-live="true"]::before,
+:root[data-quality="low"] .composer-surface[data-running="true"]::after {
+  animation: none;
+  opacity: 0;
 }
 
 /*

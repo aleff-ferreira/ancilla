@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- **The Orchestrator's work is drawn as light in glass fibers (`packages/ui/src/rendering/photon/`, `packages/ui/src/model/orchestratorField.ts`).** Every pulse is a change the runtime reported: a dispatch travels from the Lead to its agent, an artifact goes on to whoever reads it, verification crosses in violet, and a contradiction stays a broken red line between the two agents that disagree until it is settled. The ring around Synthesis fills to the convergence the run reports, amber while a point is contested. Between events nothing moves. A run with three or more waves now fits its stage; Synthesis used to be cut off at the edge.
+- **Companions are solid (`packages/ui/src/rendering/photon/{companion,sigil}.ts`, `packages/ui/src/components/assistant/companion/`).** The twelve studio companions are lit surfaces built from their own artwork, standing on a stand, with contact shadow and reflections. They turn, lean, blink and look at the pointer, and at a request when one arrives. The halo, optic and cipher are instruments with parts at different depths. An assistant keeps one rhythm wherever it appears, and each place shows its own mood.
+- **One light for the whole interface (`apps/web/src/theme.css`).** Cards, fields, dividers, buttons, menus and windows answer the same lamp, in both themes. `docs/DESIGN.md` describes the materials.
+- **Things move like things (`packages/ui/src/components/ui/glide.ts`, `packages/ui/src/app/travel.ts`).** The mark on a chosen tab, thread or menu row travels to the next one. A message sent from Home takes the composer with it to the thread. Menus, windows and panels open from where they were called and settle on springs.
+- **Visual effects setting (Settings, Appearance).** Auto follows what the machine can spare, Full always draws everything, and Calm keeps the light and stops the motion.
+
+### Changed
+
+- **The interface makes way for local models (`packages/ui/src/app/LightGovernor.tsx`, `packages/ui/src/rendering/scheduler.ts`).** While a local model loads, answers or has a queue, surfaces draw at half rate and the page drops its blurs. A window that is not in use also draws at half rate.
+- **Crew, timeline, voice, loader and the grid behind a thread are redrawn (`packages/ui/src/components/{crew,voice,ui}/`, `packages/ui/src/rendering/substrate.ts`).** Work in flight is a pulse in a guide that stops where it is when work waits. The voice is a string moved by the eight measured bands and still in silence. The grid carries one wave when a message is sent or a request arrives, and draws nothing the rest of the time.
+
+### Fixed
+
+- **Notices can be dismissed, and Show sidebar works (`packages/ui/src/components/ui/Toasts.tsx`, `packages/ui/src/components/chrome.tsx`).** Both buttons threw an error when pressed.
+- **The composer and thread header no longer blur a background nothing passes behind (`apps/web/src/theme.css`).** The blur was drawn again on every frame.
+- **The Orchestrator Studio fits its window at every zoom level (`packages/ui/src/components/orchestrator/OrchestratorStudioModal.tsx`).** At 160% it ran off both sides and hid its footer.
+- **The scrim behind a window fades out, and the remaining notices close the gap when one leaves (`packages/ui/src/components/ui/{overlays,Toasts}.tsx`).**
+- **Forced colors show what is chosen, pressed and focused (`apps/web/src/theme.css`).** Switches, buttons and the selected thread had no visible state.
+
 ## 1.1.0
 
 ### New

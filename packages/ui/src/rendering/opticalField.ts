@@ -977,7 +977,8 @@ export function drawAcousticRibbon2D(
   }
 
   const speaking = voice >= mic;
-  const ink = speaking ? (palette.voiceColor ?? (dark ? "rgb(52, 211, 153)" : "rgb(10, 128, 92)")) : (palette.micColor ?? (dark ? "rgb(56, 206, 232)" : "rgb(8, 122, 150)"));
+  // One color for each speaker, the same as the lamp and the rods beside it: the assistant's accent, the person's brand.
+  const ink = speaking ? (palette.voiceColor ?? (dark ? "rgb(122, 178, 250)" : "rgb(0, 88, 196)")) : (palette.micColor ?? (dark ? "rgb(52, 211, 153)" : "rgb(10, 128, 92)"));
   // Quiet speech should still be seen to move, and a shout should not leave the frame.
   const swing = (height * 0.46 * Math.min(1, 0.22 + 0.95 * Math.sqrt(energy))) / Math.max(sum * 0.62, 0.05);
   const still = Boolean(palette.reducedMotion);
@@ -1036,7 +1037,7 @@ export function drawAcousticRibbon2D(
   ctx.lineWidth = 1.3;
   ctx.stroke();
   if (dark) {
-    ctx.strokeStyle = "rgb(235, 255, 248)";
+    ctx.strokeStyle = speaking ? "rgb(236, 245, 255)" : "rgb(235, 255, 248)";
     ctx.globalAlpha = 0.55 * Math.min(1, energy * 2);
     ctx.lineWidth = 0.6;
     ctx.stroke();

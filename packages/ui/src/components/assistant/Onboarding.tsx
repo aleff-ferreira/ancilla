@@ -106,7 +106,7 @@ export function Onboarding(props: { profile: AssistantProfileView; onDone: () =>
         </section>
       ) : (
         <div className="grid gap-5 @min-[760px]:grid-cols-[minmax(0,260px)_minmax(0,1fr)]">
-          <div className="@min-[760px]:sticky @min-[760px]:top-2 @min-[760px]:self-start">
+          <div className="pinned @min-[760px]:sticky @min-[760px]:top-2 @min-[760px]:self-start">
             <Preview draft={character} name={shown} size={132} line={step === 3 ? say("hello", character, { name: shown }, Date.now()) : greeting(character, { name: shown }, Date.now())} />
           </div>
           <div className="min-w-0 ancilla-surface-elevated rounded-2xl p-4 @min-[560px]:p-5">

@@ -347,6 +347,11 @@ describe("The motion layer", () => {
     assert.match(text("ui/Toasts.tsx"), /const ToastNotificationCard = forwardRef<HTMLLIElement/);
   });
 
+  it("never hides a pseudo-element inside :is(), where the browser would drop the rule without a word", () => {
+    const css = fs.readFileSync(path.join(repoRoot(), "apps/web/src/theme.css"), "utf8");
+    assert.deepEqual(css.match(/:(?:is|where)\([^()]*::[^()]*\)/g) ?? [], []);
+  });
+
   it("holds animated light inside the thing it lights", () => {
     const css = fs.readFileSync(path.join(repoRoot(), "apps/web/src/theme.css"), "utf8");
     const rule = css.slice(css.indexOf("  .monitor-progress-live {"));
