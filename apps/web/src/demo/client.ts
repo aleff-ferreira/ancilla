@@ -24,6 +24,7 @@ import { DemoAssistant } from "./assistant.js";
 import { BUILD_END_AT, BUILD_PROMPT, BUILD_REPLY, BUILD_STEPS, BUILD_STEP_AT, BUILD_TOOLS } from "./build.js";
 import { DemoFiles } from "./files.js";
 import { DAY, HOUR, MIN, MODEL, Script, iso, sampleId } from "./script.js";
+import { orchestrationBeats } from "./orchestration.js";
 import {
   HOME, PROJECTS, RESEARCH_CONFIG, SIDE_ACCOUNT, THREADS, auditItem, childIdFor,
   childrenAt, seed, tokensOf, type AuditAttempt, type AuditChild, type AuditRun,
@@ -2548,114 +2549,24 @@ export class DemoAncillaClient implements AncillaClient {
     };
     this.commitOrchestratorRun(initialRun);
 
-    const t1 = setTimeout(() => {
-      const cur = this.activeOrchestratorRuns.get(runId);
-      if (!cur || !orchestratorLive(cur)) return;
-      const waveStart = iso(Date.now());
-      const waveDispatches: OrchestratorDispatchView[] = blueprint.executors.map((ex, i) => ({
-        dispatchId: `w1-d${i + 1}`,
-        wave: 1,
-        agentKey: ex.agentKey,
-        callsign: ex.callsign,
-        modelId: ex.modelId,
-        displayLabel: ex.displayLabel,
-        providerId: ex.providerId,
-        accountId: ex.accountId,
-        role: ex.role,
-        mode: ex.executionMode,
-        taskTitle: `Wave 1 — ${ex.role}`,
-        instructions: `Analyze "${prompt.trim()}" from the ${ex.role} perspective.`,
-        dependsOnArtifacts: [],
-        verifyArtifactId: null,
-        expectedOutput: "Structured findings with confidence and edge cases",
-        status: "running",
-        activity: "Inspecting problem surface & compiling structured findings…",
-        preview: null,
-        toolCalls: ex.profile.supportsTools ? 2 : 0,
-        startedAt: waveStart,
-        endedAt: null,
-        durationMs: null,
-        usage: null,
-        artifactId: null,
-        error: null,
-      }));
-      this.commitOrchestratorRun({
-        ...cur,
-        phase: "executing",
-        waves: [{
-          wave: 1,
-          kind: "dispatch",
-          goal: `Dispatching ${blueprint.executors.length} complementary executors in parallel.`,
-          orchestratorThought: `Activating ${blueprint.synergies.map((s) => s.title).join(", ") || "specialist decomposition"}.`,
-          startedAt: waveStart,
-          endedAt: null,
-          dispatches: waveDispatches,
-        }],
-        synergiesTriggered: blueprint.synergies.map((s) => s.title),
-      });
-
-      const t2 = setTimeout(() => {
-        const cur2 = this.activeOrchestratorRuns.get(runId);
-        if (!cur2 || !orchestratorLive(cur2)) return;
-        const doneAt = iso(Date.now());
-        const blackboard: OrchestratorArtifactView[] = blueprint.executors.map((ex, i) => ({
-          artifactId: `art-w1-${i + 1}`,
-          wave: 1,
-          dispatchId: `w1-d${i + 1}`,
-          agentKey: ex.agentKey,
-          callsign: ex.callsign,
-          modelId: ex.modelId,
-          displayLabel: ex.displayLabel,
-          providerId: ex.providerId,
-          role: ex.role,
-          mode: ex.executionMode,
-          taskTitle: `${ex.role} Analysis`,
-          summary: `${ex.displayLabel} completed structured analysis for "${prompt.trim()}".`,
-          content: `### ${ex.callsign} (${ex.displayLabel})\n\nKey findings produced in Demo Mode for **${prompt.trim()}**.\n\n- **Confidence**: High\n- **Synergy Role**: ${ex.role}`,
-          keyFindings: [`Structured finding from ${ex.displayLabel} (${ex.role})`],
-          filesModified: [],
-          mediaMarkdown: [],
-          uncertainties: [],
-          confidence: "high",
-          verdict: ex.executionMode === "read-only" ? "verified" : null,
-          verifiedArtifactId: null,
-          createdAt: doneAt,
-        }));
-        const completedDispatches: OrchestratorDispatchView[] = (cur2.waves[0]?.dispatches ?? []).map((d, i) => ({
-          ...d,
-          status: "completed",
-          endedAt: doneAt,
-          durationMs: 1_600,
-          activity: "Artifact published to Blackboard",
-          artifactId: blackboard[i]?.artifactId ?? null,
-        }));
-        this.commitOrchestratorRun({
-          ...cur2,
-          status: "completed",
-          phase: "done",
-          endedAt: doneAt,
-          waves: [{
-            ...cur2.waves[0]!,
-            endedAt: doneAt,
-            dispatches: completedDispatches,
-          }],
-          blackboard,
-          synthesis: [
-            `## Orchestrated Synthesis (${blueprint.orchestrator.displayLabel})`,
-            "",
-            `Completed **Demo Mode** orchestration for: *${prompt.trim()}*`,
-            "",
-            `### Ensemble Synergy Applied`,
-            ...blueprint.synergies.map((s) => `- **${s.title}**: ${s.summary}`),
-            "",
-            `### Executor Contributions`,
-            ...blackboard.map((a) => `- **${a.callsign}** (${a.displayLabel} · ${a.role}): ${a.summary}`),
-          ].join("\n"),
-        });
-      }, 1_600);
-      this.scheduledOrchestratorTimers.set(runId, t2);
-    }, 900);
-    this.scheduledOrchestratorTimers.set(runId, t1);
+    const beats = orchestrationBeats(initialRun);
+    const step = (index: number): void => {
+      const next = beats[index];
+      if (!next) {
+        this.scheduledOrchestratorTimers.delete(runId);
+        return;
+      }
+      this.scheduledOrchestratorTimers.set(
+        runId,
+        setTimeout(() => {
+          const cur = this.activeOrchestratorRuns.get(runId);
+          if (!cur || !orchestratorLive(cur)) return;
+          this.commitOrchestratorRun(next.apply(cur, Date.now()));
+          step(index + 1);
+        }, Math.max(0, now + next.at - Date.now())),
+      );
+    };
+    step(0);
     return { ...initialRun };
   }
 

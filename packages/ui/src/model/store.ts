@@ -12,6 +12,7 @@ import type {
   TitleSettings, YoloSettings,
 } from "../types.js";
 import type { LocalRuntimeStatusView } from "../client.js";
+import { isEffectsPreference, type EffectsPreference } from "../rendering/effects.js";
 import type { EchoAttachment, ThreadFold } from "./fold.js";
 import { loadPersistedOrchestratorDraft, type OrchestratorDraftState } from "./orchestrator.js";
 import type { ResearchStopAction, ResearchTyped } from "./research.js";
@@ -78,6 +79,8 @@ export interface AssistantGlance {
 export interface Prefs {
   readonly groupBy: GroupBy;
   readonly theme: ThemePref;
+  /** How much the interface may move and draw: `auto`, `full` or `calm` (see rendering/effects). */
+  readonly visualEffects: EffectsPreference;
   readonly codeTheme: CodeTheme;
   readonly sidebarWidth: number;
   readonly sidebarCollapsed: boolean;
@@ -186,6 +189,7 @@ export function defaultPrefs(now: string = new Date().toISOString()): Prefs {
   return Object.freeze<Prefs>({
     groupBy: "project" as const,
     theme: "system" as const,
+    visualEffects: "auto" as const,
     codeTheme: "ancilla" as const,
     sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
     sidebarCollapsed: Boolean(false),
@@ -578,6 +582,7 @@ export function revivePrefs(raw: unknown, fallback: Prefs): Prefs {
     sidePanel: parsedSidePanel,
     crewWidth: selectProp("crewWidth", (w) => typeof w === "number" && w >= CREW_WIDTH_MIN && w <= CREW_WIDTH_MAX),
     lastSeenVersion: selectProp("lastSeenVersion", (v) => v === null || typeof v === "string"),
+    visualEffects: selectProp("visualEffects", isEffectsPreference),
     showTelemetry: selectProp("showTelemetry", (b) => typeof b === "boolean"),
     assistantInvite: selectProp("assistantInvite", (inv) => inv === "pulse" || inv === "calm" || inv === "hidden"),
     assistantPresence: selectProp("assistantPresence", (b) => typeof b === "boolean"),

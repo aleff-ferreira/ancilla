@@ -1,4 +1,4 @@
-import { forwardRef, type CSSProperties, type ReactNode } from "react";
+import { forwardRef, type ReactNode } from "react";
 import { CheckIcon, MinusIcon, ShieldWarningIcon, WarningIcon } from "../ui/icons.js";
 import { cn } from "../ui/primitives.js";
 import { sigilGrid, type AgentState } from "../../model/crew.js";
@@ -106,26 +106,6 @@ function SigilMatrixSvg({ agentName, pixelResolution }: { agentName: string; pix
   );
 }
 
-function resolveOpticalFraming(agentState: AgentState, stale: boolean): CSSProperties | undefined {
-  if (stale || agentState === "planned" || agentState === "scheduled") {
-    return undefined;
-  }
-  if (agentState === "working" || agentState === "finishing" || agentState === "no-update") {
-    return {
-      boxShadow:
-        "var(--rim-top), inset 0 0 0 1px var(--cyber-line), 0 0 8px -3px color-mix(in oklch, var(--cyber) 42%, transparent)",
-    };
-  }
-  if (agentState === "waiting-on-you") {
-    return {
-      boxShadow: "var(--rim-top), inset 0 0 0 1px var(--warn-line), 0 1px 2px oklch(0 0 0 / 0.12)",
-    };
-  }
-  return {
-    boxShadow: "var(--rim-top), inset 0 0 0 1px var(--border), 0 1px 2px oklch(0 0 0 / 0.12)",
-  };
-}
-
 export const Sigil = forwardRef<HTMLSpanElement, SigilProps>(function Sigil(props, ref) {
   const { name, size = 18, state = "done", stale = false, badge = false, still = false, className } = props;
   const canvasSide = CANVAS_DIMENSIONS[size];
@@ -140,13 +120,11 @@ export const Sigil = forwardRef<HTMLSpanElement, SigilProps>(function Sigil(prop
     still && "still",
     className,
   );
-  const opticalStyle = resolveOpticalFraming(state, stale);
 
   return (
     <span
       ref={ref}
       className={containerClasses}
-      style={opticalStyle}
       data-agent={name}
       aria-hidden={true}
     >

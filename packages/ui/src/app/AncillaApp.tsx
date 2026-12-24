@@ -35,6 +35,7 @@ import { zoomStepFromKey, type ZoomStep } from "../model/zoom-shortcut.js";
 import { ControllerProvider, useApp, useController } from "./context.js";
 import { FrameProvider, FrameStrip, WindowControls, type WindowFrame } from "./frame.js";
 import { crewShortcut, windowTitle } from "./crew-shortcuts.js";
+import { LightGovernor } from "./LightGovernor.js";
 
 declare global {
   interface WindowEventMap {
@@ -76,6 +77,7 @@ export function AncillaApp(props: AncillaAppProps): ReactElement {
         <FrameProvider frame={props.frame} overlay={false}>
           <TooltipProvider>
             <ThemeSync />
+            <LightGovernor />
             <ZoomSync />
             <Suspense fallback={null}>
               <CompanionHud />
@@ -93,6 +95,7 @@ export function AncillaApp(props: AncillaAppProps): ReactElement {
       <FrameProvider frame={props.frame} overlay={Boolean(props.titlebarOverlay)}>
         <TooltipProvider>
           <ThemeSync />
+          <LightGovernor />
           <ZoomSync />
           <GlobalShortcuts />
           <WindowTitleSync />
@@ -364,13 +367,13 @@ function Shell(): ReactElement {
   );
 
   return (
-    <div className="flex h-full w-full bg-bg text-fg" key="ancilla-main-shell">
+    <div className="ancilla-atmosphere flex h-full w-full text-fg" key="ancilla-main-shell">
       <div className={sidebarDisclosure}>
         <aside className="min-w-0 overflow-hidden select-none">
           <Sidebar key="ancilla-sidebar-panel" />
         </aside>
       </div>
-      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <main className="ancilla-plane relative flex min-w-0 flex-1 flex-col overflow-hidden">
         <Main key="ancilla-main-view" />
       </main>
     </div>

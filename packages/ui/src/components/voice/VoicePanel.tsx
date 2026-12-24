@@ -153,10 +153,10 @@ export function VoicePanel(props: { changed?: () => void; status?: VoiceStatusVi
             <span className="text-sm text-muted">no calls yet</span>
           ) : (
             <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs tabular-nums">
-              <span className="rounded-md border border-line/75 bg-sunken/80 px-2 py-0.5 text-fg">
+              <span className="rounded-md border border-line/75 bg-sunken/80 px-2 py-0.5 text-fg shadow-tag">
                 p50 {(currentStatus.latency.firstAudio.p50 / 1000).toFixed(1)} s
               </span>
-              <span className="rounded-md border border-line/75 bg-sunken/80 px-2 py-0.5 text-muted">
+              <span className="rounded-md border border-line/75 bg-sunken/80 px-2 py-0.5 text-muted shadow-tag">
                 p95 {((currentStatus.latency.firstAudio.p95 ?? currentStatus.latency.firstAudio.p50) / 1000).toFixed(1)} s
               </span>
             </div>
@@ -322,24 +322,24 @@ function Install(props: { status: VoiceStatusView; save: (patch: Record<string, 
           </Row>
           <Row label="Speech address" description={status.available ? "Ready to listen and speak." : "Add a key below or switch on local mode if this server needs no key."}>
             <div className="flex flex-wrap items-center gap-2">
-              <input value={speechDraft.baseUrl} onChange={(e) => setSpeechDraft({ ...speechDraft, baseUrl: e.target.value })} onBlur={() => void applySpeech({})} aria-label="Speech server address" placeholder="http://127.0.0.1:8000/v1" className="h-8 w-72 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+              <input value={speechDraft.baseUrl} onChange={(e) => setSpeechDraft({ ...speechDraft, baseUrl: e.target.value })} onBlur={() => void applySpeech({})} aria-label="Speech server address" placeholder="http://127.0.0.1:8000/v1" className="h-8 w-72 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
               {status.available ? <Chip tone="ok">Ready</Chip> : <Chip tone="warn">Needs key</Chip>}
             </div>
           </Row>
           <Row label="Speech-to-text model">
-            <input value={speechDraft.sttModel} onChange={(e) => setSpeechDraft({ ...speechDraft, sttModel: e.target.value })} onBlur={() => void applySpeech({})} aria-label="Speech-to-text model" className="h-8 w-72 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+            <input value={speechDraft.sttModel} onChange={(e) => setSpeechDraft({ ...speechDraft, sttModel: e.target.value })} onBlur={() => void applySpeech({})} aria-label="Speech-to-text model" className="h-8 w-72 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
           </Row>
           <Row label="Text-to-speech model">
-            <input value={speechDraft.ttsModel} onChange={(e) => setSpeechDraft({ ...speechDraft, ttsModel: e.target.value })} onBlur={() => void applySpeech({})} aria-label="Text-to-speech model" className="h-8 w-72 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+            <input value={speechDraft.ttsModel} onChange={(e) => setSpeechDraft({ ...speechDraft, ttsModel: e.target.value })} onBlur={() => void applySpeech({})} aria-label="Text-to-speech model" className="h-8 w-72 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
           </Row>
           <Row label="Speech key" description={status.settings.hasSpeechKey ? "A key is set (or shared with the chat model at the same address)." : "Not needed for a local speech server."}>
             <div className="flex flex-wrap items-center gap-2">
-              <input type="password" autoComplete="off" value={speechDraft.speechKey} onChange={(e) => setSpeechDraft({ ...speechDraft, speechKey: e.target.value })} onBlur={() => void applySpeech({})} aria-label="Speech API key" placeholder={status.settings.hasSpeechKey ? "saved" : "sk-..."} className="h-8 w-56 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+              <input type="password" autoComplete="off" value={speechDraft.speechKey} onChange={(e) => setSpeechDraft({ ...speechDraft, speechKey: e.target.value })} onBlur={() => void applySpeech({})} aria-label="Speech API key" placeholder={status.settings.hasSpeechKey ? "saved" : "sk-..."} className="h-8 w-56 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
               {status.settings.hasSpeechKey ? <Chip tone="ok">Set</Chip> : null}
             </div>
           </Row>
           <Row label="Speech key variable" description="Optional environment variable name (such as OPENAI_API_KEY).">
-            <input value={speechDraft.apiKeyEnv} onChange={(e) => setSpeechDraft({ ...speechDraft, apiKeyEnv: e.target.value })} onBlur={() => void applySpeech({})} aria-label="Speech API key environment variable" placeholder="Optional" className="h-8 w-56 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+            <input value={speechDraft.apiKeyEnv} onChange={(e) => setSpeechDraft({ ...speechDraft, apiKeyEnv: e.target.value })} onBlur={() => void applySpeech({})} aria-label="Speech API key environment variable" placeholder="Optional" className="h-8 w-56 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
           </Row>
           <Row label="Speech runs on this computer" description="Switch on when the speech server runs on localhost and needs no key.">
             <Toggle checked={speechDraft.local} onChange={(local) => void applySpeech({ local })} label="The speech server runs on this computer" />
@@ -404,7 +404,7 @@ function Install(props: { status: VoiceStatusView; save: (patch: Record<string, 
           ) : null}
           {running && job ? (
             <Row label={job.step || "Downloading"} description={`${size(job.doneBytes)} of ${size(job.totalBytes)}`}>
-              <div className="h-1.5 w-48 overflow-hidden rounded-full bg-sunken" role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
+              <div className="h-1.5 w-48 overflow-hidden rounded-full bg-sunken shadow-well" role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
                 <div className="h-full rounded-full bg-accent transition-[width] duration-300" style={{ width: `${percent}%` }} />
               </div>
             </Row>
@@ -676,19 +676,19 @@ function Brain(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
             />
           </Row>
           <Row label="Address">
-            <input value={draft.baseUrl} onChange={(e) => setDraft({ ...draft, baseUrl: e.target.value })} onBlur={() => void apply({})} aria-label="Model address" placeholder={draft.kind === "anthropic" ? "https://api.anthropic.com/v1" : "https://api.example.com/v1"} className="h-8 w-72 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+            <input value={draft.baseUrl} onChange={(e) => setDraft({ ...draft, baseUrl: e.target.value })} onBlur={() => void apply({})} aria-label="Model address" placeholder={draft.kind === "anthropic" ? "https://api.anthropic.com/v1" : "https://api.example.com/v1"} className="h-8 w-72 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
           </Row>
           <Row label="Model name">
-            <input value={draft.model} onChange={(e) => setDraft({ ...draft, model: e.target.value })} onBlur={() => void apply({})} aria-label="Model name" placeholder={draft.kind === "anthropic" ? "claude-sonnet-4-5" : "gpt-4.1-mini"} className="h-8 w-72 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+            <input value={draft.model} onChange={(e) => setDraft({ ...draft, model: e.target.value })} onBlur={() => void apply({})} aria-label="Model name" placeholder={draft.kind === "anthropic" ? "claude-sonnet-4-5" : "gpt-4.1-mini"} className="h-8 w-72 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
           </Row>
           <Row label="Key" description={settings.hasKey ? "A key is available (saved in a file only you can read, or read from the environment variable below). Never shown again." : "Kept in a file only you can read, never shown again. Not needed for a model on this computer."}>
             <div className="flex flex-wrap items-center gap-2">
-              <input type="password" autoComplete="off" value={draft.apiKey} onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })} onBlur={() => void apply({})} aria-label="API key" placeholder={settings.hasKey ? "saved" : "sk-..."} className="h-8 w-56 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+              <input type="password" autoComplete="off" value={draft.apiKey} onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })} onBlur={() => void apply({})} aria-label="API key" placeholder={settings.hasKey ? "saved" : "sk-..."} className="h-8 w-56 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
               {settings.hasKey ? <Chip tone="ok">Set</Chip> : null}
             </div>
           </Row>
           <Row label="Key variable" description="Optional name of an environment variable on this computer (such as OPENAI_API_KEY) used when no key is saved above.">
-            <input value={draft.apiKeyEnv} onChange={(e) => setDraft({ ...draft, apiKeyEnv: e.target.value })} onBlur={() => void apply({})} aria-label="API key environment variable" placeholder="Optional" className="h-8 w-56 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+            <input value={draft.apiKeyEnv} onChange={(e) => setDraft({ ...draft, apiKeyEnv: e.target.value })} onBlur={() => void apply({})} aria-label="API key environment variable" placeholder="Optional" className="h-8 w-56 max-w-full rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
           </Row>
           <Row label="Runs on this computer" description="Nothing you say is sent over the internet when this is on.">
             <Toggle checked={draft.local} onChange={(on) => void apply({ local: on })} label="The model runs on this computer" />
@@ -814,7 +814,7 @@ function Sound(props: { settings: VoiceSettingsView; status: VoiceStatusView; sa
           aria-label="Voice"
           value={settings.voice ?? ""}
           onChange={(e) => void props.save({ voice: e.target.value === "" ? null : e.target.value })}
-          className="h-8 rounded-lg bg-sunken px-2 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus"
+          className="h-8 rounded-lg bg-sunken px-2 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well"
         >
           <option value="">Automatic</option>
           {(
@@ -964,7 +964,7 @@ function Conversations(props: { settings: VoiceSettingsView; save: (patch: Recor
             aria-label="Default project"
             value={props.settings.defaultProject ?? ""}
             onChange={(e) => void props.save({ defaultProject: e.target.value === "" ? null : e.target.value })}
-            className="h-8 max-w-full rounded-lg bg-sunken px-2 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus"
+            className="h-8 max-w-full rounded-lg bg-sunken px-2 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well"
           >
             <option value="">General</option>
             {projects.map((p) => (
@@ -1003,7 +1003,7 @@ function Conversations(props: { settings: VoiceSettingsView; save: (patch: Recor
                       if (e.key === "Enter") void saveRename(c.id);
                       if (e.key === "Escape") setEditingId(null);
                     }}
-                    className="h-7 w-40 rounded bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                    className="h-7 w-40 rounded bg-sunken px-2 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well"
                     aria-label="Conversation title"
                   />
                   <Button size="sm" variant="ghost" onClick={() => void saveRename(c.id)}>
@@ -1034,7 +1034,7 @@ function Conversations(props: { settings: VoiceSettingsView; save: (patch: Recor
             </div>
           </Row>
           {expandedId === c.id ? (
-            <div className="mx-3 mb-2 max-h-56 space-y-1.5 overflow-y-auto rounded-xl border border-line/70 bg-sunken/80 px-3 py-2 text-xs text-muted">
+            <div className="mx-3 mb-2 max-h-56 space-y-1.5 overflow-y-auto rounded-xl border border-line/70 bg-sunken/80 px-3 py-2 text-xs text-muted shadow-well">
               {utterances.length === 0 ? (
                 <div>No turns recorded in this conversation.</div>
               ) : (

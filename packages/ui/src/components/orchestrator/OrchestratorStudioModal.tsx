@@ -177,7 +177,7 @@ export function OrchestratorStrategyControls({
 
       {draft.strategy === "repair-aware" ? (
         <div
-          className="flex flex-col gap-2.5 rounded-xl border border-cyber-line/45 bg-sunken/45 p-3"
+          className="flex flex-col gap-2.5 rounded-xl border border-cyber-line/45 bg-sunken/45 p-3 shadow-well"
           data-repair-aware-controls="true"
         >
           <div className="flex items-center justify-between gap-2">
@@ -585,7 +585,7 @@ export function OrchestratorStudioContent() {
                 value={query}
                 onChange={(e) => setQuery(e.currentTarget.value)}
                 placeholder="Filter available models by name, provider, or specialty…"
-                className="h-9 w-full rounded-xl border border-line/80 bg-sunken/70 pr-8 pl-9 text-xs text-fg outline-none placeholder:text-subtle focus-visible:border-brand-line focus-visible:ring-2 focus-visible:ring-focus"
+                className="h-9 w-full rounded-xl border border-line/80 bg-sunken/70 pr-8 pl-9 text-xs text-fg outline-none placeholder:text-subtle focus-visible:border-brand-line focus-visible:ring-2 focus-visible:ring-focus shadow-well"
               />
               {query ? (
                 <button
@@ -648,7 +648,7 @@ export function OrchestratorStudioContent() {
                       <span className="line-clamp-1 text-2xs text-muted">{preset.tagline}</span>
                       <div className="mt-0.5 flex flex-wrap gap-1">
                         {preset.tags.map((t) => (
-                          <span key={t} className="rounded bg-sunken px-1.5 py-px font-mono text-[10px] text-subtle">
+                          <span key={t} className="rounded bg-sunken px-1.5 py-px font-mono text-[10px] text-subtle shadow-tag">
                             {t}
                           </span>
                         ))}

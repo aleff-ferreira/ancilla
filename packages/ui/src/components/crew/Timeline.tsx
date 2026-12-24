@@ -542,8 +542,8 @@ export function legendStates(layout: TimelineLayout): ("done" | "work" | "quiet"
 }
 
 const LEGEND_SPECS: Record<ReturnType<typeof legendStates>[number], { word: string; swatch: string }> = {
-  done: { word: "Done", swatch: "bg-[var(--lane-done)]" },
-  work: { word: "Working", swatch: "bg-gradient-to-r from-brand to-cyber" },
+  done: { word: "Done", swatch: "crew-swatch bg-[var(--lane-done)]" },
+  work: { word: "Working", swatch: "crew-swatch bg-cyber" },
   quiet: { word: "No update", swatch: "bg-[repeating-linear-gradient(135deg,var(--cyber)_0_2px,color-mix(in_oklab,var(--cyber)_26%,var(--bg-raised))_2px_4px)]" },
   need: { word: "Waiting on you", swatch: "bg-transparent shadow-[inset_0_0_0_1.5px_var(--warn)]" },
   fail: { word: "Failed", swatch: "bg-[repeating-linear-gradient(45deg,var(--danger)_0_2px,var(--hatch-fail)_2px_4px)]" },
@@ -569,64 +569,84 @@ function TimelineLegendView({ layout }: { layout: TimelineLayout }) {
   );
 }
 
-function EndLineMarker(props: { layout: TimelineLayout; live: boolean; lanes: Lane[]; workGradId?: string }) {
-  const { layout, live, lanes, workGradId } = props;
+/** Past this many pixels a second the present moves visibly, so it glides from one tick of the clock to the next. */
+const GLIDE_PX_PER_S = 0.6;
+
+interface PaintIds {
+  readonly work: string;
+  readonly quiet: string;
+  readonly rod: string;
+  readonly wake: string;
+  readonly fall: string;
+  readonly front: string;
+}
+
+/**
+ * The present: a sheet of light standing on the plot. Work in flight is lit from it, so a lane is brightest where it is
+ * being written and settles towards its past. Each working lane ends in a bright front that flares once for every event
+ * the agent reports (`beats` holds the time of the last one) and is dark while the agent is silent.
+ */
+function EndLineMarker(props: { layout: TimelineLayout; live: boolean; lanes: Lane[]; ids: PaintIds; beats: ReadonlyMap<string, number | null> }) {
+  const { layout, live, lanes, ids, beats } = props;
   const currentTickTime = useNow(1000, live);
-  const animatedEndX = live
-    ? layout.endX + Math.max(0, currentTickTime - layout.clock) * layout.scale
-    : layout.endX;
+  const drift = live ? Math.max(0, currentTickTime - layout.clock) * layout.scale : 0;
+  const x = layout.endX;
 
   const displayElapsed = live ? `now ${durationText(currentTickTime - layout.start)}` : layout.endLabel;
   const strokeColor = layout.finished ? "var(--ok)" : layout.stale ? "var(--border-strong)" : "var(--cyber)";
   const textColor = layout.finished ? "var(--ok-text)" : layout.stale ? "var(--fg-subtle)" : "var(--cyber-text)";
+  const glide = live && layout.scale * 1000 > GLIDE_PX_PER_S ? "transform 1000ms linear" : undefined;
+  const top = layout.axisHeight - 4;
 
   return (
     <g data-end-line="">
-      {live && animatedEndX > layout.endX &&
-        lanes.map((curLane) => {
-          const box = laneBox(layout.laneHeight, curLane);
-          const rectFill = curLane.quiet ? "var(--hatch)" : workGradId ? `url(#${workGradId})` : "var(--cyber)";
+      {live && drift > 0 && (
+        <g style={{ transform: `scaleX(${(drift + 1).toFixed(3)})`, transformOrigin: `${x - 1}px 0px`, transition: glide }}>
+          {lanes.map((lane) => {
+            const box = laneBox(layout.laneHeight, lane);
+            return (
+              <g key={lane.id}>
+                <rect x={x - 1} y={box.y} width={1} height={box.h} fill={lane.quiet ? "var(--hatch)" : "color-mix(in oklab, var(--cyber) 72%, var(--orbit-crest))"} />
+                <rect x={x - 1} y={box.y} width={1} height={box.h} fill={`url(#${ids.rod})`} />
+              </g>
+            );
+          })}
+        </g>
+      )}
+      <g style={{ transform: `translateX(${drift.toFixed(3)}px)`, transition: glide }}>
+        {live && <rect x={x - 72} y={top} width={72} height={layout.height - top} fill={`url(#${ids.wake})`} mask={`url(#${ids.fall})`} />}
+        {layout.stale ? (
+          <line x1={x} x2={x} y1={top} y2={layout.height} stroke={strokeColor} strokeWidth={1.25} strokeDasharray="3 2" />
+        ) : (
+          <rect x={x - 0.6} y={top} width={1.2} height={layout.height - top} fill={strokeColor} />
+        )}
+        {live && lanes.filter((lane) => lane.quiet === null).map((lane) => {
+          const box = laneBox(layout.laneHeight, lane);
+          const cy = box.y + box.h / 2;
           return (
-            <rect
-              key={curLane.id}
-              x={layout.endX - 1}
-              y={box.y}
-              width={animatedEndX - layout.endX + 1}
-              height={box.h}
-              rx={curLane.slim ? 2 : 0}
-              fill={rectFill}
-            />
+            <g key={lane.id} data-lane-front={lane.id}>
+              <ellipse cx={x} cy={cy} rx={9} ry={box.h * 0.95} fill={`url(#${ids.front})`} opacity={0.62} />
+              <rect x={x - 1.1} y={box.y + 0.5} width={1.8} height={box.h - 1} rx={0.9} fill="var(--orbit-crest)" />
+              <ellipse
+                key={beats.get(lane.id) ?? 0}
+                className="crew-lane-beat"
+                style={{ transformOrigin: `${x}px ${cy}px` }}
+                cx={x}
+                cy={cy}
+                rx={15}
+                ry={box.h * 1.3}
+                fill={`url(#${ids.front})`}
+              />
+            </g>
           );
         })}
-      <line
-        x1={animatedEndX}
-        x2={animatedEndX}
-        y1={layout.axisHeight - 4}
-        y2={layout.height}
-        stroke={strokeColor}
-        strokeWidth={1.25}
-        strokeDasharray={layout.stale ? "3 2" : undefined}
-      />
-      {live && (
-        <circle
-          cx={animatedEndX}
-          cy={layout.axisHeight - 4}
-          r={5}
-          fill={strokeColor}
-          opacity={0.22}
-        />
-      )}
-      <circle cx={animatedEndX} cy={layout.axisHeight - 4} r={2.5} fill={strokeColor} />
-      <text
-        x={animatedEndX - 7}
-        y={AXIS_TEXT}
-        fontSize={10}
-        fill={textColor}
-        textAnchor="end"
-        fontWeight={500}
-      >
-        {displayElapsed}
-      </text>
+        {!layout.stale && <circle cx={x} cy={top} r={5.5} fill={strokeColor} opacity={0.16} />}
+        <circle cx={x} cy={top} r={2.75} fill={strokeColor} />
+        {!layout.stale && <circle cx={x - 0.8} cy={top - 0.8} r={0.95} fill="var(--orb-core-hi)" opacity={0.85} />}
+        <text x={x - 8} y={AXIS_TEXT} fontSize={10} fill={textColor} textAnchor="end" fontWeight={550} style={{ fontVariantNumeric: "tabular-nums" }}>
+          {displayElapsed}
+        </text>
+      </g>
     </g>
   );
 }
@@ -638,7 +658,11 @@ function TimelineSvg(props: { run: RunVM; layout: TimelineLayout; selectedId: st
   const failPatternId = `pf${sanitizedId}`;
   const workGradId = `gw${sanitizedId}`;
   const doneGradId = `gd${sanitizedId}`;
+  const ids: PaintIds = { work: workGradId, quiet: quietPatternId, rod: `gr${sanitizedId}`, wake: `gk${sanitizedId}`, fall: `gl${sanitizedId}`, front: `gf${sanitizedId}` };
   const horizontalPlotArea = layout.width - layout.gutter;
+  // Light falls off with distance from the present, so a long run does not wash every lane to the same tone.
+  const litFrom = layout.endX - Math.max(150, horizontalPlotArea * 0.42);
+  const beats = useMemo(() => new Map(run.agents.map((agent) => [agent.id, agent.lastEventAt])), [run.agents]);
 
   const resolveFillUrl = (fill: LaneFill): string => {
     if (fill === "fail") return `url(#${failPatternId})`;
@@ -659,15 +683,42 @@ function TimelineSvg(props: { run: RunVM; layout: TimelineLayout; selectedId: st
       className="block font-sans"
     >
       <defs>
-        <linearGradient id={workGradId} x1="0%" y1="0%" x2="100%" y2="0%">
-          <stop offset="0%" stopColor="var(--brand)" />
-          <stop offset="70%" stopColor="var(--cyber)" />
-          <stop offset="100%" stopColor="color-mix(in oklch, var(--cyber) 82%, white)" />
+        <linearGradient id={workGradId} gradientUnits="userSpaceOnUse" x1={litFrom} y1={0} x2={layout.endX} y2={0}>
+          <stop offset="0%" stopColor="color-mix(in oklab, var(--brand) 52%, var(--lane-done))" />
+          <stop offset="54%" stopColor="color-mix(in oklab, var(--brand) 58%, var(--cyber))" />
+          <stop offset="90%" stopColor="var(--cyber)" />
+          <stop offset="100%" stopColor="color-mix(in oklab, var(--cyber) 72%, var(--orbit-crest))" />
         </linearGradient>
         <linearGradient id={doneGradId} x1="0%" y1="0%" x2="100%" y2="0%">
-          <stop offset="0%" stopColor="color-mix(in oklch, var(--lane-done) 82%, var(--brand))" />
+          <stop offset="0%" stopColor="color-mix(in oklab, var(--lane-done) 86%, var(--brand))" />
           <stop offset="100%" stopColor="var(--lane-done)" />
         </linearGradient>
+        <linearGradient id={ids.rod} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="white" stopOpacity={0.3} />
+          <stop offset="14%" stopColor="white" stopOpacity={0.2} />
+          <stop offset="46%" stopColor="white" stopOpacity={0} />
+          <stop offset="62%" stopColor="black" stopOpacity={0} />
+          <stop offset="100%" stopColor="black" stopOpacity={0.26} />
+        </linearGradient>
+        <linearGradient id={ids.wake} x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0%" stopColor="var(--cyber)" stopOpacity={0} />
+          <stop offset="62%" stopColor="var(--cyber)" stopOpacity={0.035} />
+          <stop offset="100%" stopColor="var(--cyber)" stopOpacity={0.17} />
+        </linearGradient>
+        <linearGradient id={`${ids.fall}g`} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="white" stopOpacity={0} />
+          <stop offset="34%" stopColor="white" stopOpacity={1} />
+          <stop offset="72%" stopColor="white" stopOpacity={1} />
+          <stop offset="100%" stopColor="white" stopOpacity={0.2} />
+        </linearGradient>
+        <mask id={ids.fall} maskUnits="userSpaceOnUse" x={0} y={0} width={layout.width} height={layout.height}>
+          <rect x={0} y={layout.axisHeight - 4} width={layout.width} height={layout.height - layout.axisHeight + 4} fill={`url(#${ids.fall}g)`} />
+        </mask>
+        <radialGradient id={ids.front}>
+          <stop offset="0%" stopColor="var(--orbit-crest)" stopOpacity={0.85} />
+          <stop offset="34%" stopColor="var(--cyber)" stopOpacity={0.42} />
+          <stop offset="100%" stopColor="var(--cyber)" stopOpacity={0} />
+        </radialGradient>
         <pattern id={failPatternId} width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
           <rect x={0} width={2} height={4} fill="var(--danger)" />
           <rect x={2} width={2} height={4} fill="var(--hatch-fail)" />
@@ -698,7 +749,7 @@ function TimelineSvg(props: { run: RunVM; layout: TimelineLayout; selectedId: st
             y2={layout.height}
             stroke="var(--border)"
             strokeWidth={1}
-            opacity={0.45}
+            opacity={0.6}
           />
         </g>
       ))}
@@ -741,6 +792,15 @@ function TimelineSvg(props: { run: RunVM; layout: TimelineLayout; selectedId: st
                         />
                       );
                     })}
+                    {rowItem.cells.length > 0 && (
+                      <rect
+                        x={rowItem.cells[0]!.x0}
+                        y={rowItem.y}
+                        width={Math.max(1, rowItem.cells[rowItem.cells.length - 1]!.x1 - rowItem.cells[0]!.x0)}
+                        height={layout.laneHeight}
+                        fill={`url(#${ids.rod})`}
+                      />
+                    )}
                   </g>
                 );
               }
@@ -794,19 +854,13 @@ function TimelineSvg(props: { run: RunVM; layout: TimelineLayout; selectedId: st
                   {rowItem.segments.map((seg, sIdx) => {
                     const geometry = laneBox(layout.laneHeight, rowItem);
                     const segWidth = Math.max(2, seg.x1 - seg.x0);
-                    const cornerRadius = rowItem.slim ? 2 : 3;
-
+                    const cornerRadius = Math.min(geometry.h / 2, segWidth / 2, rowItem.slim ? 2 : 3.5);
+                    // Two rects, one shape: the colour, then the shade of a round rod under the same light as every surface.
                     return (
-                      <rect
-                        key={sIdx}
-                        className="crew-lane-seg"
-                        x={seg.x0}
-                        y={geometry.y}
-                        width={segWidth}
-                        height={geometry.h}
-                        rx={cornerRadius}
-                        fill={resolveFillUrl(seg.fill)}
-                      />
+                      <g key={sIdx}>
+                        <rect className="crew-lane-seg" x={seg.x0} y={geometry.y} width={segWidth} height={geometry.h} rx={cornerRadius} fill={resolveFillUrl(seg.fill)} />
+                        <rect x={seg.x0} y={geometry.y} width={segWidth} height={geometry.h} rx={cornerRadius} fill={`url(#${ids.rod})`} />
+                      </g>
                     );
                   })}
 
@@ -857,18 +911,6 @@ function TimelineSvg(props: { run: RunVM; layout: TimelineLayout; selectedId: st
         );
       })}
 
-      {layout.plannedNote && (
-        <text
-          x={layout.plannedNote.x}
-          y={layout.plannedNote.y}
-          fontSize={10}
-          fill="var(--fg-subtle)"
-          textAnchor="end"
-        >
-          planned, not scheduled yet
-        </text>
-      )}
-
       {layout.markers.map((mk) => (
         <g key={mk.requestId} data-marker={mk.kind}>
           <line
@@ -898,11 +940,28 @@ function TimelineSvg(props: { run: RunVM; layout: TimelineLayout; selectedId: st
         </g>
       ))}
 
+      {layout.plannedNote && (
+        <text
+          x={layout.plannedNote.x}
+          y={layout.plannedNote.y}
+          fontSize={10}
+          fill="var(--fg-subtle)"
+          textAnchor="end"
+          stroke="var(--pane-bg, var(--bg))"
+          strokeWidth={3}
+          strokeLinejoin="round"
+          paintOrder="stroke"
+        >
+          planned, not scheduled yet
+        </text>
+      )}
+
       <EndLineMarker
         layout={layout}
         live={runLive(run) && !run.stale}
         lanes={activeLiveLanes}
-        workGradId={workGradId}
+        ids={ids}
+        beats={beats}
       />
     </svg>
   );

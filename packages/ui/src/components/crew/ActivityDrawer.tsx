@@ -194,7 +194,7 @@ function DrawerEmptyNotice() {
 
 function AdvisoryBanner({ text }: { text: string }) {
   return (
-    <div className={cn("mx-2 mt-1.5 mb-0.5 flex items-start gap-2 rounded-[10px] bg-sunken px-2.5 py-2 text-xs leading-[18px] text-muted shadow-[inset_0_0_0_1px_var(--border)]")}>
+    <div className={cn("mx-2 mt-1.5 mb-0.5 flex items-start gap-2 rounded-[10px] bg-sunken px-2.5 py-2 text-xs leading-[18px] text-muted shadow-well")}>
       <InfoIcon size={13} className={cn("mt-0.5 shrink-0 text-subtle")} aria-hidden />
       <span>{text}</span>
     </div>

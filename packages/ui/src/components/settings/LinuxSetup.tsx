@@ -118,7 +118,7 @@ export function LinuxSetupCard(props: { firstRun?: boolean; showSubscription?: b
                 <div className="space-y-3">
                   <p>Meta needs your approval to download Muse. Open the link, sign in with the account that owns your Muse Code plan, then return here. Installation continues automatically.</p>
                   {setup.installation.loginCode ? (
-                    <div className="flex w-fit max-w-full items-center gap-3 rounded-lg border border-line bg-sunken py-2 pr-2 pl-3">
+                    <div className="flex w-fit max-w-full items-center gap-3 rounded-lg border border-line bg-sunken py-2 pr-2 pl-3 shadow-well">
                       <code className="break-all font-mono text-lg tracking-wide text-fg" aria-label={`Installation sign-in code: ${setup.installation.loginCode}`}>{setup.installation.loginCode}</code>
                       <CopyButton text={setup.installation.loginCode} label="Copy installation sign-in code" />
                     </div>

@@ -176,7 +176,7 @@ export function ArchivedThreadsBody({
       </header>
 
       <div className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-2.5">
-        <div className="flex min-w-[160px] flex-1 items-center gap-2 rounded-lg border border-line/80 bg-sunken px-2.5 py-1.5 shadow-[var(--rim-top)]">
+        <div className="flex min-w-[160px] flex-1 items-center gap-2 rounded-lg border border-transparent bg-sunken px-2.5 py-1.5 shadow-well">
           <MagnifyingGlassIcon size={14} className="shrink-0 text-subtle" />
           <input
             autoFocus

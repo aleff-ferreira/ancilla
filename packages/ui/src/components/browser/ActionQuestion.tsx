@@ -70,7 +70,7 @@ export function ActionQuestionCard(props: {
         </p>
       </div>
       {question.fields.length > 0 ? (
-        <dl aria-label="What will be sent" className="max-h-40 divide-y divide-line/60 overflow-y-auto rounded-lg border border-line bg-sunken/70 px-3 py-1 text-xs">
+        <dl aria-label="What will be sent" className="max-h-40 divide-y divide-line/60 overflow-y-auto rounded-lg border border-line bg-sunken/70 px-3 py-1 text-xs shadow-well">
           {question.fields.map((field, i) => (
             <div key={`${i}-${field.name}`} className="grid grid-cols-[minmax(5rem,auto)_1fr] gap-x-3 py-1.5">
               <dt className="shrink-0 font-medium text-muted">{field.name}</dt>

@@ -45,10 +45,10 @@ import { ArrowLeftIcon, ArrowSquareOutIcon } from "../ui/icons.js";
 
 const MODEL_PALETTE = [
   "var(--accent)",
-  "color-mix(in oklch, var(--accent) 54%, var(--fg-muted))",
-  "color-mix(in oklch, var(--accent) 32%, var(--fg-subtle))",
-  "color-mix(in oklch, var(--ok) 68%, var(--fg-muted))",
-  "color-mix(in oklch, var(--warn) 68%, var(--fg-muted))",
+  "color-mix(in oklab, var(--accent) 54%, var(--fg-muted))",
+  "color-mix(in oklab, var(--accent) 32%, var(--fg-subtle))",
+  "color-mix(in oklab, var(--ok) 68%, var(--fg-muted))",
+  "color-mix(in oklab, var(--warn) 68%, var(--fg-muted))",
   "var(--fg-subtle)",
 ];
 
@@ -188,7 +188,7 @@ export function UsagePage() {
                   <div
                     role="group"
                     aria-label="Usage metric"
-                    className="flex shrink-0 items-center gap-1 rounded-lg border border-line/70 bg-sunken/85 p-0.5"
+                    className="flex shrink-0 items-center gap-1 rounded-lg border border-line/70 bg-sunken/85 p-0.5 shadow-well"
                   >
                     {(["cost", "tokens"] as const).map((kind) => {
                       const active = activeMetric === kind;
@@ -207,7 +207,7 @@ export function UsagePage() {
                     })}
                   </div>
                 )}
-                <div className="flex min-w-0 max-w-full items-center gap-1 overflow-x-auto rounded-lg border border-line/70 bg-sunken/85 p-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                <div className="flex min-w-0 max-w-full items-center gap-1 overflow-x-auto rounded-lg border border-line/70 bg-sunken/85 p-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden shadow-well">
                   {USAGE_RANGES.map((span) => (
                     <button
                       key={span.days}
@@ -305,7 +305,7 @@ function MetricSummaryCard(props: {
   note?: { text: string; tip: string };
 }) {
   return (
-    <article className="flex flex-col gap-1 rounded-xl bg-raised px-4 py-3 shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)]">
+    <article className="flex flex-col gap-1 rounded-xl bg-raised px-4 py-3 shadow-plate">
       <p className="text-xs font-medium text-muted">{props.label}</p>
       <p className="text-xl font-semibold text-fg tabular-nums">{props.value}</p>
       {props.detail && <p className="text-2xs text-subtle tabular-nums">{props.detail}</p>}
@@ -384,7 +384,7 @@ export function DailyChart(props: { view: UsageView; basis: { label: string; det
   const isTodayDate = (d: string) => d === view.today;
 
   return (
-    <section className="min-w-0 overflow-hidden rounded-xl bg-raised px-4 py-4 shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)]">
+    <section className="min-w-0 overflow-hidden rounded-xl bg-raised px-4 py-4 shadow-plate">
       <header className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="text-sm font-medium text-fg">
           {isTokenMetric ? "Tokens by day" : "Cost by day"}{" "}
@@ -464,7 +464,7 @@ export function Models(props: { view: UsageView }) {
   const showProviderBadge = distinctProviders.size > 1;
 
   return (
-    <section className="rounded-xl bg-raised px-4 py-4 shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)]">
+    <section className="rounded-xl bg-raised px-4 py-4 shadow-plate">
       <h2 className="mb-3 text-sm font-medium text-fg">By model</h2>
       <div className="flex flex-col gap-3">
         {view.models.map((modelRecord, idx) => {
@@ -496,7 +496,7 @@ export function Models(props: { view: UsageView }) {
                       : costBound(modelRecord.cost, view.currency, modelRecord.unpricedCalls, modelRecord.calls)}
                 </span>
               </div>
-              <div className="h-1.5 overflow-hidden rounded-full bg-sunken ring-1 ring-inset ring-line/60">
+              <div className="h-1.5 overflow-hidden rounded-full bg-sunken ring-1 ring-inset ring-line/60 shadow-well">
                 <div className="h-full rounded-full transition-[width] duration-[var(--dur-fill)] ease-[var(--ease-out)]" style={{ width: `${barFraction}%`, background: barHue }} />
               </div>
               <p className="text-2xs text-subtle tabular-nums">
@@ -576,7 +576,7 @@ export function Threads(props: {
   const truncatedSummary = threadsCutNote(view);
 
   return (
-    <section className="rounded-xl bg-raised px-4 py-4 shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)]">
+    <section className="rounded-xl bg-raised px-4 py-4 shadow-plate">
       <h2 className="mb-3 text-sm font-medium text-fg">
         {view.metric === "tokens" ? "Busiest threads" : "Costliest threads"}
       </h2>
@@ -608,7 +608,7 @@ export function Threads(props: {
 function EmptyUsage(props: { days: number; view: UsageView }) {
   const coverageDetails = coverageNote(props.view.coverage);
   return (
-    <div className="flex flex-col items-center gap-2 rounded-xl bg-raised px-6 py-16 text-center shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)]">
+    <div className="flex flex-col items-center gap-2 rounded-xl bg-raised px-6 py-16 text-center shadow-plate">
       <p className="text-sm font-medium text-fg">{emptyRangeTitle(props.days)}</p>
       <p className="max-w-[42ch] text-xs text-muted">
         This fills in as threads run. Opening an older thread also backfills what it spent, so its calls show up here too.
@@ -661,7 +661,7 @@ function ProviderQuotaCard(props: { quota: ProviderQuotaView; now: number }) {
   const activeTier = view?.tier ?? quota.usage?.tier ?? null;
 
   return (
-    <div className="flex flex-col gap-2.5 rounded-xl bg-raised px-4 py-3.5 shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)]">
+    <div className="flex flex-col gap-2.5 rounded-xl bg-raised px-4 py-3.5 shadow-plate">
       <header className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           <span className="truncate text-sm font-medium text-fg">{cardTitle}</span>
@@ -747,7 +747,7 @@ function QuotaWindowBar(props: { row: PlanRow }) {
           {usedVal}% used · {remainingVal}% left
         </span>
       </div>
-      <div className="h-1.5 w-full overflow-hidden rounded-full bg-sunken ring-1 ring-inset ring-line/60">
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-sunken ring-1 ring-inset ring-line/60 shadow-well">
         <div
           className={cn(
             "h-full rounded-full transition-[width] duration-[var(--dur-fill)] ease-[var(--ease-out)]",

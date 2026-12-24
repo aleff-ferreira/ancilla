@@ -237,7 +237,7 @@ function SidebarHeader({
         <Logo size={22} />
         <span className="text-[14px] font-semibold tracking-[-0.015em] text-fg">Ancilla</span>
         {version ? (
-          <span className="rounded-md border border-line/75 bg-sunken/80 px-1.5 py-px font-mono text-[10px] font-medium tracking-[0.02em] text-subtle">
+          <span className="rounded-md border border-line/75 bg-sunken/80 px-1.5 py-px font-mono text-[10px] font-medium tracking-[0.02em] text-subtle shadow-tag">
             {`v${version}`}
           </span>
         ) : null}
@@ -756,7 +756,7 @@ function RenameFolderModal({
             onFocus={(e) => e.currentTarget.select()}
             onChange={(e) => setName(e.currentTarget.value)}
             placeholder={basename(folder.cwd)}
-            className="h-9 w-full rounded-lg bg-sunken px-3 text-sm text-fg outline-none shadow-[0_0_0_1px_var(--border-strong)] focus-visible:shadow-[0_0_0_2px_var(--focus-ring)]"
+            className="h-9 w-full rounded-lg bg-sunken px-3 text-sm text-fg outline-none shadow-well focus-visible:shadow-[0_0_0_2px_var(--focus-ring)]"
           />
           <div className="flex items-center justify-between gap-2">
             {folder.customName ? (
@@ -1852,7 +1852,7 @@ export function Sidebar() {
     <aside
       aria-label="Sidebar"
       data-collapsed={sidebarCollapsed ? "true" : undefined}
-      className="@container relative flex h-full shrink-0 flex-col border-r border-line bg-sidebar"
+      className="ancilla-recess @container relative flex h-full shrink-0 flex-col"
       style={{ width: panelWidth }}
     >
       {showTitlebar ? <WindowDragSpacer /> : null}

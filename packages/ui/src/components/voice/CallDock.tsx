@@ -123,13 +123,13 @@ interface MovableSpot {
 }
 
 const OPTICAL_GLASS_STYLE: CSSProperties = {
-  backgroundColor: "var(--glass-bg, color-mix(in oklch, var(--bg-raised) 94%, transparent))",
+  backgroundColor: "var(--glass-bg, color-mix(in oklab, var(--bg-raised) 94%, transparent))",
   boxShadow:
     "var(--rim-top, inset 0 1px 0 oklch(1 0 0 / 0.08)), var(--ao-contact, 0 16px 36px -12px oklch(0 0 0 / 0.36))",
 };
 
 const OPTICAL_PILL_STYLE: CSSProperties = {
-  backgroundColor: "var(--glass-bg, color-mix(in oklch, var(--bg-raised) 94%, transparent))",
+  backgroundColor: "var(--glass-bg, color-mix(in oklab, var(--bg-raised) 94%, transparent))",
   boxShadow:
     "var(--rim-top, inset 0 1px 0 oklch(1 0 0 / 0.08)), var(--ao-contact, 0 10px 24px -8px oklch(0 0 0 / 0.32))",
 };
@@ -479,7 +479,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
               <span className="truncate font-semibold text-fg">{name}</span>
               <span className="truncate text-subtle">· {phaseLabel(view)}</span>
               {view.model ? (
-                <span className="max-w-[116px] truncate rounded bg-sunken px-1.5 py-0.5 font-mono text-[10px] text-muted" title={view.model}>
+                <span className="max-w-[116px] truncate rounded bg-sunken px-1.5 py-0.5 font-mono text-[10px] text-muted shadow-tag" title={view.model}>
                   {view.model}
                 </span>
               ) : null}
@@ -548,7 +548,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
                 <div
                   key={t.id}
                   title={t.note ? `${t.title} — ${t.note}` : t.title}
-                  className="flex items-center gap-1.5 truncate rounded-lg border border-line/70 bg-sunken/70 px-2 py-1 text-2xs text-muted"
+                  className="flex items-center gap-1.5 truncate rounded-lg border border-line/70 bg-sunken/70 px-2 py-1 text-2xs text-muted shadow-well"
                 >
                   <span className="size-1.5 shrink-0 rounded-full bg-accent" />
                   <span className="truncate">
@@ -656,7 +656,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
             placeholder="Type instead…"
             maxLength={4000}
             aria-label="Type a message to the assistant"
-            className="h-7 min-w-0 flex-1 rounded-lg bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+            className="h-7 min-w-0 flex-1 rounded-lg bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
           />
           <IconButton label="Send" size="sm" disabled={typedText.trim() === ""} type="submit">
             <PaperPlaneRightIcon size={14} />
@@ -948,7 +948,7 @@ function FloatingCaptions(props: { view: CallView; name: string }) {
         <Line key={`${line.turn}-${line.role}-${i}`} line={line} name={props.name} />
       ))}
       {view.partial !== "" ? (
-        <p className="rounded-lg border border-dashed border-line bg-sunken/50 px-2.5 py-1.5 text-xs leading-snug text-fg/85 italic">
+        <p className="rounded-lg border border-dashed border-line bg-sunken/50 px-2.5 py-1.5 text-xs leading-snug text-fg/85 italic shadow-well">
           {view.partial}
         </p>
       ) : null}
@@ -1032,7 +1032,7 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
           {view.model ? (
             <div className="mt-0.5 flex min-w-0 items-center">
               <span
-                className="max-w-full truncate rounded bg-sunken px-1.5 py-0.5 font-mono text-[10px] leading-tight text-muted"
+                className="max-w-full truncate rounded bg-sunken px-1.5 py-0.5 font-mono text-[10px] leading-tight text-muted shadow-tag"
                 title={view.model}
               >
                 {view.model}
@@ -1177,7 +1177,7 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
             <li
               key={t.id}
               title={t.note ? `${t.title} — ${t.note}` : t.title}
-              className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-line/70 bg-sunken/70 px-2 py-0.5 text-2xs text-muted"
+              className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-line/70 bg-sunken/70 px-2 py-0.5 text-2xs text-muted shadow-tag"
             >
               <span
                 className={cn(
@@ -1229,13 +1229,13 @@ function ApprovalBox(props: { approval: CallApproval; onDecide: (allow: boolean)
         <span className="truncate text-xs font-semibold text-fg">{approval.title}</span>
         <span className="shrink-0 text-[10px] text-subtle">Click or say “go ahead”</span>
       </div>
-      <p className="mt-1 truncate rounded-md bg-sunken/80 px-2 py-1 font-mono text-[11px] text-fg/90" title={approval.detail}>
+      <p className="mt-1 truncate rounded-md bg-sunken/80 px-2 py-1 font-mono text-[11px] text-fg/90 shadow-tag" title={approval.detail}>
         {approval.detail}
       </p>
       <div className="mt-2 flex items-center justify-end gap-1.5">
         <button
           type="button"
-          className="h-7 rounded-lg bg-sunken px-2.5 text-xs font-medium text-muted transition-colors hover:bg-hover hover:text-fg"
+          className="h-7 rounded-lg bg-sunken px-2.5 text-xs font-medium text-muted transition-colors hover:bg-hover hover:text-fg shadow-well"
           onClick={() => onDecide(false)}
         >
           {approval.denyLabel}
@@ -1327,7 +1327,7 @@ function AvatarSizeControls(props: {
       </div>
 
       {props.hasCall ? (
-        <div className="grid grid-cols-2 gap-1 rounded-lg bg-sunken p-0.5">
+        <div className="grid grid-cols-2 gap-1 rounded-lg bg-sunken p-0.5 shadow-well">
           <button
             type="button"
             onClick={() => props.onModeChange("float")}
@@ -1394,7 +1394,7 @@ function Transcript(props: { view: CallView; tall: boolean; name: string }) {
         <Line key={`${line.turn}-${line.role}-${i}`} line={line} name={props.name} />
       ))}
       {view.partial !== "" ? (
-        <p className="rounded-lg border border-dashed border-line bg-sunken/45 px-2.5 py-1.5 text-xs leading-snug text-fg/80 italic">
+        <p className="rounded-lg border border-dashed border-line bg-sunken/45 px-2.5 py-1.5 text-xs leading-snug text-fg/80 italic shadow-well">
           {view.partial}
         </p>
       ) : null}
@@ -1451,7 +1451,7 @@ function Controls(props: { session: CallSession; view: CallView }) {
             placeholder="Type instead…"
             maxLength={4000}
             aria-label="Type a message to the assistant"
-            className="h-8 min-w-0 flex-1 rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus"
+            className="h-8 min-w-0 flex-1 rounded-lg bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
           />
           <IconButton label="Send" size="md" disabled={text.trim() === ""} type="submit">
             <PaperPlaneRightIcon size={15} />

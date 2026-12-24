@@ -42,7 +42,7 @@ export function Pick<T extends string | number | null>({
     : "overflow-x-auto overscroll-x-contain [scrollbar-width:thin]";
 
   return (
-    <div className={cn("flex max-w-full min-w-0 items-center gap-1 rounded-xl border border-line/75 bg-sunken/85 p-1", flowStyle, className)}>
+    <div className={cn("flex max-w-full min-w-0 items-center gap-1 rounded-xl border border-line/75 bg-sunken/85 p-1 shadow-well", flowStyle, className)}>
       {options.map((item) => {
         const isChosen = item.value === value;
         const buttonTheme = isChosen
@@ -249,7 +249,7 @@ export function ModelPick({
           onChange={(ev) => setLocalQuery(ev.target.value)}
           placeholder="Filter models…"
           aria-label="Filter models"
-          className="h-7 w-48 rounded-md bg-sunken px-2 text-xs text-fg placeholder:text-subtle outline-none focus-visible:ring-2 focus-visible:ring-focus"
+          className="h-7 w-48 rounded-md bg-sunken px-2 text-xs text-fg placeholder:text-subtle outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well"
         />
       ) : null}
       {menu.showRows ? (
@@ -360,7 +360,7 @@ export function Num({
             commitChanges();
           }
         }}
-        className="h-7 w-16 rounded-md bg-sunken px-2 text-right text-xs text-fg tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:cursor-not-allowed disabled:opacity-40"
+        className="h-7 w-16 rounded-md bg-sunken px-2 text-right text-xs text-fg tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:cursor-not-allowed disabled:opacity-40 shadow-well"
       />
       {unit ? <span>{unit}</span> : null}
     </span>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useApp, useController } from "../../app/context.js";
 import {
   ORCHESTRATOR_MAX_EXECUTORS,
@@ -11,14 +11,12 @@ import {
 } from "../../model/orchestrator.js";
 import { providerBadgeName } from "../../model/models.js";
 import {
-  ProceduralCanvas,
-  drawSynapticField2D,
-  isDarkThemeActive,
-  useReducedMotionPreference,
+  SynapticField,
   useRenderCapabilities,
   type ConduitTone,
-  type ProceduralCanvasFrame,
+  type FieldCard,
   type SynapticConduitItem,
+  type SynapticFieldHandle,
   type SynapticNodeItem,
 } from "../../rendering/index.js";
 import type { OrchestratorExecutorMode } from "../../types.js";
@@ -70,12 +68,17 @@ function conduitToneFor(tone: ModeTone): ConduitTone {
   }
 }
 
+/** Wired and waiting: the fibres can be followed and nothing in them moves, because this is a team and not yet a run. */
+const WIRED_LEVEL = 0.46;
+const BUS_WIDTH = 28;
+const BLEED = 14;
+
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
 /**
- * Precision multi-branch Optical Synaptic-Transistor Conduit Bus supporting both fan-out
- * (Lead Core -> 1..4 parallel ensemble rows) and convergence (1..4 parallel ensemble rows -> Emergence Synthesis).
- *
- * Uses ProceduralCanvas + drawSynapticField2D (Canvas2D via RenderScheduler) with zero SVG blur/SMIL overhead,
- * while preserving a static SVG structural fallback for Tier-0/SSR environments.
+ * The fibres between the Lead and the specialists (`fanout`), or between the specialists and Synthesis (`converge`).
+ * One fibre per row, docked on the same pins as the cards either side. It rests until a run uses it; a fibre grows in when
+ * a specialist joins. A static SVG stands in where there is no canvas at all.
  */
 function SynapseStageBus({
   direction,
@@ -92,108 +95,57 @@ function SynapseStageBus({
   empty?: boolean;
   className?: string;
 }) {
-  const reducedMotion = useReducedMotionPreference();
   const capabilities = useRenderCapabilities();
-  const width = 28;
+  const width = BUS_WIDTH;
   const isFanout = direction === "fanout";
   const midY = totalHeight / 2;
+  const field = useRef<SynapticFieldHandle>(null);
+  const signature = `${empty}:${direction}:${totalHeight}:${rowCenters.join(",")}:${rowTones.join(",")}`;
 
-  const spec = useMemo(() => {
+  useIsomorphicLayoutEffect(() => {
+    const beside: FieldCard[] = [
+      { x: -BLEED * 2, y: -BLEED, w: BLEED * 2, h: totalHeight + BLEED * 2, r: 0 },
+      { x: width, y: -BLEED, w: BLEED * 2, h: totalHeight + BLEED * 2, r: 0 },
+    ];
     if (empty) {
-      const conduits: SynapticConduitItem[] = [
-        {
-          from: { x: 0, y: midY },
-          to: { x: width, y: midY },
-          tone: "muted",
-          active: false,
-          gateAt: 0.5,
-        },
-      ];
-      const nodes: SynapticNodeItem[] = [
-        { x: width / 2, y: midY, r: 2, tone: "muted", active: false, halo: false },
-      ];
-      return { conduits, nodes };
+      field.current?.sync({
+        conduits: [{ id: "none", from: { x: 0, y: midY }, to: { x: width, y: midY }, kind: "canary", tone: "muted", sourceTone: "muted", level: 0.3 }],
+        nodes: [],
+        cards: beside,
+      });
+      return;
     }
-
-    const trunkX = isFanout ? 0 : width;
-    const branchX = isFanout ? width : 0;
-    const gateX = isFanout ? 9 : width - 9;
-    const ctrlX = isFanout ? 18 : width - 18;
-
-    const conduits: SynapticConduitItem[] = rowCenters.map((y, idx) => {
+    const conduits: SynapticConduitItem[] = [];
+    const nodes: SynapticNodeItem[] = [{ id: "trunk", x: isFanout ? 0 : width, y: midY, r: 2.4, tone: isFanout ? "brand" : "ok", active: true, halo: false }];
+    rowCenters.forEach((y, idx) => {
       const tone = conduitToneFor(rowTones[idx] ?? "read");
-      return {
-        from: { x: isFanout ? trunkX : branchX, y: isFanout ? midY : y },
-        to: { x: isFanout ? branchX : trunkX, y: isFanout ? y : midY },
-        c1: { x: ctrlX, y: isFanout ? midY : y },
-        c2: { x: ctrlX, y: isFanout ? y : midY },
+      const port = `row${idx}`;
+      nodes.push({ id: port, x: isFanout ? width : 0, y, r: 2, tone, active: false, halo: false, quiet: true });
+      conduits.push({
+        id: `${direction}:${idx}`,
+        from: isFanout ? { x: 0, y: midY } : { x: 0, y },
+        to: isFanout ? { x: width, y } : { x: width, y: midY },
         kind: isFanout ? "lead" : "synth",
         tone: isFanout ? tone : "ok",
-        active: !reducedMotion,
-        bidirectional: isFanout,
-        phaseOffset: (isFanout ? 0 : 0.35) + idx * 0.24,
-        gateAt: isFanout ? 0.32 : 0.68,
-      };
+        sourceTone: isFanout ? "brand" : tone,
+        level: WIRED_LEVEL,
+        fromPort: isFanout ? "trunk" : port,
+        toPort: isFanout ? port : "trunk",
+        ...(rowCenters.length > 1 ? {} : { gateAt: 0.5 }),
+      });
     });
-
-    const nodes: SynapticNodeItem[] = [
-      {
-        x: gateX,
-        y: midY,
-        r: 2.1,
-        tone: isFanout ? "cyber" : "ok",
-        active: !reducedMotion,
-        halo: true,
-      },
-    ];
-    return { conduits, nodes };
-  }, [empty, isFanout, midY, reducedMotion, rowCenters, rowTones]);
-
-  const specRef = useRef(spec);
-  specRef.current = spec;
-  const [redrawTick, setRedrawTick] = useState(0);
-  const specSignature = `${empty}:${direction}:${totalHeight}:${rowCenters.join(",")}:${rowTones.join(",")}`;
-  useEffect(() => {
-    if (empty || reducedMotion) {
-      setRedrawTick((n) => (n + 1) % 1000);
-    }
-  }, [empty, reducedMotion, specSignature]);
-
-  const onDrawCanvas2D = useCallback((ctx: CanvasRenderingContext2D, frame: ProceduralCanvasFrame) => {
-    const current = specRef.current;
-    drawSynapticField2D(ctx, {
-      width: frame.width,
-      height: frame.height,
-      timeSec: frame.elapsedSec,
-      conduits: current.conduits,
-      nodes: current.nodes,
-      darkTheme: isDarkThemeActive(),
-      reducedMotion: frame.reducedMotion,
-      quality: frame.quality,
-    });
-  }, []);
-
-  const isAnimating = !empty && !reducedMotion;
+    field.current?.sync({ conduits, nodes, cards: beside });
+    // The signature stands for everything read above.
+  }, [signature]);
 
   return (
     <div
       aria-hidden="true"
       data-bus-direction={direction}
       style={{ height: `${totalHeight}px` }}
-      className={cn(
-        "orch-flow-bus orch-synapse-bus relative w-[28px] shrink-0 overflow-visible",
-        className,
-      )}
+      className={cn("orch-flow-bus orch-synapse-bus relative z-[2] w-[28px] shrink-0 overflow-visible", className)}
     >
-      <ProceduralCanvas
-        prefer2D
-        width={width}
-        height={totalHeight}
-        active={isAnimating}
-        priority={isAnimating ? 1 : (redrawTick % 2) * 0.001}
-        onDrawCanvas2D={onDrawCanvas2D}
-        className="block size-full"
-      />
+      <SynapticField ref={field} grow bleed={BLEED} />
       {capabilities.tier === "static" ? (
         <svg
           viewBox={`0 0 ${width} ${totalHeight}`}
@@ -210,17 +162,12 @@ function SynapseStageBus({
             />
           ) : (
             rowCenters.map((y, idx) => {
-              const trunkX = isFanout ? 0 : width;
-              const branchX = isFanout ? width : 0;
-              const gateX = isFanout ? 9 : width - 9;
-              const ctrlX = isFanout ? 18 : width - 18;
-              const pathD = isFanout
-                ? `M ${trunkX} ${midY} L ${gateX} ${midY} C ${ctrlX} ${midY}, ${ctrlX} ${y}, ${branchX} ${y}`
-                : `M ${branchX} ${y} C ${ctrlX} ${y}, ${ctrlX} ${midY}, ${gateX} ${midY} L ${trunkX} ${midY}`;
+              const from = isFanout ? midY : y;
+              const to = isFanout ? y : midY;
               return (
                 <path
                   key={`s-${idx}`}
-                  d={pathD}
+                  d={`M 0 ${from} C 19 ${from}, 9 ${to}, ${width} ${to}`}
                   stroke={isFanout ? modeStrokeVar(rowTones[idx] ?? "read") : "var(--ok)"}
                   strokeWidth="1.25"
                   strokeOpacity="0.65"
@@ -236,9 +183,8 @@ function SynapseStageBus({
 }
 
 /**
- * Compact vertical synaptic-transistor cascade bus shown below 600px (e.g. split-pane desktop
- * with Run Monitor open, or narrow viewports), supporting both Lead -> Specialists fan-out
- * and Specialists -> Emergence Synthesis convergence with zero squishing.
+ * The same fibres where the stage is stacked (below 600px: a split pane beside the Run Monitor, a narrow window): from
+ * the Lead down to one or two columns of specialists, and from them down to Synthesis.
  */
 function VerticalSynapticBus({
   direction = "fanout",
@@ -253,107 +199,66 @@ function VerticalSynapticBus({
   hasTwoCols: boolean;
   className?: string;
 }) {
-  const reducedMotion = useReducedMotionPreference();
   const capabilities = useRenderCapabilities();
   const isFanout = direction === "fanout";
+  const host = useRef<HTMLDivElement>(null);
+  const field = useRef<SynapticFieldHandle>(null);
 
-  const drawSpec = useMemo(() => {
-    const leftC = conduitToneFor(leftTone);
-    const rightC = rightTone ? conduitToneFor(rightTone) : leftC;
-    return { isFanout, hasTwoCols, leftC, rightC };
-  }, [isFanout, hasTwoCols, leftTone, rightTone]);
-
-  const specRef = useRef(drawSpec);
-  specRef.current = drawSpec;
-  const [redrawTick, setRedrawTick] = useState(0);
-  useEffect(() => {
-    if (reducedMotion) {
-      setRedrawTick((n) => (n + 1) % 1000);
-    }
-  }, [reducedMotion, direction, leftTone, rightTone, hasTwoCols]);
-
-  const onDrawCanvas2D = useCallback((ctx: CanvasRenderingContext2D, frame: ProceduralCanvasFrame) => {
-    const { width, height } = frame;
-    const { isFanout: fanout, hasTwoCols: twoCols, leftC, rightC } = specRef.current;
-    const midX = width * 0.5;
-    const leftX = twoCols ? width * 0.25 : midX;
-    const rightX = width * 0.75;
-    const topY = 2;
-    const botY = Math.max(6, height - 2);
-    const gateY = fanout ? height * 0.42 : height * 0.58;
-
-    const conduits: SynapticConduitItem[] = [
-      {
-        from: { x: fanout ? midX : leftX, y: topY },
-        to: { x: fanout ? leftX : midX, y: botY },
-        kind: fanout ? "lead" : "synth",
-        tone: fanout ? leftC : "ok",
-        active: !frame.reducedMotion,
-        gateAt: fanout ? 0.35 : 0.65,
-      },
-    ];
-    const nodes: SynapticNodeItem[] = [
-      { x: midX, y: fanout ? topY : botY, r: 2, tone: fanout ? "brand" : "ok", active: !frame.reducedMotion, halo: false },
-      { x: leftX, y: fanout ? botY : topY, r: 2, tone: leftC, active: !frame.reducedMotion, halo: false },
-    ];
-    if (twoCols) {
-      conduits.push({
-        from: { x: fanout ? midX : rightX, y: topY },
-        to: { x: fanout ? rightX : midX, y: botY },
-        kind: fanout ? "lead" : "synth",
-        tone: fanout ? rightC : "ok",
-        active: !frame.reducedMotion,
-        phaseOffset: 0.42,
-        gateAt: fanout ? 0.35 : 0.65,
-      });
-      nodes.push({ x: rightX, y: fanout ? botY : topY, r: 2, tone: rightC, active: !frame.reducedMotion, halo: false });
-    }
-    nodes.push({
-      x: midX,
-      y: gateY,
-      r: 2,
-      tone: fanout ? "cyber" : "ok",
-      active: !frame.reducedMotion,
-      halo: true,
-    });
-
-    drawSynapticField2D(ctx, {
-      width,
-      height,
-      timeSec: frame.elapsedSec,
-      conduits,
-      nodes,
-      darkTheme: isDarkThemeActive(),
-      reducedMotion: frame.reducedMotion,
-      quality: frame.quality,
-    });
-  }, []);
+  useIsomorphicLayoutEffect(() => {
+    const el = host.current;
+    if (!el) return undefined;
+    const lay = () => {
+      const width = el.clientWidth;
+      const height = el.clientHeight;
+      if (width <= 0 || height <= 0) return;
+      const midX = width / 2;
+      const cols = hasTwoCols ? [width * 0.25, width * 0.75] : [midX];
+      const tones = [conduitToneFor(leftTone), conduitToneFor(rightTone ?? leftTone)];
+      const conduits: SynapticConduitItem[] = cols.map((x, i) => ({
+        id: `${direction}:${i}`,
+        axis: "y",
+        from: isFanout ? { x: midX, y: 0 } : { x, y: 0 },
+        to: isFanout ? { x, y: height } : { x: midX, y: height },
+        kind: isFanout ? "lead" : "synth",
+        tone: isFanout ? (tones[i] as ConduitTone) : "ok",
+        sourceTone: isFanout ? "brand" : (tones[i] as ConduitTone),
+        level: WIRED_LEVEL,
+      }));
+      const nodes: SynapticNodeItem[] = [
+        { id: "trunk", x: midX, y: isFanout ? 0 : height, r: 2.2, tone: isFanout ? "brand" : "ok", active: true, halo: false },
+        ...cols.map((x, i) => ({ id: `col${i}`, x, y: isFanout ? height : 0, r: 2, tone: tones[i] as ConduitTone, active: false, halo: false, quiet: true })),
+      ];
+      const cards: FieldCard[] = [
+        { x: -BLEED, y: -BLEED * 2, w: width + BLEED * 2, h: BLEED * 2, r: 0 },
+        { x: -BLEED, y: height, w: width + BLEED * 2, h: BLEED * 2, r: 0 },
+      ];
+      field.current?.sync({ conduits, nodes, cards });
+    };
+    lay();
+    if (typeof ResizeObserver === "undefined") return undefined;
+    const observer = new ResizeObserver(lay);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [direction, hasTwoCols, isFanout, leftTone, rightTone]);
 
   const leftPath = isFanout
     ? hasTwoCols
-      ? "M 140 2 L 140 10 C 140 16, 70 14, 70 22"
+      ? "M 140 2 C 140 16, 70 10, 70 22"
       : "M 140 2 L 140 22"
     : hasTwoCols
-      ? "M 70 2 C 70 12, 140 10, 140 14 L 140 22"
+      ? "M 70 2 C 70 14, 140 8, 140 22"
       : "M 140 2 L 140 22";
-  const rightPath = isFanout
-    ? "M 140 2 L 140 10 C 140 16, 210 14, 210 22"
-    : "M 210 2 C 210 12, 140 10, 140 14 L 140 22";
+  const rightPath = isFanout ? "M 140 2 C 140 16, 210 10, 210 22" : "M 210 2 C 210 14, 140 8, 140 22";
 
   return (
     <div
+      ref={host}
       aria-hidden="true"
       data-vertical-direction={direction}
       data-vertical-cols={hasTwoCols ? "2" : "1"}
-      className={cn("orch-flow-bus-vertical relative h-[22px] w-full overflow-hidden", className ?? "block @min-[600px]:hidden")}
+      className={cn("orch-flow-bus-vertical relative z-[2] h-[22px] w-full", className ?? "block @min-[600px]:hidden")}
     >
-      <ProceduralCanvas
-        prefer2D
-        active={!reducedMotion}
-        priority={!reducedMotion ? 1 : (redrawTick % 2) * 0.001}
-        onDrawCanvas2D={onDrawCanvas2D}
-        className="block size-full"
-      />
+      <SynapticField ref={field} grow bleed={BLEED} />
       {capabilities.tier === "static" ? (
         <svg viewBox="0 0 280 24" preserveAspectRatio="none" fill="none" className="pointer-events-none absolute inset-0 size-full">
           <path d={leftPath} stroke={isFanout ? modeStrokeVar(leftTone) : "var(--ok)"} strokeWidth="1.25" strokeOpacity="0.6" strokeLinecap="round" />
@@ -397,7 +302,7 @@ function ExecutorChipNode({
       data-executor-key={item.agentKey}
       data-executor-callsign={item.callsign}
       className={cn(
-        "orch-exec-node group relative flex min-w-0 flex-col justify-center gap-0.5 rounded-[10px] border border-line/75 bg-raised/92 px-2 transition-[border-color,background-color,box-shadow] duration-150",
+        "orch-exec-node nucleus group relative flex min-w-0 flex-col justify-center gap-0.5 rounded-[10px] px-2",
         compact ? "h-[38px]" : "h-[40px] px-2.5",
         className,
       )}
@@ -511,9 +416,10 @@ export function OrchestratorBar() {
       type="button"
       onClick={openStudio}
       className={cn(
-        "orch-flow-lead group relative flex shrink-0 items-center gap-2 rounded-xl border border-brand-line/65 bg-raised/95 px-2.5 text-left transition-[border-color,box-shadow] duration-200 hover:border-brand",
+        "orch-flow-lead nucleus group relative flex shrink-0 items-center gap-2 rounded-xl px-2.5 text-left",
         count >= 2 ? "h-[46px] @min-[600px]:w-[126px] @min-[670px]:w-[136px]" : "h-[40px] @min-[600px]:w-[136px]",
       )}
+      data-node="lead"
       title={`Orchestrator Lead: ${leadLabel} — click to configure`}
     >
       <span aria-hidden="true" className="orch-lead-port orch-lead-port-r hidden @min-[600px]:block" />
@@ -536,7 +442,8 @@ export function OrchestratorBar() {
     <button
       type="button"
       onClick={openStudio}
-      className="orch-flow-synth group relative hidden h-[46px] w-[80px] shrink-0 flex-col items-center justify-center rounded-xl border border-ok/40 bg-raised/92 px-2 text-center transition-[border-color,box-shadow] duration-200 hover:border-ok/75 @min-[600px]:flex @min-[670px]:w-[88px]"
+      className="orch-flow-synth nucleus group relative hidden h-[46px] w-[80px] shrink-0 flex-col items-center justify-center rounded-xl px-2 text-center @min-[600px]:flex @min-[670px]:w-[88px]"
+      data-node="synthesis"
       title={`Emergent Synthesis (${strategyLabel} · ${draft.verificationPolicy}) — click to tune strategy`}
     >
       <span aria-hidden="true" className="orch-lead-port orch-lead-port-l" />
@@ -552,7 +459,8 @@ export function OrchestratorBar() {
     <button
       type="button"
       onClick={openStudio}
-      className="orch-flow-synth flex h-[30px] items-center justify-center gap-2 rounded-xl border border-ok/35 bg-raised/90 px-3 text-center transition-[border-color,box-shadow] duration-200 hover:border-ok/70 @min-[600px]:hidden"
+      className="orch-flow-synth nucleus flex h-[30px] items-center justify-center gap-2 rounded-xl px-3 text-center @min-[600px]:hidden"
+      data-node="synthesis"
       title={`Emergent Synthesis (${strategyLabel} · ${draft.verificationPolicy}) — click to tune strategy`}
     >
       <span className="size-1.5 rounded-full bg-ok" aria-hidden="true" />
@@ -574,7 +482,7 @@ export function OrchestratorBar() {
       <div className="flex min-w-0 items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
           <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[10px] font-semibold tracking-[0.12em] text-brand-text uppercase">
-            <span className="size-1.5 rounded-full bg-brand shadow-[0_0_6px_color-mix(in_oklch,var(--brand)_60%,transparent)]" aria-hidden="true" />
+            <span className="size-1.5 rounded-full bg-brand shadow-[0_0_6px_color-mix(in_oklab,var(--brand)_60%,transparent)]" aria-hidden="true" />
             Orchestrator
           </span>
 
@@ -761,7 +669,7 @@ export function OrchestratorBar() {
           ) : (
             <div
               data-parallel-stage="true"
-              className="orch-parallel-stage relative min-w-0 flex-1 rounded-xl border border-cyber/25 bg-sunken/35 p-[5px] shadow-[var(--rim-top)]"
+              className="orch-parallel-stage relative min-w-0 flex-1 rounded-xl border border-transparent bg-sunken/35 p-[5px] shadow-well"
             >
               {/* Border-docked bank synaptic pins aligned pixel-for-pixel with left & right SVG conduits */}
               {rowCenters.map((y, rIdx) => (

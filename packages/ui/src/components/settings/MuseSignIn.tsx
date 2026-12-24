@@ -120,7 +120,7 @@ export function DeviceLoginModal() {
                   <li>
                     <span className="text-fg">{device.code ? "Check or enter this code, then approve access." : "Approve Muse Code access in the browser."}</span>
                     {device.code ? (
-                      <div className="mt-2 flex w-fit max-w-full items-center gap-3 rounded-lg border border-line bg-sunken py-2 pr-2 pl-3 shadow-[var(--rim-top)]">
+                      <div className="mt-2 flex w-fit max-w-full items-center gap-3 rounded-lg border border-transparent bg-sunken py-2 pr-2 pl-3 shadow-well">
                         <code className="break-all font-mono text-lg tracking-wide text-fg" aria-label={`Sign-in code: ${device.code}`}>{device.code}</code>
                         <CopyButton text={device.code} label="Copy sign-in code" />
                       </div>

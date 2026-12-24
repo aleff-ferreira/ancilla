@@ -104,7 +104,7 @@ export function FilesPanel(props: { sessionId: string; cwd: string }) {
     <aside
       aria-label="Files"
       style={{ width: `min(${filesPanelWidth}px, 70%)` }}
-      className="relative flex h-full shrink-0 flex-col border-l border-line bg-bg"
+      className="ancilla-dock relative flex h-full shrink-0 flex-col border-l border-line"
     >
       <ResizeHandle />
       <header
@@ -324,7 +324,7 @@ function FileSearchInput({
   onActivateFirst: () => void;
 }) {
   return (
-    <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md bg-sunken px-2 text-sm shadow-[0_0_0_1px_var(--border)] focus-within:shadow-[0_0_0_1px_var(--focus-ring)]">
+    <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md bg-sunken px-2 text-sm shadow-well focus-within:shadow-[0_0_0_1px_var(--focus-ring)]">
       {isPending ? (
         <Spinner size={12} className="shrink-0" />
       ) : (
@@ -995,7 +995,7 @@ function SourceView({
           type="button"
           aria-pressed={lineWrapEnabled}
           onClick={() => setLineWrapEnabled((prev) => !prev)}
-          className="rounded bg-sunken/90 px-1.5 py-0.5 text-2xs text-subtle backdrop-blur hover:text-fg"
+          className="rounded bg-sunken/90 px-1.5 py-0.5 text-2xs text-subtle backdrop-blur hover:text-fg shadow-tag"
         >
           {lineWrapEnabled ? "No wrap" : "Wrap"}
         </button>

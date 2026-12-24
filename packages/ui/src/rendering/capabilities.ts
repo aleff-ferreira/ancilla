@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { getEffectsPreference, subscribeEffectsPreference } from "./effects.js";
 
 export type RenderTier = "webgpu" | "webgl2" | "canvas2d" | "static";
 
@@ -79,6 +80,7 @@ const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 const FORCED_COLORS_QUERY = "(forced-colors: active)";
 
 let webgl2Probed: boolean | null = null;
+let webgl2Software = false;
 let webgpuSupported: boolean | null = null;
 let webgpuCompositingVerified: boolean | null = null;
 let webgpuProbeStarted = false;
@@ -99,6 +101,19 @@ function readMediaMatch(query: string): boolean {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
   try {
     return window.matchMedia(query).matches;
+  } catch {
+    return false;
+  }
+}
+
+/** WebGL drawn by the CPU (no usable GPU, a virtual machine, a blocked driver) takes the cores local inference runs on. */
+const SOFTWARE_RENDERERS = /swiftshader|llvmpipe|softpipe|software|basic render/i;
+
+function isSoftwareRenderer(gl: WebGL2RenderingContext): boolean {
+  try {
+    const info = gl.getExtension("WEBGL_debug_renderer_info");
+    const name = info ? String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL) ?? "") : String(gl.getParameter(gl.RENDERER) ?? "");
+    return SOFTWARE_RENDERERS.test(name);
   } catch {
     return false;
   }
@@ -126,6 +141,7 @@ function probeWebGL2(): boolean {
       webgl2Probed = false;
       return false;
     }
+    webgl2Software = isSoftwareRenderer(gl);
     const lose = gl.getExtension("WEBGL_lose_context");
     lose?.loseContext();
     webgl2Probed = true;
@@ -379,19 +395,23 @@ function bindEnvironmentListeners(): void {
 
   listenQuery(REDUCED_MOTION_QUERY);
   listenQuery(FORCED_COLORS_QUERY);
+  subscribeEffectsPreference(notifySubscribers);
   window.addEventListener("resize", notifySubscribers, { passive: true });
 }
 
 function computeCapabilities(): RenderCapabilities {
   if (typeof window === "undefined") return SSR_CAPABILITIES;
   bindEnvironmentListeners();
-  scheduleWebGPUProbe();
 
+  const effects = getEffectsPreference();
   const dpr = Math.min(2, Math.max(1, Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1));
-  const reducedMotion = readMediaMatch(REDUCED_MOTION_QUERY);
+  const reducedMotion = effects === "calm" || readMediaMatch(REDUCED_MOTION_QUERY);
   const forcedColors = readMediaMatch(FORCED_COLORS_QUERY);
+  const hasWebGL2 = probeWebGL2() && (!webgl2Software || effects === "full");
+  // WebGL2 draws everything here through one context. A WebGPU device would cost memory and start-up time next to it for
+  // the same picture, so one is asked for only where WebGL2 is missing altogether.
+  if (webgl2Probed === false) scheduleWebGPUProbe();
   const hasWebGPU = Boolean(webgpuSupported);
-  const hasWebGL2 = probeWebGL2();
 
   let tier: RenderTier = "static";
   if (forcedColors) {
@@ -432,6 +452,11 @@ export function getRenderCapabilities(): RenderCapabilities {
     cachedSnapshot = computeCapabilities();
   }
   return cachedSnapshot;
+}
+
+/** True when this machine's WebGL is emulated on the CPU, so the 2D versions are drawn unless the user asks for all of it. */
+export function hasSoftwareWebGL(): boolean {
+  return webgl2Software;
 }
 
 /** Reactive subscription to hardware render tier, clamped DPR, reduced motion, and forced colors. */

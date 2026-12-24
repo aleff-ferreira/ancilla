@@ -43,7 +43,7 @@ export function PlanMeter() {
   useEffect(() => startPlanPolling(controller, document), [controller]);
   const title = choices.find((choice) => choice.id === accountId)?.name ?? "Default login";
   return (
-    <section aria-label="Muse subscription" className="rounded-xl bg-raised px-4 py-3.5 shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)]">
+    <section aria-label="Muse subscription" className="rounded-xl bg-raised px-4 py-3.5 shadow-plate">
       <div className="flex flex-wrap items-center gap-2">
         <GaugeIcon size={15} className="shrink-0 text-subtle" />
         <h2 className="min-w-0 text-sm font-medium text-fg">Muse subscription</h2>
@@ -119,7 +119,7 @@ function MissingQuota(props: { loading?: boolean; status: PlanAccountUsage["stat
   return (
     <div className="mt-3 grid gap-3 @min-[520px]:grid-cols-2">
       {["Usage window", "Weekly limit"].map((label) => (
-        <div key={label} className="rounded-lg border border-line/80 bg-sunken/35 px-3 py-2.5">
+        <div key={label} className="rounded-lg border border-line/80 bg-sunken/35 px-3 py-2.5 shadow-well">
           <p className="text-xs text-muted">{label}</p>
           <p className="mt-1 text-sm text-subtle">{message}</p>
         </div>
@@ -161,7 +161,7 @@ export function MeterDetails(props: { view: PlanView; title: string; saved?: boo
 function MeterRow(props: { row: PlanRow; reportedBy: string }) {
   const { row, reportedBy } = props;
   return (
-    <div className="min-w-0 rounded-lg border border-line/80 bg-sunken/35 px-3 py-2.5">
+    <div className="min-w-0 rounded-lg border border-line/80 bg-sunken/35 px-3 py-2.5 shadow-well">
       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs">
         <span className="text-muted">{row.label}</span>
         <span className="flex-1" />
@@ -226,7 +226,7 @@ export function AccountMeters() {
   if (others.length === 0) return null;
   return (
     <div className="mb-6 grid gap-3">
-      {others.map(({ id, name, account }) => <section key={id ?? ""} aria-label={`${name} subscription`} className="rounded-xl bg-raised px-4 py-3.5 shadow-[inset_0_1px_0_oklch(1_0_0/0.06),0_0_0_1px_var(--border)]">
+      {others.map(({ id, name, account }) => <section key={id ?? ""} aria-label={`${name} subscription`} className="rounded-xl bg-raised px-4 py-3.5 shadow-plate">
         <AccountDetails account={account} title={name} now={now} />
       </section>)}
     </div>

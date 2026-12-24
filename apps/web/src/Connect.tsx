@@ -83,7 +83,7 @@ export function Connect({ onDone }: { onDone: () => void }): ReactElement {
         <h1 className="text-lg font-semibold tracking-[-0.01em] text-fg">{"Connect to a daemon"}</h1>
         <p className="mt-1 text-xs text-pretty text-muted" id="daemon-connect-desc">
           Leave the address empty to use the server that served this page. A daemon elsewhere has to be started with{" "}
-          <code className="mx-1 inline-block max-w-full rounded bg-sunken px-1 py-0.5 font-mono text-2xs [overflow-wrap:anywhere]">--allow-origin {window.location.origin}</code>{" "}
+          <code className="mx-1 inline-block max-w-full rounded bg-sunken px-1 py-0.5 font-mono text-2xs [overflow-wrap:anywhere] shadow-tag">--allow-origin {window.location.origin}</code>{" "}
           {"and, unless it is on this machine, reached over HTTPS."}
         </p>
         <form className="mt-5 flex flex-col gap-3" onSubmit={(e) => void handleSubmit(e)}>
@@ -96,7 +96,7 @@ export function Connect({ onDone }: { onDone: () => void }): ReactElement {
               value={targetAddress}
               onChange={(e) => setTargetAddress(e.target.value)}
               placeholder={"https://box.example:3127"}
-              className="h-9 rounded-lg bg-sunken px-3 text-sm text-fg shadow-[0_0_0_1px_var(--border-strong)] outline-none focus-visible:shadow-[0_0_0_2px_var(--focus-ring)]"
+              className="h-9 rounded-lg bg-sunken px-3 text-sm text-fg shadow-well outline-none focus-visible:shadow-[0_0_0_2px_var(--focus-ring)]"
             />
           </label>
           <label className="flex flex-col gap-1" htmlFor="daemon-token-input">
@@ -108,7 +108,7 @@ export function Connect({ onDone }: { onDone: () => void }): ReactElement {
               value={authToken}
               onChange={(e) => setAuthToken(e.target.value)}
               placeholder={"Only if the daemon was started with --token"}
-              className="h-9 rounded-lg bg-sunken px-3 text-sm text-fg shadow-[0_0_0_1px_var(--border-strong)] outline-none focus-visible:shadow-[0_0_0_2px_var(--focus-ring)]"
+              className="h-9 rounded-lg bg-sunken px-3 text-sm text-fg shadow-well outline-none focus-visible:shadow-[0_0_0_2px_var(--focus-ring)]"
             />
           </label>
           {errorMessage ? (
@@ -121,7 +121,7 @@ export function Connect({ onDone }: { onDone: () => void }): ReactElement {
             aria-label="Connect to daemon"
             disabled={isVerifying}
             aria-busy={isVerifying}
-            className="mt-1 h-9 rounded-lg bg-brand text-sm font-medium text-brand-fg shadow-[var(--rim-top),0_2px_10px_-2px_color-mix(in_oklch,var(--brand)_45%,transparent)] transition-[background-color,transform,opacity] duration-100 hover:bg-brand-hover active:scale-[0.985] disabled:opacity-60"
+            className="mt-1 h-9 rounded-lg bg-brand text-sm font-medium text-brand-fg shadow-[var(--rim-top),0_2px_10px_-2px_color-mix(in_oklab,var(--brand)_45%,transparent)] transition-[background-color,transform,opacity] duration-100 hover:bg-brand-hover active:scale-[0.985] disabled:opacity-60"
           >{isVerifying ? "Verifying..." : "Connect"}</button>
         </form>
       </div>

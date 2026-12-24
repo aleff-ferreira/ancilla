@@ -177,7 +177,7 @@ function RequestContent({ item }: { item: ActivityItemVM }) {
         <b className="font-medium text-fg">{actor} wants to {promptAction}</b>
       </span>
       {item.sub && (
-        <code className="min-w-0 truncate rounded-[5px] bg-sunken px-1.5 py-px font-mono text-[11.5px] text-fg shadow-[0_0_0_1px_var(--border)]">
+        <code className="min-w-0 truncate rounded-[5px] bg-sunken px-1.5 py-px font-mono text-[11.5px] text-fg shadow-well">
           {item.sub}
         </code>
       )}
@@ -297,7 +297,7 @@ export function ActivityItem(props: ActivityItemProps) {
       </div>
 
       {tailSnippet && (
-        <div className={cn("mt-0.5 ml-6 flex items-center gap-2 overflow-hidden rounded-md bg-sunken px-2 py-1 font-mono text-[11.5px] leading-4 whitespace-nowrap text-muted shadow-[0_0_0_1px_var(--border)]")}>
+        <div className={cn("mt-0.5 ml-6 flex items-center gap-2 overflow-hidden rounded-md bg-sunken px-2 py-1 font-mono text-[11.5px] leading-4 whitespace-nowrap text-muted shadow-well")}>
           <span className={cn("shrink-0 text-subtle")} aria-hidden>›</span>
           <span className={cn("min-w-0 truncate")}>{tailSnippet}</span>
         </div>

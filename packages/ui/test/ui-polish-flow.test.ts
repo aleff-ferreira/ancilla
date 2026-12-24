@@ -354,37 +354,41 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
     assert.match(css, /\.composer-shell\s*\{[\s\S]*overflow:\s*hidden/);
   });
 
-  it("renders Synaptic Silicon Neural Orb with hexagonal die, 6 dendritic-transistor traces, CSS-synchronized terminals, and zero SMIL or atom ellipses", () => {
+  it("renders the loader as a still silicon die with light moved over it by the compositor alone", () => {
     const html = renderToStaticMarkup(createElement(PixelLoader));
     assert.match(html, /viewBox="0 0 32 32"/);
     assert.doesNotMatch(html, /<ellipse/, "loading orb must be synaptic-transistor inspired rather than Bohr atom ellipses");
     assert.doesNotMatch(html, /<animate/, "PixelLoader must avoid SMIL animate/animateMotion elements");
     for (const cls of [
       "pixel-loader-halo",
-      "pixel-loader-ripple",
-      "pixel-loader-ripple-b",
       "pixel-loader-ring",
-      "pixel-loader-perim-cw",
-      "pixel-loader-perim-ccw",
       "pixel-loader-lattice",
       "pixel-loader-synapse-net",
       "pixel-loader-trace-0",
       "pixel-loader-trace-5",
       "pixel-loader-terminals",
-      "pixel-loader-terminal-glow",
       "pixel-loader-node-0",
       "pixel-loader-node-5",
       "pixel-loader-gate",
       "pixel-loader-core",
+      "pixel-loader-edge",
+      "pixel-loader-net",
     ]) {
       assert.match(html, new RegExp(`class="[^"]*${cls}`), `Missing synaptic orb layer ${cls}`);
     }
-    // Every peripheral synaptic terminal uses CSS phase-offset glow with zero SMIL circles parked at (0,0)
-    const terminalGlows = html.match(/<circle[^>]*class="pixel-loader-terminal-glow"[^>]*>/g) ?? [];
-    assert.equal(terminalGlows.length, 6, "synaptic orb should render 6 terminal glow nodes");
-    // Incandescent soma core uses its dedicated centered radial gradient
-    assert.match(html, /id="ancilla-pl-st-[^"]+"/);
-    assert.match(html, /fill="url\(#ancilla-pl-st-[^"]+\)"/);
+    assert.equal((html.match(/class="pixel-loader-node-\d"/g) ?? []).length, 6, "the die has six terminals");
+
+    // The die inside the SVG is painted once: nothing in it is animated, so a loader costs no style or paint per frame.
+    const css = loadThemeCss();
+    const animated = [...css.matchAll(/([^{}]+)\{([^{}]*animation:[^{}]*)\}/g)].filter((m) => /pixel-loader/.test(m[1]!) && !/animation:\s*none/.test(m[2]!)).map((m) => m[1]!.trim());
+    assert.ok(animated.length >= 5);
+    for (const selector of animated) {
+      assert.match(selector, /^\.pixel-loader-(halo|light\.[ab]|front|core)$/, `${selector} would animate something the compositor cannot move by itself`);
+    }
+    for (const name of ["ancilla-soma-fire", "ancilla-core-pulse", "ancilla-halo-breathe"]) {
+      const body = css.slice(css.indexOf(`@keyframes ${name} {`)).split("\n}\n")[0]!;
+      for (const property of body.matchAll(/^\s+([a-z-]+):/gm)) assert.match(property[1]!, /^(transform|opacity)$/, `${name} may only change transform and opacity`);
+    }
 
     // Reduced-motion equilibrium sets data-reduced-motion="true" on PixelLoader root
     const origWindow = (globalThis as { window?: unknown }).window;
@@ -767,11 +771,9 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
     assert.match(css, /\.monitor-progress-spark/);
     assert.match(css, /\.monitor-share-sweep/);
 
-    // 1. PixelLoader uses pathLength="100" seam-free perimeter & axonal traces + CSS terminal glow pulses
-    const orbHtml = renderToStaticMarkup(createElement(PixelLoader));
-    assert.match(orbHtml, /pathLength="100"/);
-    assert.match(orbHtml, /<radialGradient id="ancilla-pl-tc-[^"]+" cx="16" cy="16" r="14" gradientUnits="userSpaceOnUse"/);
-    assert.match(orbHtml, /pixel-loader-terminal-glow/);
+    // 1. The loader's light runs behind masks cut to the die's own lines
+    assert.match(css, /--die-edge:\s*url\("data:image\/svg\+xml,/);
+    assert.match(css, /--die-net:\s*url\("data:image\/svg\+xml,/);
 
     // 2. NeuralTopologyGraph renders unified planar Left-to-Right Lead -> All 1..8 Specialists -> Synthesis
     //    via ProceduralCanvas + collision-free DOM node cards in exact user roster order

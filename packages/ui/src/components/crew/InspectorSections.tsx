@@ -1231,7 +1231,7 @@ function PendingStateCallout({
   const actor = agent.actor ?? "Muse";
   if (agent.pending === "retry") {
     return (
-      <div className={cn(CALLOUT_FRAME_CLASS, "bg-sunken shadow-[inset_0_0_0_1px_var(--border)]")} role="status">
+      <div className={cn(CALLOUT_FRAME_CLASS, "bg-sunken shadow-well")} role="status">
         <div className="flex items-center gap-[7px] font-medium text-fg">
           <ArrowCounterClockwiseIcon size={14} className="text-cyber-text" />
           Retrying · attempt {agent.attempt + 1} starting
@@ -1241,7 +1241,7 @@ function PendingStateCallout({
     );
   }
   return (
-    <div className={cn(CALLOUT_FRAME_CLASS, "bg-sunken shadow-[inset_0_0_0_1px_var(--border)]")} role="status">
+    <div className={cn(CALLOUT_FRAME_CLASS, "bg-sunken shadow-well")} role="status">
       <div className="flex items-center gap-[7px] font-medium text-fg">
         <StopCircleIcon size={14} className="text-subtle" />
         Stopping…
@@ -1301,7 +1301,7 @@ function FailureStateCallout({
 
   return (
     <div
-      className={cn(CALLOUT_FRAME_CLASS, "bg-danger-soft shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--danger)_24%,transparent)]")}
+      className={cn(CALLOUT_FRAME_CLASS, "bg-danger-soft shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--danger)_24%,transparent)]")}
       data-callout="failed"
     >
       <div className="flex items-center gap-[7px] font-medium text-fg">
@@ -1386,7 +1386,7 @@ function SilenceStateCallout({
 
   return (
     <div
-      className={cn(CALLOUT_FRAME_CLASS, "bg-sunken shadow-[inset_0_0_0_1px_var(--border)]")}
+      className={cn(CALLOUT_FRAME_CLASS, "bg-sunken shadow-well")}
       data-callout="no-update"
     >
       <div className="flex items-center gap-[7px] font-medium text-fg">
@@ -1654,7 +1654,7 @@ export function HonestyNote(props: {
 
   return (
     <div
-      className="mx-4 mt-3 flex items-start gap-2 rounded-[10px] bg-sunken px-3 py-[9px] text-xs leading-[18px] text-muted shadow-[inset_0_0_0_1px_var(--border)]"
+      className="mx-4 mt-3 flex items-start gap-2 rounded-[10px] bg-sunken px-3 py-[9px] text-xs leading-[18px] text-muted shadow-well"
       data-honesty=""
     >
       <EyeSlashIcon size={14} className="mt-0.5 shrink-0 text-subtle" />

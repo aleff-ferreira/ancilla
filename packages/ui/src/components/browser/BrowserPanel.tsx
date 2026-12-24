@@ -283,7 +283,7 @@ export function BrowserPanel() {
       style={{ width }}
       className={cn(
         "@container flex h-full shrink-0 flex-col outline-none",
-        overlay ? "absolute inset-y-0 right-0 z-[var(--z-overlay)] bg-raised shadow-pop" : "relative border-l border-line bg-bg",
+        overlay ? "absolute inset-y-0 right-0 z-[var(--z-overlay)] bg-raised shadow-pop" : "ancilla-dock relative border-l border-line",
       )}
     >
       {overlay ? null : <PanelResize label="Resize the Browser panel" />}
@@ -399,7 +399,7 @@ export function TabStrip(props: { tabs: PaneTab[]; active: string | null; onNew(
                 selected ? "bg-raised font-medium text-fg shadow-btn" : "text-muted hover:bg-hover/70 hover:text-fg",
               )}
             >
-              {tab.loading ? <span aria-hidden="true" className="attention-pulse size-1.5 shrink-0 rounded-full bg-accent shadow-[0_0_0_2px_color-mix(in_oklch,var(--accent)_18%,transparent),0_0_6px_color-mix(in_oklch,var(--accent)_55%,transparent)]" /> : null}
+              {tab.loading ? <span aria-hidden="true" className="attention-pulse size-1.5 shrink-0 rounded-full bg-accent shadow-[0_0_0_2px_color-mix(in_oklab,var(--accent)_18%,transparent),0_0_6px_color-mix(in_oklab,var(--accent)_55%,transparent)]" /> : null}
               <button type="button" role="tab" aria-selected={selected} title={tabLabel(tab)} onClick={() => props.onSwitch(tab.id)} className="min-w-0 flex-1 truncate text-left">
                 {tabLabel(tab)}
               </button>
@@ -469,7 +469,7 @@ export function Toolbar(props: { tab: PaneTab | undefined; disabled: boolean; on
               e.currentTarget.blur();
             }
           }}
-          className="h-7 w-full rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50"
+          className="h-7 w-full rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50 shadow-well"
         />
       </form>
       <Tip label="Open in my browser">
@@ -532,7 +532,7 @@ export function DialogBox(props: { dialog: PaneDialog; onAnswer(accept: boolean,
         <h2 className="mb-1 text-xs font-semibold tracking-[0.02em] text-muted uppercase">{DIALOG_TITLE[dialog.kind] ?? "This page says"}</h2>
         <p className="mb-3 break-words whitespace-pre-wrap text-fg">{dialog.message || (leave ? "Changes you made may not be saved." : "")}</p>
         {dialog.kind === "prompt" ? (
-          <input autoFocus aria-label="Answer" value={value} onChange={(e) => setValue(e.target.value)} onKeyDown={(e) => e.key === "Enter" && props.onAnswer(true, value)} className="mb-3 h-8 w-full rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus" />
+          <input autoFocus aria-label="Answer" value={value} onChange={(e) => setValue(e.target.value)} onKeyDown={(e) => e.key === "Enter" && props.onAnswer(true, value)} className="mb-3 h-8 w-full rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
         ) : null}
         <div className="flex justify-end gap-2">
           {dialog.kind !== "alert" ? (

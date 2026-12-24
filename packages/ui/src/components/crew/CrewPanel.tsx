@@ -579,7 +579,7 @@ function OrchestratorEnsembleStrip({
 
   return (
     <div
-      className="mt-2 flex flex-col gap-1.5 rounded-lg border border-line/65 bg-sunken/45 px-2.5 py-2 shadow-[var(--ao-contact)]"
+      className="mt-2 flex flex-col gap-1.5 rounded-lg border border-transparent bg-sunken/45 px-2.5 py-2 shadow-well"
       data-monitor-ensemble="true"
       data-monitor-executor-total={meta.executorCount}
       data-harbor-alert={harborAlert ? "true" : undefined}
@@ -1495,7 +1495,7 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
         "@container flex h-full shrink-0 flex-col outline-none",
         isOverlayMode
           ? "overlay absolute inset-y-0 right-0 z-[var(--z-overlay)] bg-raised shadow-[var(--shadow-float)]"
-          : "relative border-l border-line bg-bg",
+          : "ancilla-dock relative border-l border-line bg-bg",
         isNarrowLayout && "narrow",
         isSplitLayout && "split",
       )}
