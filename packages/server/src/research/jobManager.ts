@@ -867,7 +867,9 @@ export class ResearchJobManager {
           () => {
             // Read at the moment of writing: what is stored is the newest the engine has made, not what it was when asked.
             covered = job.checkpointsAsked;
-            this.options.store.updateResearchRun(job.runId, { state: job.latestState });
+            // The one before workers are dispatched is flushed; the others may be lost to a power cut.
+            const roundStarting = job.criticalAsked > before;
+            this.options.store.updateResearchRun(job.runId, { state: job.latestState }, { checkpoint: !roundStarting });
           },
           // The whole window for a write that holds the dispatch of a round, however late that call came in.
           {
