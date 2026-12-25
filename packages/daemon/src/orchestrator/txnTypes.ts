@@ -102,6 +102,8 @@ export interface TxnRunHandle {
    * reads the user's and holds everything that is recorded for the run.
    */
   baseDir?: string | null;
+  /** In a git project, where Git LFS keeps the user's large files, if copies must not read them there themselves. */
+  largeFiles?: string | null;
   /** In a git project, the submodules that the user has checked out. */
   submodules?: readonly TxnSubmodule[];
   /** Submodules that the user has files in, but that could not be copied: they are empty in the copies. */

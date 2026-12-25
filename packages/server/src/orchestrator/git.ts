@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { constants } from "node:fs";
-import { copyFile, lstat, open, stat, utimes } from "node:fs/promises";
+import { copyFile, lstat, open, readFile, rename, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
@@ -26,9 +26,11 @@ export const GIT_TXN_FLAGS: readonly string[] = [
   "core.safecrlf=false",
   "-c",
   "core.longpaths=true",
-  // Hooks are for what the user does, not for making copies: a failing post-checkout hook would stop every agent.
+  // Hooks are for what the user does, not for making copies: a failing post-checkout hook would stop every agent. Git LFS
+  // makes the folder that this names and puts hooks of its own there. On Windows, it even took /dev/null for a folder of
+  // the project. This one cannot be made anywhere, as it would have to lie in a file.
   "-c",
-  "core.hooksPath=/dev/null",
+  `core.hooksPath=${process.execPath}/none`,
   "-c",
   "gc.auto=0",
 ];
@@ -47,11 +49,12 @@ export interface GitOptions {
   allowFailure?: boolean;
   paths?: readonly string[];
   records?: readonly string[];
+  ids?: readonly string[];
 }
 
 /**
  * Runs git. `paths`, or `records` in the form that the command takes, are given to it on its standard input, which
- * takes any number of them.
+ * takes any number of them. So are `ids`, one in a line, for commands such as `cat-file`.
  */
 export async function execGit(cwd: string, args: readonly string[], options: GitOptions = {}): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   const fullArgs = [...GIT_TXN_FLAGS, ...args, ...(options.paths ? ["-z", "--stdin"] : [])];
@@ -66,11 +69,11 @@ export async function execGit(cwd: string, args: readonly string[], options: Git
       signal: options.signal,
       ...(options.timeout ? { timeout: options.timeout, killSignal: "SIGKILL" } : {}),
     });
-    const input = options.records ?? options.paths;
+    const input = options.ids ?? options.records ?? options.paths;
     if (input) {
       // Git may end before it has read them all, and says why itself.
       running.child.stdin?.on("error", () => undefined);
-      running.child.stdin?.end(input.map((entry) => `${entry}\0`).join(""));
+      running.child.stdin?.end(input.map((entry) => `${entry}${options.ids ? "\n" : "\0"}`).join(""));
     }
     const res = await running;
     return {
@@ -138,6 +141,25 @@ export async function copyGitIndex(from: string, to: string): Promise<void> {
   const { atime, mtime } = await stat(from);
   await copyFile(from, to);
   await utimes(to, atime, mtime);
+}
+
+/**
+ * Makes an index newer than `files`, which git has just checked out by it and which have filters. Those that were
+ * written in the same second git would read again, as an edit in that second may not show, and start a filter for each.
+ * So this waits until the second is over: a file that is changed from then on has a later time.
+ */
+export async function outlastCheckout(index: string, files: readonly string[]): Promise<void> {
+  const second = Math.floor((await stat(index)).mtimeMs / 1_000);
+  const times = await Promise.all(files.map((file) => lstat(file).then(({ mtimeMs }) => mtimeMs, () => 0)));
+  const wait = (second + 1) * 1_000 - Date.now();
+  if (wait > 1_000 || times.every((time) => time < second * 1_000)) return;
+  // The times of files lag behind the clock by up to 16 ms.
+  await new Promise((resolve) => setTimeout(resolve, Math.max(wait, 0) + 20));
+  // The disk dates it. If that has a clock of its own, on another machine, git still sees that the second is not over.
+  const newer = `${index}.newer`;
+  await writeFile(newer, await readFile(index));
+  // With the old one, git only takes longer.
+  await rename(newer, index).catch(() => undefined);
 }
 
 /** What an index has at a path. The flag is a letter as in `git ls-files -v`. */
