@@ -283,6 +283,21 @@ describe("A message sent from Home", () => {
     trip.end();
   });
 
+  it("opens its thread at once where the frames come late: there a journey would be a pause", () => {
+    const trip = journey();
+    const root = (page as unknown as { documentElement: { dataset: Record<string, string> } }).documentElement;
+    root.dataset["quality"] = "low";
+    try {
+      departWith(trip.slab, { old: {} });
+      trip.go(thread("new"));
+      assert.deepEqual(trip.shown(), thread("new"));
+      assert.throws(trip.picture, /no journey/);
+    } finally {
+      delete root.dataset["quality"];
+      trip.end();
+    }
+  });
+
   it("does not find its thread listed on the page it leaves, which would push the composer aside", () => {
     const sessions = { old: { ...session("old", "An older thread"), scope: "general" as const }, new: { ...session("new", "The new thread"), scope: "general" as const } };
     const listed = () => {
