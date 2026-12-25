@@ -1,6 +1,7 @@
 import { CaretDownIcon, PauseIcon, PlayIcon, SquareIcon, TargetIcon, XIcon } from "../ui/icons.js";
 import { useMemo } from "react";
-import { shallowEqual, useApp, useController, useNow } from "../../app/context.js";
+import { useApp, useController, useNow } from "../../app/context.js";
+import type { ThreadFold } from "../../model/fold.js";
 import { formatDuration, relativeTime } from "../../model/format.js";
 import { goalView, type GoalTone, type GoalView } from "../../model/goal.js";
 import { sessionProviderDisplayName } from "../../model/models.js";
@@ -32,17 +33,23 @@ function resolveProgressFill(tone: GoalTone): string {
 
 function useGoalPanelModel(sessionId: string) {
   const controller = useController();
-  const inputs = useApp((s) => {
-    const threadFold = s.threads[sessionId]?.fold;
-    return threadFold
-      ? { goal: threadFold.meta.goal, seen: threadFold.meta.goalSeen, since: threadFold.meta.goalSince, calls: threadFold.meta.calls, items: threadFold.order.length }
-      : null;
-  }, shallowEqual);
-
-  const view = useMemo(() => {
-    const threadFold = controller.store.get().threads[sessionId]?.fold;
-    return inputs && threadFold ? goalView(threadFold) : null;
-  }, [inputs, controller, sessionId]);
+  const threadFold = useApp((s) => s.threads[sessionId]?.fold ?? null);
+  // What a goal is made of. Text that streams in changes the thread and none of this. `agentItems` has the goal's own calls, whose
+  // results name its start and its budget.
+  const view = useMemo(
+    () => (threadFold ? goalView(threadFold) : null),
+    [
+      threadFold?.meta.goal,
+      threadFold?.meta.goalSeen,
+      threadFold?.meta.goalSince,
+      threadFold?.meta.goalStatusAt,
+      threadFold?.meta.goalPauses,
+      threadFold?.meta.calls,
+      threadFold?.order,
+      threadFold?.agentItems ?? threadFold?.items,
+      threadFold?.activeTurnId,
+    ],
+  );
 
   const cardKey = `goal:${sessionId}`;
   const isExpanded = useApp((s) => !s.prefs.collapsedCards.includes(cardKey));
@@ -50,7 +57,7 @@ function useGoalPanelModel(sessionId: string) {
   const isClockActive = view?.tone === "active" && view.startedAt !== null;
   const currentTimestamp = useNow(1000, isClockActive);
 
-  return { controller, view, cardKey, isExpanded, isHidden, currentTimestamp };
+  return { controller, threadFold, view, cardKey, isExpanded, isHidden, currentTimestamp };
 }
 
 function GoalCollapseTrigger({
@@ -89,9 +96,9 @@ function GoalCollapseTrigger({
 }
 
 export function GoalPanel(props: { sessionId: string; running: boolean; readOnly: boolean }) {
-  const { controller, view, cardKey, isExpanded, isHidden, currentTimestamp } = useGoalPanelModel(props.sessionId);
+  const { controller, threadFold, view, cardKey, isExpanded, isHidden, currentTimestamp } = useGoalPanelModel(props.sessionId);
 
-  if (!view || isHidden) return null;
+  if (!threadFold || !view || isHidden) return null;
 
   const totalElapsed = view.startedAt === null ? null : Math.max(0, (view.endedAt ?? currentTimestamp) - view.startedAt - view.pausedMs);
 
@@ -109,7 +116,7 @@ export function GoalPanel(props: { sessionId: string; running: boolean; readOnly
         />
         <CloseCard label="Hide the goal" onClose={() => controller.setCardHidden(cardKey, true)} />
       </div>
-      {isExpanded && <GoalCardBody view={view} elapsed={totalElapsed} now={currentTimestamp} controller={controller} {...props} />}
+      {isExpanded && <GoalCardBody fold={threadFold} view={view} elapsed={totalElapsed} now={currentTimestamp} controller={controller} {...props} />}
     </section>
   );
 }
@@ -124,6 +131,7 @@ function GoalProgressIndicator({ percent, tone }: { percent: number; tone: GoalT
 }
 
 function GoalCardBody(props: {
+  fold: ThreadFold;
   view: GoalView;
   elapsed: number | null;
   now: number;
@@ -132,7 +140,7 @@ function GoalCardBody(props: {
   readOnly: boolean;
   controller: ReturnType<typeof useController>;
 }) {
-  const { view, elapsed, now, sessionId, running, readOnly, controller } = props;
+  const { fold, view, elapsed, now, sessionId, running, readOnly, controller } = props;
   const modelCatalog = useApp((state) => state.models);
   const isTruncated = useApp((s) => s.threads[sessionId]?.truncated ?? false);
   const providerId = useApp((s) => s.sessions[sessionId]?.providerId);
@@ -141,15 +149,11 @@ function GoalCardBody(props: {
   );
   const localFlag = useApp((s) => sessionLocalFlag(s, sessionId));
 
-  const goalSpend = useMemo(() => {
-    const threadFold = controller.store.get().threads[sessionId]?.fold;
-    return threadFold
-      ? turnsCost(threadFold, view.turnIds, modelCatalog, isTruncated, view.startedAt, {
-          providerId,
-          local: localFlag,
-        })
-      : null;
-  }, [view, modelCatalog, isTruncated, controller, sessionId, providerId, localFlag]);
+  // The view is another one whenever the thread's calls are, so it stands for them here.
+  const goalSpend = useMemo(
+    () => turnsCost(fold, view.turnIds, modelCatalog, isTruncated, view.startedAt, { providerId, local: localFlag }),
+    [view, modelCatalog, isTruncated, providerId, localFlag],
+  );
 
   const isBusy = useApp((s) => Boolean(s.busy[`goal:${sessionId}`]));
   const missingHistory = goalSpend?.partial ?? false;

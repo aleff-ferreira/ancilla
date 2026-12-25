@@ -622,9 +622,11 @@ function EmptyUsage(props: { days: number; view: UsageView }) {
   );
 }
 
+const NO_QUOTAS: ProviderQuotaView[] = [];
+
 export function ProviderQuotasSection(props: { prominent?: boolean } = {}) {
   const ctrl = useController();
-  const rawQuotaEntries = useApp((s) => s.providerQuotas ?? []);
+  const rawQuotaEntries = useApp((s) => s.providerQuotas ?? NO_QUOTAS);
   const loading = useApp((s) => s.planUsageLoading);
   const now = useNow(60_000, rawQuotaEntries.length > 0);
   const quotaEntries = useMemo(() => sortProviderQuotas(rawQuotaEntries), [rawQuotaEntries]);

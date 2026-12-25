@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { useApp, useController } from "../../app/context.js";
+import { shallowEqual, useApp, useController } from "../../app/context.js";
 import {
   MODEL_COPY,
   NO_CHOICE,
@@ -137,7 +137,7 @@ export function ModelPick({
   const activeScope = scope ?? {};
   const currentAccountId = activeScope.accountId ?? null;
   const isMuseProvider = !activeScope.providerId || activeScope.providerId === "muse";
-  const scopedPreference = useApp((s) => defaultModelForScope(s.prefs, activeScope));
+  const scopedPreference = useApp((s) => defaultModelForScope(s.prefs, activeScope), shallowEqual);
   const fallbackTried = useApp((s) => s.prefs.defaultModelTried);
   const hasTried = tried ?? (full && (activeScope.providerId && activeScope.providerId !== "muse" ? scopedPreference.tried : fallbackTried));
 

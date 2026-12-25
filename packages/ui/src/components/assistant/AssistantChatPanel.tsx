@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { useApp, useController } from "../../app/context.js";
+import { useApp, useController, useNow } from "../../app/context.js";
 import { errorMessage } from "../../client.js";
 import type {
   AssistantProfileView,
@@ -47,6 +47,7 @@ export function AssistantChatPanel(props: {
   const projects = useApp((s) => s.projects);
   const companionApprovals = useApp((s) => s.companionApprovals);
   const companionTurnRev = useApp((s) => s.companionTurnRev);
+  const now = useNow(30_000);
 
   const [conversations, setConversations] = useState<VoiceConversationView[]>([]);
   const [activeId, setActiveId] = useState<string>(() => createConversationId());
@@ -335,7 +336,7 @@ export function AssistantChatPanel(props: {
 
           {activeConversation ? (
             <span className="text-2xs text-subtle">
-              Updated {ago(activeConversation.updatedAt, Date.now())}
+              Updated {ago(activeConversation.updatedAt, now)}
             </span>
           ) : null}
         </div>

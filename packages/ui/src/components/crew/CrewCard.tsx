@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
-import { useApp, useController } from "../../app/context.js";
+import { useApp, useController, useNow } from "../../app/context.js";
 import { actorLeadName } from "../../model/actor.js";
 import { formatClock, formatTokens } from "../../model/format.js";
 import type { AncillaController } from "../../model/controller.js";
@@ -1128,7 +1128,9 @@ export function CrewDockCard(props: CrewDockCardProps): ReactElement | null {
   const dismissedReportsList = useApp((s) => s.crew.dismissedReports);
   const pendingActionsStore = useApp((s) => s.crew.pending);
   const sessionLeftTimestamp = useApp((s) => s.crew.leftAt[sessionId] ?? null);
-  const referenceTime = view.runs[0]?.clockAt ?? Date.now();
+  // The runs carry the thread's clock. When there is none, the card keeps time itself, or a task that has ended would never leave it.
+  const ownClock = useNow(60_000, view.runs.length === 0 && view.tasks.length + view.subagents.length > 0);
+  const referenceTime = view.runs[0]?.clockAt ?? ownClock;
 
   const activeVisibleRuns = view.runs.filter(
     (item) => runLive(item) || reportVisible(item, referenceTime, dismissedReportsList.includes(`${sessionId}:${item.itemId}`)),

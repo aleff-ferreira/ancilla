@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import { useNow } from "../../../app/context.js";
 import type { AssistantCharacterView, VoiceArchetype } from "../../../types.js";
 import { Button, cn } from "../../ui/primitives.js";
 import { Avatar } from "./Avatar.js";
@@ -51,7 +52,8 @@ function Dial(props: { dial: (typeof DIALS)[number]; value: number; onChange: (v
 
 /** How it would say a few things, in the voice as it is now: no model, the same lines the app uses. */
 export function Samples(props: { draft: Draft; name: string; now?: number }) {
-  const at = props.now ?? Date.now();
+  const clock = useNow(60_000, props.now === undefined);
+  const at = props.now ?? clock;
   const vars = { name: props.name, task: "the audit", n: 2 };
   const rows: [string, string][] = [
     ["Greeting", greeting(props.draft, vars, at)],

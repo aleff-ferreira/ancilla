@@ -690,17 +690,23 @@ export interface StalledNoticeProps {
   providerName?: string;
 }
 
+/** Who answers in the thread on screen. */
+function ThreadActor() {
+  const name = useApp((st) =>
+    sessionProviderDisplayName(
+      st.route.kind === "thread" ? st.sessions[st.route.sessionId] : null,
+      st.threadProvider.providerId,
+      st.providers,
+      st.providerAccounts,
+    ),
+  );
+  return <>{name}</>;
+}
+
 export function StalledNotice({ historySync, busy, onRetry, providerName }: StalledNoticeProps) {
   const hasHistorySync = historySync !== undefined;
-  const optCtrl = useOptionalController();
-  const actorName = (() => {
-    if (providerName) return providerName;
-    if (!optCtrl) return "Muse";
-    const st = optCtrl.store.get();
-    const sid = st.route.kind === "thread" ? st.route.sessionId : null;
-    const sess = sid ? st.sessions[sid] : null;
-    return sessionProviderDisplayName(sess, st.threadProvider.providerId, st.providers, st.providerAccounts);
-  })();
+  const inApp = useOptionalController() !== null;
+  const actorName = providerName || (inApp ? <ThreadActor /> : "Muse");
 
   return (
     <aside className="grid grid-cols-[15px_minmax(0,1fr)] items-start gap-x-3 gap-y-2 rounded-2xl bg-sunken px-4 py-3 shadow-well @min-[520px]:grid-cols-[15px_minmax(0,1fr)_auto]">
@@ -715,7 +721,7 @@ export function StalledNotice({ historySync, busy, onRetry, providerName }: Stal
         </p>
         <p className="mt-0.5 text-xs text-muted">
           {hasHistorySync ? (
-            `${actorName}’s live feed is unavailable. Ancilla checks saved progress automatically without resending your task.`
+            <>{actorName}’s live feed is unavailable. Ancilla checks saved progress automatically without resending your task.</>
           ) : (
             <>
               Live updates are unavailable. {actorName} may still be working, or may already have finished.

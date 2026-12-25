@@ -1,6 +1,6 @@
-import { memo, useMemo } from "react";
+import { createContext, memo, useContext } from "react";
 import { useApp, useController } from "../../app/context.js";
-import { durationText, runLive, crewView, type RunVM } from "../../model/crew.js";
+import { durationText, runLive, type CrewVM, type RunVM } from "../../model/crew.js";
 import type { MspItem } from "../../types.js";
 import { ArrowLineDownIcon, FlowArrowIcon } from "../ui/icons.js";
 import { cn } from "../ui/primitives.js";
@@ -38,6 +38,9 @@ export function anchorText(run: RunVM): { verb: string; text: string } {
   };
 }
 
+/** The runs of the thread, as the header and the dock show them. A run's line in the transcript follows it through this. */
+export const ThreadCrew = createContext<CrewVM | null>(null);
+
 export const CrewAnchorRow = memo(function CrewAnchorRow(props: { item: MspItem; sessionId?: string }) {
   const controller = useController();
   const { item, sessionId } = props;
@@ -47,23 +50,7 @@ export const CrewAnchorRow = memo(function CrewAnchorRow(props: { item: MspItem;
     return st.crew.dismissedReports.includes(lookupKey);
   });
 
-  const matchingRun = useMemo(() => {
-    if (!sessionId) return null;
-    const stateTree = controller.store.get();
-    const threadState = stateTree.threads[sessionId];
-    const threadFold = threadState?.fold;
-    const sessionRecord = stateTree.sessions[sessionId] ?? null;
-    if (!threadFold) return null;
-
-    const inspected = crewView(threadFold, sessionRecord, Date.now(), {
-      models: stateTree.models,
-      researchRuns: threadState?.researchRuns,
-      orchestratorRuns: threadState?.orchestratorRuns,
-      providerId: sessionRecord?.providerId ?? (sessionRecord?.modelId?.toLowerCase().startsWith("muse") ? "muse" : stateTree.threadProvider.providerId),
-      providers: stateTree.providers,
-    });
-    return inspected.runs.find((entry) => entry.itemId === item.itemId) ?? null;
-  }, [controller, item.itemId, sessionId]);
+  const matchingRun = useContext(ThreadCrew)?.runs.find((entry) => entry.itemId === item.itemId) ?? null;
 
   if (!matchingRun) {
     return (
@@ -76,7 +63,8 @@ export const CrewAnchorRow = memo(function CrewAnchorRow(props: { item: MspItem;
 
   const activeLive = runLive(matchingRun);
   const anchorSummary = anchorText(matchingRun);
-  const hasDockLink = activeLive || (Boolean(sessionId) && reportVisible(matchingRun, Date.now(), dismissedRecord));
+  // By the clock that the dock goes by, so that the link is there as long as the report is.
+  const hasDockLink = activeLive || (Boolean(sessionId) && reportVisible(matchingRun, matchingRun.clockAt, dismissedRecord));
   const navigationPrompt = activeLive ? "in the dock" : "report in the dock";
 
   const onJumpToDock = () => {
