@@ -18,7 +18,7 @@ export const SHUTDOWN_DEADLINE_MS = 20_000;
 
 /**
  * The hidden flag the desktop shell passes as the last argument: close the server, as on SIGTERM, when stdin reaches
- * its end. The shell keeps the write end of the pipe for the sidecar's whole life and drops it to quit; when the shell
+ * its end. The shell keeps the write end of the pipe until a close that ends its window, or until it quits; when the shell
  * dies instead (Task Manager, a crash) the system closes it, so the same end arrives either way, on every system,
  * which a signal does not (Windows delivers none to a process that is killed). It is never a default and is not in the
  * usage text: stdin from `/dev/null`, a closed stdin and a parent that has exited all end at once, so an unconditional
