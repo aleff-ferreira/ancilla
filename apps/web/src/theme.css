@@ -1698,6 +1698,10 @@
   .sheet-in[data-state="closed"] {
     animation: ancilla-sheet-out 160ms ease-in forwards;
   }
+  /* The end of a shortened text dissolves into what it stands on. A colour laid over it would show on a card that carries light. */
+  .fades-out {
+    mask-image: linear-gradient(to top, transparent, #000 72px);
+  }
   .overlay-fade {
     animation: ancilla-fade-in 220ms var(--ease-out);
   }
@@ -1742,14 +1746,19 @@
     -webkit-mask: var(--die-edge) center / 100% 100% no-repeat;
     mask: var(--die-edge) center / 100% 100% no-repeat;
   }
-  .pixel-loader-net {
+  /*
+   * In WebKit, light that reaches the very edge of a masked box shows there as a hairline. So this box is larger than the die by
+   * as much as its light spreads, and the light on the die's outline ends just past its corners.
+   */
+  .pixel-loader > .pixel-loader-net {
+    inset: -21%;
     overflow: hidden;
-    -webkit-mask: var(--die-net) center / 100% 100% no-repeat;
-    mask: var(--die-net) center / 100% 100% no-repeat;
+    -webkit-mask: var(--die-net) center / calc(100% / 1.42) calc(100% / 1.42) no-repeat;
+    mask: var(--die-net) center / calc(100% / 1.42) calc(100% / 1.42) no-repeat;
   }
   .pixel-loader-light {
     position: absolute;
-    inset: -8%;
+    inset: 6%;
     border-radius: 9999px;
   }
   .pixel-loader-light.a {
@@ -1763,7 +1772,7 @@
   }
   .pixel-loader-front {
     position: absolute;
-    inset: -20%;
+    inset: 0;
     border-radius: 9999px;
     background: radial-gradient(closest-side, transparent 56%, color-mix(in oklab, var(--cyber) 80%, transparent) 74%, var(--orbit-crest) 86%, transparent 97%);
     animation: ancilla-soma-fire 2.3s cubic-bezier(0.3, 0.1, 0.5, 1) infinite;

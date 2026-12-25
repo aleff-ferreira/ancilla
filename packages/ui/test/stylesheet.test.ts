@@ -255,6 +255,22 @@ describe("Edges", () => {
     for (const markup of [staged, sent]) assert.match(/<button[^>]*aria-label="Open shot\.png"[^>]*>/.exec(markup)![0], /ring-1 ring-line/);
   });
 
+  it("keeps the loader's light off the edges of the boxes that mask it, where WebKit would leave a hairline", () => {
+    for (const [box, light] of [["edge", "light"], ["net", "front"]]) {
+      const inset = style(`.pixel-loader > .pixel-loader-${box} > .pixel-loader-${light}`, "inset")!;
+      assert.ok(parseFloat(inset) >= 0, `${light}: ${inset}`);
+    }
+  });
+
+  it("fades the end of a shortened text itself: a colour laid over it would show on a card that carries light", () => {
+    const src = path.join(repoRoot(), "packages/ui/src");
+    const read = (file: string) => fs.readFileSync(path.join(src, file), "utf8");
+    const flat = (fs.readdirSync(src, { recursive: true }) as string[]).filter((f) => f.endsWith(".tsx") && /\b(?:from|via|to)-(?:raised|bg|sunken|sidebar|pane)\b/.test(read(f)));
+    assert.deepEqual(flat, []);
+    for (const file of ["thread/ResearchRunRow.tsx", "orchestrator/OrchestratorRunRow.tsx"]) assert.match(read(path.join("components", file)), /"fades-out max-h-/);
+    assert.match(style(".fades-out", "mask-image")!, /^linear-gradient\(to top, transparent, #000 /);
+  });
+
   it("leaves the pinned assistant's pill to the glass it is made of", () => {
     const base = initialState({ ...defaultPrefs("2026-12-24T00:00:00.000Z"), assistantFloat: true });
     const avatar = { form: "halo", hue: 24, glow: 68, detail: 1, seed: 7 };

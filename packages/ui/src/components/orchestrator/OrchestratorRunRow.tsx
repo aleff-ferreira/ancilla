@@ -2444,14 +2444,8 @@ export function OrchestratorRunRow(props: { run: OrchestratorRunView; sessionId:
             </div>
           </div>
 
-          <div className={cn("relative", synthesisIsLong && !synthesisExpanded && "max-h-[420px] overflow-hidden")}>
+          <div className={cn("relative", synthesisIsLong && !synthesisExpanded && "fades-out max-h-[420px] overflow-hidden")}>
             <Markdown text={run.synthesis} footnotePrefix={`orch-${run.runId}-`} />
-            {synthesisIsLong && !synthesisExpanded ? (
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-raised to-transparent"
-              />
-            ) : null}
           </div>
 
           {synthesisIsLong ? (
