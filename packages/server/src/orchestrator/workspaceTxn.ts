@@ -17,7 +17,6 @@ import {
   stat,
   symlink,
   unlink,
-  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -42,16 +41,31 @@ import {
   type PromotionResult,
   type ProviderIsolationTier,
   type TxnRunHandle,
+  type TxnSubmodule,
   type TxnWorktreeLease,
   type WorkspaceTxnManager,
   type WorkspaceTxnMode,
 } from "@ancilla/daemon";
 import { APPLY_FOLDER_PREFIX, applyChanges, forAll, isOfGit, stateOf, undoUnfinished, type FileChange } from "./applyChanges.js";
-import { compareFiles, copyWithLineEnding, lineEndingOf } from "./diskContent.js";
-import { execGit, GIT_TXN_FLAGS, storeForPath } from "./git.js";
+import { compareFiles, copyWithLineEnding, isExecutable, lineEndingOf } from "./diskContent.js";
+import {
+  addToIndex,
+  copyGitIndex,
+  execGit,
+  filteredPaths,
+  GIT_TXN_FLAGS,
+  indexEntries,
+  leavingOut,
+  NOT_SPARSE,
+  overlookNothing,
+  storeForPath,
+  SUBMODULE_MODE,
+  submodulesAmong,
+} from "./git.js";
 import { mergeLines, mergeNotebook } from "./hiddenContent.js";
 import { endServersIn } from "./leftBehind.js";
-import { createCopyRepository, createRunRepository, hasOwnHistory, objectsOf, standAt } from "./privateRepository.js";
+import { createCopyRepository, createRunRepository, hasOwnHistory, objectsOf, standAt, TOOL_CACHE_DIRS } from "./privateRepository.js";
+import { layOutSubmodules, recordSubmodules, submoduleEntry, workInSubmodules } from "./submodules.js";
 
 export { GIT_TXN_FLAGS };
 
@@ -63,8 +77,6 @@ const DEFAULT_HARBOR_TIMEOUT_MS = 180_000;
 const EBUSY_RETRY_DELAYS_MS = [50, 150, 400, 1000] as const;
 const PYTEST_FOUND_NO_TESTS = 5;
 
-/** Caches that running or testing code leaves behind: never part of what an agent changed. */
-const TOOL_CACHE_DIRS = ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"];
 const NOBODYS_DIRS: ReadonlySet<string> = new Set(["node_modules", ...TOOL_CACHE_DIRS]);
 
 /**
@@ -101,6 +113,18 @@ const COPY_TIMEOUT_AFTER_STOP_MS = 5_000;
 /** In the folder of a copy that is Ancilla's own: where an agent lists ignored files that are to go to the user. */
 const HAND_OVER_LIST = "hand-over.txt";
 
+/** What a snapshot of a git project is made for, and what an earlier one of the same run has found. */
+type SnapshotOf = Pick<TxnRunHandle, "runId" | "repoRoot" | "showStash" | "submodules"> & { baseDir: string };
+
+/** What the copies of a git project start from. */
+interface Snapshot {
+  baseTree: string;
+  baseCommit: string;
+  baseIndex: string;
+  submodules: TxnSubmodule[];
+  submodulesLeftOut: string[];
+}
+
 /** How git runs on a copy that an agent has had: see `onCopy`. */
 interface OnCopyOptions {
   env: NodeJS.ProcessEnv;
@@ -110,12 +134,6 @@ interface OnCopyOptions {
 
 /** Largest file whose hidden parts are put together with an agent's version of it. */
 const MAX_MERGED_BYTES = 256 * 1024 * 1024;
-
-/** Lets git treat files outside a sparse checkout like all others. Otherwise it refuses to add them. */
-const NOT_SPARSE = ["-c", "core.sparseCheckout=false"];
-
-/** Git's mode for a submodule, whose contents are not part of the project. */
-const SUBMODULE_MODE = "160000";
 
 const NONGIT_SKIP_DIRS = new Set([
   ".git",
@@ -184,16 +202,6 @@ function isBaselineTestOrConfigPath(relPath: string): boolean {
   return TEST_FILE_RE.test(norm) || TEST_CONFIG_RE.test(norm);
 }
 
-/**
- * Copies a git index along with its timestamp. An edit made within a second of the checkout, at the same file size,
- * shows only because the index is no newer than the file; a copy with a fresh timestamp would hide it.
- */
-async function copyGitIndex(from: string, to: string): Promise<void> {
-  const { atime, mtime } = await stat(from);
-  await copyFile(from, to);
-  await utimes(to, atime, mtime);
-}
-
 function sanitizeSlot(slot: string): string {
   const clean = slot.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24);
   return clean || "slot";
@@ -226,11 +234,6 @@ async function hashFileSha256(absPath: string): Promise<string> {
 async function fingerprint(absPath: string): Promise<string> {
   const [hash, st] = await Promise.all([hashFileSha256(absPath), stat(absPath)]);
   return `${hash}${isExecutable(st.mode) ? "+x" : ""}`;
-}
-
-/** Windows has no such permission, so there nothing counts as executable. */
-function isExecutable(mode: number): boolean {
-  return process.platform !== "win32" && (mode & 0o111) !== 0;
 }
 
 /** Lets git find and keep the objects of a run, which never get into the user's repository. */
@@ -757,6 +760,7 @@ async function buildGroupedHarborRoOverlays(
   harborRoot: string,
   vaultDir: string,
   baselineTestManifest: Readonly<Record<string, string>>,
+  submodules: readonly TxnSubmodule[],
 ): Promise<Array<{ source: string; target: string }>> {
   const manifestPaths = Object.keys(baselineTestManifest);
   if (manifestPaths.length === 0) return [];
@@ -776,6 +780,8 @@ async function buildGroupedHarborRoOverlays(
     if ([...pureTestDirs].some((anc) => dirRel === anc || dirRel.startsWith(`${anc}/`))) {
       continue;
     }
+    // The Vault has nothing of a submodule, whose files would disappear behind it.
+    if (submodules.some(({ path }) => path.startsWith(`${dirRel}/`))) continue;
     const harborDirAbs = join(harborRoot, dirRel);
     const vaultDirAbs = join(vaultDir, dirRel);
     if (!existsSync(harborDirAbs) || !existsSync(vaultDirAbs)) continue;
@@ -921,28 +927,19 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
   /**
    * Brings an index up to date with the files of a working copy. Edits count that the user has told git to overlook:
    * agents must build on them, not undo them. If `tolerant`, a file that git cannot take in is passed over, and what
-   * git says about it is returned as `passedOver`. Also returns the submodules, whose content is not looked at.
+   * git says about it is returned as `passedOver`. Also returns the submodules that the index had, with the commits it
+   * asks for: their content is not looked at.
    */
   private async indexWorkingCopy(
     cwd: string,
     options: { env: NodeJS.ProcessEnv; signal?: AbortSignal; timeout?: number },
     tolerant = false,
-  ): Promise<{ passedOver: string; submodules: string[] }> {
-    // Lines of "<flag> <mode> <id> <stage>", a tab and the path.
-    const listed = (await execGit(cwd, [...NOT_SPARSE, "ls-files", "-v", "--stage", "-z"], options)).stdout.split("\0").flatMap((line) => {
-      const [, flag, mode, path] = /^(\S) (\d+) [^\t]*\t([\s\S]+)$/.exec(line) ?? [];
-      return path === undefined ? [] : [{ flag: flag!, mode: mode!, path }];
-    });
-    const assumed = listed.filter(({ flag }) => /[a-z]/.test(flag)).map(({ path }) => path);
-    // A sparse checkout marks the files that it leaves out in the same way as "skip worktree".
-    const skipped: string[] = [];
-    for (const { flag, path } of listed) if (/s/i.test(flag) && (await lstat(join(cwd, path)).catch(() => null))) skipped.push(path);
-    for (const [flag, paths] of [["--no-assume-unchanged", assumed], ["--no-skip-worktree", skipped]] as const) {
-      if (paths.length > 0) await execGit(cwd, [...NOT_SPARSE, "update-index", flag], { ...options, paths });
-    }
-    // Submodules are repositories of their own, which git would look into.
-    const submodules = listed.filter(({ mode }) => mode === SUBMODULE_MODE).map(({ path }) => path);
-    const leftAside = [...NOT_PART_OF_PROJECT, ...submodules.map((path) => `:(literal,exclude)${path}`)];
+  ): Promise<{ passedOver: string; submodules: Map<string, string> }> {
+    const listed = await indexEntries(cwd, options);
+    await overlookNothing(cwd, listed, options);
+    // Git would look into them, by settings that an agent may have made, and those can start programs.
+    const submodules = submodulesAmong(listed);
+    const leftAside = [...NOT_PART_OF_PROJECT, ...[...submodules.keys()].map(leavingOut)];
     const added = await execGit(cwd, [...NOT_SPARSE, "add", "-A", ...(tolerant ? ["--ignore-errors"] : []), "--", ".", ...leftAside], {
       ...options,
       allowFailure: tolerant,
@@ -969,25 +966,14 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     await execGit(cwd, ["-c", "core.ignorecase=false", "update-index", "--add"], { ...options, paths: renamed.map(([, now]) => now) });
   }
 
-  private async snapshotGitWorkingTree(
-    runId: string,
-    repoRoot: string,
-    baseDir: string,
-    signal?: AbortSignal,
-  ): Promise<{ baseTree: string; baseCommit: string; baseIndex: string; snapshotPaths: string[] }> {
-    return this.inTurn(repoRoot, () => this.recordGitWorkingTree(runId, repoRoot, baseDir, signal));
+  private async snapshotGitWorkingTree(run: SnapshotOf, signal?: AbortSignal): Promise<Snapshot & { snapshotPaths: string[] }> {
+    return this.inTurn(run.repoRoot, () => this.recordGitWorkingTree(run, signal));
   }
 
-  private async recordGitWorkingTree(
-    runId: string,
-    repoRoot: string,
-    baseDir: string,
-    signal?: AbortSignal,
-  ): Promise<{ baseTree: string; baseCommit: string; baseIndex: string; snapshotPaths: string[] }> {
-    const idxPathRes = await execGit(repoRoot, ["rev-parse", "--path-format=absolute", "--git-path", "index"], {
-      signal,
-    });
-    const realIndexPath = idxPathRes.stdout.trim();
+  private async recordGitWorkingTree(run: SnapshotOf, signal?: AbortSignal): Promise<Snapshot & { snapshotPaths: string[] }> {
+    const { runId, repoRoot, baseDir } = run;
+    const asked = await execGit(repoRoot, ["rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-path", "index"], { signal });
+    const [gitDir, realIndexPath] = asked.stdout.split(/\r?\n/) as [string, string];
     const tmpIdxDir = join(this.dataDir, "txn-tmp");
     await mkdir(tmpIdxDir, { recursive: true });
     const tmpIdxPath = join(tmpIdxDir, `idx-${shortRunTag(runId)}-${randomBytes(4).toString("hex")}`);
@@ -1000,6 +986,8 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       const envWithIdx = { ...env, GIT_INDEX_FILE: tmpIdxPath };
       const { passedOver } = await this.indexWorkingCopy(repoRoot, { env: envWithIdx, signal }, true);
       if (passedOver) this.log?.(`orchestrator-txn: git could not take in every file of ${repoRoot}, so agents go without: ${passedOver}`);
+      const listed = await indexEntries(repoRoot, { env: envWithIdx, signal });
+      const { submodules, submodulesLeftOut } = await this.recordSubmodules(run, gitDir, submodulesAmong(listed), { env: envWithIdx, signal });
       const treeRes = await execGit(repoRoot, ["write-tree"], { env: envWithIdx, signal });
       const baseTree = treeRes.stdout.trim();
 
@@ -1015,15 +1003,40 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       const baseCommit = commitRes.stdout.trim();
       await standAt(baseDir, baseCommit);
 
-      const lsRes = await execGit(repoRoot, ["ls-tree", "-r", "--name-only", "-z", baseTree], { env, signal });
-      const snapshotPaths = lsRes.stdout.split("\0").filter(Boolean);
       const baseIndex = join(this.dataDir, "txn-vault", runId, `index-${randomBytes(4).toString("hex")}`);
       await mkdir(dirname(baseIndex), { recursive: true });
       await copyGitIndex(tmpIdxPath, baseIndex);
-      return { baseTree, baseCommit, baseIndex, snapshotPaths };
+      return { baseTree, baseCommit, baseIndex, submodules, submodulesLeftOut, snapshotPaths: listed.map(({ path }) => path) };
     } finally {
       await unlink(tmpIdxPath).catch(() => undefined);
     }
+  }
+
+  /** Records the submodules that the user has checked out, and has the index ask for the commits they stand at. */
+  private async recordSubmodules(
+    run: SnapshotOf,
+    gitDir: string,
+    asksFor: ReadonlyMap<string, string>,
+    index: { env: NodeJS.ProcessEnv; signal?: AbortSignal },
+  ): Promise<Pick<Snapshot, "submodules" | "submodulesLeftOut">> {
+    const submodulesLeftOut: string[] = [];
+    const submodules = await recordSubmodules(asksFor, {
+      project: run.repoRoot,
+      gitDir,
+      into: join(run.baseDir, "submodules"),
+      showStash: run.showStash === true,
+      known: run.submodules ?? [],
+      signal: index.signal,
+      leaveOut: (submodule, why, files) => {
+        if (!files) submodulesLeftOut.push(submodule);
+        const what = files ? `${files.length} files of the submodule ${submodule}` : `the submodule ${submodule}`;
+        this.log?.(`orchestrator-txn: agents go without ${what} (${why})${files ? `: ${files.slice(0, 8).join(", ")}` : ""}`);
+      },
+    });
+    // To an agent, one that stands elsewhere than the project asks for would look like a change of its own.
+    const records = submodules.filter(({ path }) => asksFor.has(path)).map(({ path, commit }) => submoduleEntry(path, commit));
+    if (records.length > 0) await execGit(run.repoRoot, ["update-index", "--index-info"], { ...index, records });
+    return { submodules, submodulesLeftOut };
   }
 
   /** Keeps the project's own tests as the run found them. `copyOut` writes the listed files of that state to a folder. */
@@ -1146,25 +1159,22 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       this.activeLeases.set(base.leaseId, base);
       try {
         await createRunRepository(repoRoot, baseDir, params.showStash);
-        const { baseTree, baseCommit, baseIndex, snapshotPaths } = await this.snapshotGitWorkingTree(params.runId, repoRoot, baseDir, params.signal);
+        const run: SnapshotOf = { runId: params.runId, repoRoot, baseDir, showStash: params.showStash };
+        const { snapshotPaths, ...snapshot } = await this.snapshotGitWorkingTree(run, params.signal);
         const { vaultDir, manifest } = await this.buildBaselineVault(params.runId, snapshotPaths, (files, folder) =>
-          this.checkOutFiles({ repoRoot, baseDir }, baseTree, files, folder),
+          this.checkOutFiles({ repoRoot, baseDir }, snapshot.baseTree, files, folder),
         );
         return {
-          runId: params.runId,
-          repoRoot,
+          ...run,
+          ...snapshot,
           txnMode: "git-worktree",
           gitCommonDir,
-          baseCommit,
-          baseTree,
           vaultDir,
           baselineTestManifest: manifest,
           baselineTestCount: null,
           baselinePackageScriptsDigest: pkgMeta.digest,
           baselinePackageScriptsMap,
           baselineFileHashes: null,
-          baseIndex,
-          baseDir,
           isPnpm,
           createdAt,
         };
@@ -1225,13 +1235,8 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
    */
   async refreshBaseSnapshot(run: TxnRunHandle, signal?: AbortSignal): Promise<TxnRunHandle> {
     if (run.txnMode === "git-worktree" && run.baseDir) {
-      const { baseTree, baseCommit, baseIndex } = await this.snapshotGitWorkingTree(run.runId, run.repoRoot, run.baseDir, signal);
-      return {
-        ...run,
-        baseTree,
-        baseCommit,
-        baseIndex,
-      };
+      const { snapshotPaths: _, ...snapshot } = await this.snapshotGitWorkingTree({ ...run, baseDir: run.baseDir }, signal);
+      return { ...run, ...snapshot };
     }
     if (run.txnMode === "nongit-shadow") {
       const plain = await this.snapshotPlainFolder(run.runId, run.repoRoot);
@@ -1603,8 +1608,9 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         await copyGitIndex(index, this.indexAtStart(run, leaseId));
         const files = (await execGit(worktreePath, ["ls-files", "-z"])).stdout.split("\0").filter(Boolean);
         const filtered = new Map<string, string>();
-        await forAll([...(await this.filteredPaths(run, files))], async (path) => void filtered.set(path, await untouchedState(join(worktreePath, path))));
+        await forAll([...(await filteredPaths(run.repoRoot, files))], async (path) => void filtered.set(path, await untouchedState(join(worktreePath, path))));
         this.filteredAtStart.set(leaseId, filtered);
+        await layOutSubmodules(run.submodules ?? [], worktreePath);
       } else {
         await mkdir(worktreePath, { recursive: true });
         for (const rel of Object.keys(run.baselineFileHashes ?? {})) {
@@ -1631,8 +1637,12 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         ...opened,
         linksManifest: hydration.linksManifest,
         preserveSymlinks: hydration.preserveSymlinks,
-        // A sandboxed agent must be able to read the history, too.
-        allowedReadOnlyLinkRoots: [...hydration.allowedReadOnlyLinkRoots, ...(run.txnMode === "git-worktree" ? [run.baseDir!] : [])],
+        // A sandboxed agent must be able to read the history, too. That of a submodule may lie outside the project's.
+        allowedReadOnlyLinkRoots: [
+          ...hydration.allowedReadOnlyLinkRoots,
+          ...(run.txnMode === "git-worktree" ? [run.baseDir!] : []),
+          ...(run.submodules ?? []).flatMap(({ objects }) => (relative(run.gitCommonDir!, objects).startsWith("..") ? [objects] : [])),
+        ],
       };
       this.activeLeases.set(leaseId, lease);
       return lease;
@@ -1731,10 +1741,11 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       await this.unpackNestedRepositories(lease, options);
       const { submodules } = await this.indexWorkingCopy(copy, options);
       const ignored = await this.ignoredWork(lease, options);
-      const known = new Set(await this.filesInIndex(copy, options));
+      const entries = await indexEntries(copy, options);
+      const known = new Set(entries.map(({ path }) => path));
       const forced = await this.takenInByForce(run, copy, options);
       const listed = await this.handedOver(run, lease, [...forced, ...(await this.handOverList(lease))].filter((path) => !known.has(path)), ignored);
-      const handedOver = await this.addToIndex(copy, listed, options);
+      const handedOver = await this.addIgnored(copy, listed, options);
       await this.passThroughFilters(run, lease, options);
       const candidateTree = (await execGit(copy, ["write-tree"], options)).stdout.trim();
       const changes = await this.treeChanges(run, run.baseTree, candidateTree);
@@ -1771,9 +1782,14 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         diffHash: sha256Hex(candidateTree === run.baseTree ? "EMPTY_DIFF" : candidateTree),
         leftOut: await this.notHandedOver(copy, ignored, handedOver),
         handedOver,
-        notCarried: [...(await this.workInSubmodules(run, copy, submodules, options)), ...(await this.changedPackages(copy, options))],
+        notCarried: [
+          ...(await this.workInSubmodules(run, lease, submodules, options)),
+          // Those that the agent has added itself.
+          ...[...submodulesAmong(entries).keys()].filter((path) => !submodules.has(path)).map((path) => `${path}/`),
+          ...(await this.changedPackages(copy, options)),
+        ],
         installed: await this.newPackages(run, copy),
-        ...((await hasOwnHistory(copy, run.baseCommit)) ? { usedGit: true } : {}),
+        ...((await this.hasCommitted(run, copy)) ? { usedGit: true } : {}),
       };
     } finally {
       await unlink(index).catch(() => undefined);
@@ -1812,7 +1828,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     const copy = lease.worktreePath;
     const tree = (await execGit(copy, ["write-tree"], options)).stdout.trim();
     const changed = (await this.treeChanges(run, run.baseTree!, tree)).filter((c) => c.status !== "D" && /^100/.test(c.mode));
-    const names = await this.filteredPaths(run, changed.map((c) => c.path));
+    const names = await filteredPaths(run.repoRoot, changed.map((c) => c.path));
     const filtered = changed.filter((c) => names.has(c.path));
     if (filtered.length === 0) return;
     const atStart = this.filteredAtStart.get(lease.leaseId);
@@ -1829,47 +1845,31 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     await execGit(copy, ["update-index", "--index-info"], { ...options, records: [...entries].map(([path, entry]) => `${entry}\t${path}`) });
   }
 
-  /** Which of these paths the project has a filter for. */
-  private async filteredPaths(run: Pick<TxnRunHandle, "repoRoot">, paths: readonly string[]): Promise<Set<string>> {
-    if (paths.length === 0) return new Set();
-    const drivers = await execGit(run.repoRoot, ["config", "--name-only", "-z", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"], { allowFailure: true });
-    const names = new Set(drivers.stdout.split("\0").flatMap((key) => /^filter\.([\s\S]+)\.\w+$/.exec(key)?.[1] ?? []));
-    if (names.size === 0) return new Set();
-    const found = new Set<string>();
-    const answers = (await execGit(run.repoRoot, ["check-attr", "filter"], { paths })).stdout.split("\0");
-    for (let i = 0; i + 2 < answers.length; i += 3) if (names.has(answers[i + 2]!)) found.add(answers[i]!);
-    return found;
+  /** Submodules that an agent has worked in. Packages and build output that Ancilla has put into one are no work. */
+  private workInSubmodules(run: TxnRunHandle, lease: TxnWorktreeLease, submodules: ReadonlyMap<string, string>, options: OnCopyOptions): Promise<string[]> {
+    const copy = lease.worktreePath;
+    return workInSubmodules(
+      {
+        folder: copy,
+        runFolder: run.baseDir!,
+        submodules: run.submodules ?? [],
+        isUntouched: async (path) => {
+          const names = (await readdir(join(copy, path)).catch(() => [])).filter((name) => !isOwnOrTools(name));
+          return (await this.writtenByAgent(lease, names.map((name) => `${path}/${name}/`))).length === 0;
+        },
+        tempPath: () => this.tempPath(run.runId, "sub"),
+        timeout: options.timeout,
+        signal: options.signal,
+      },
+      submodules,
+    );
   }
 
-  /** Submodules that an agent has worked in. Copies begin with theirs empty, and to fetch one changes nothing. */
-  private async workInSubmodules(run: TxnRunHandle, copy: string, submodules: readonly string[], options: OnCopyOptions): Promise<string[]> {
-    const used: string[] = [];
-    for (const path of submodules) {
-      if ((await readdir(join(copy, path)).catch(() => [])).length === 0) continue;
-      if (!(await this.isAsFetched(run, copy, path, options).catch(() => false))) used.push(`${path}/`);
-    }
-    return used;
-  }
-
-  /** Whether a submodule holds what its commit does. Git goes by the run's repository, and only reads objects from there. */
-  private async isAsFetched(run: TxnRunHandle, copy: string, path: string, options: OnCopyOptions): Promise<boolean> {
-    const folder = join(copy, path);
-    const link = join(folder, ".git");
-    const st = await lstat(link).catch(() => null);
-    const leadsTo = st?.isFile() ? /^gitdir: (.+)$/m.exec(await readFile(link, "utf8"))?.[1] : st?.isDirectory() ? ".git" : undefined;
-    if (leadsTo === undefined) return false;
-    const index = await this.tempPath(run.runId, "sub");
-    const env = { ...onCopy(run, folder, index), GIT_ALTERNATE_OBJECT_DIRECTORIES: join(resolve(folder, leadsTo), "objects") };
-    try {
-      const commit = (await execGit(run.repoRoot, ["rev-parse", "--verify", `${run.baseTree}:${path}`], { env: withObjects(run) })).stdout.trim();
-      const git = async (...args: string[]): Promise<string> => (await execGit(folder, args, { ...options, env })).stdout.trim();
-      await git("read-tree", commit);
-      // It has settings of its own, by which its files may have got other line endings.
-      await git("-c", "core.autocrlf=input", "add", "-A");
-      return (await git("write-tree")) === (await git("rev-parse", `${commit}^{tree}`));
-    } finally {
-      await unlink(index).catch(() => undefined);
-    }
+  /** Whether an agent has committed, or made a branch, a tag or a repository, in its copy or in a submodule there. */
+  private async hasCommitted(run: TxnRunHandle, copy: string): Promise<boolean> {
+    if (await hasOwnHistory(copy, run.baseCommit)) return true;
+    for (const { commit, gitDir } of run.submodules ?? []) if (await hasOwnHistory(copy, commit, join(copy, gitDir))) return true;
+    return false;
   }
 
   /** Packages that the agent's version of the project asks for and that only its copy has, as it has installed them there. */
@@ -1892,7 +1892,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     const tracked = await execGit(copy, ["ls-files", "-z", "--", ":(glob)**/node_modules/*/**"], options);
     if (!tracked.stdout) return [];
     await execGit(copy, ["update-index", "-q", "--refresh"], { ...options, allowFailure: true });
-    const changed = await execGit(copy, ["diff-files", "--name-only", "-z", "--", ":(glob)**/node_modules/*/**"], options);
+    const changed = await execGit(copy, ["diff-files", "--name-only", "--ignore-submodules=all", "-z", "--", ":(glob)**/node_modules/*/**"], options);
     // Names that start with a dot are not packages, but what tools keep there.
     const packages = changed.stdout.split("\0").flatMap((path) => /^(?:.*\/)?node_modules\/(?!\.)(?:@[^/]+\/)?[^/]+\//.exec(path)?.[0] ?? []);
     return [...new Set(packages)];
@@ -1902,17 +1902,10 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     return (await execGit(copy, ["ls-files", "-z"], { ...options, allowFailure: true })).stdout.split("\0").filter(Boolean);
   }
 
-  /** Adds files that git ignores, and returns those that it took: some names it passes over, others stop it. */
-  private async addToIndex(copy: string, paths: readonly string[], options: OnCopyOptions): Promise<string[]> {
+  /** Adds files that git ignores, and returns those that it took. */
+  private async addIgnored(copy: string, paths: readonly string[], options: OnCopyOptions): Promise<string[]> {
     if (paths.length === 0) return [];
-    const add = async (some: readonly string[]): Promise<void> => {
-      const { exitCode } = await execGit(copy, ["update-index", "--add"], { ...options, paths: some, allowFailure: true });
-      const half = some.length >> 1;
-      if (exitCode === 0 || half === 0) return;
-      await add(some.slice(0, half));
-      await add(some.slice(half));
-    };
-    await add(paths);
+    await addToIndex(copy, paths, options);
     const taken = new Set(await this.filesInIndex(copy, options));
     return paths.filter((path) => taken.has(path));
   }
@@ -2445,6 +2438,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
                 harborLease.worktreePath,
                 spec.run.vaultDir,
                 spec.run.baselineTestManifest,
+                spec.run.submodules ?? [],
               )
             : [];
         spawnBin = "bwrap";
@@ -2742,7 +2736,8 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         await copyGitIndex(run.baseIndex, index);
         await execGit(run.repoRoot, ["update-index", "-q", "--refresh"], { env, allowFailure: true });
         if (known.length > 0) {
-          const differing = await execGit(run.repoRoot, ["diff-files", "--name-only", "-z"], { env });
+          // To look into submodules, git would start in there, and write to their repositories.
+          const differing = await execGit(run.repoRoot, ["diff-files", "--name-only", "--ignore-submodules=all", "-z"], { env });
           for (const path of differing.stdout.split("\0")) if (path) edited.add(path);
           const flags = await execGit(run.repoRoot, [...NOT_SPARSE, "ls-files", "-v", "-z"], { env });
           for (const line of flags.stdout.split("\0")) if (/^S /i.test(line)) absent.add(line.slice(2));
@@ -2860,7 +2855,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
     // Of what goes, only files that move, or that a filter may hide something of, have anything to give back or to keep.
     const gone = [...statusOf].filter(([, status]) => status === "D").map(([path]) => path);
     const movedTo = gone.length > 0 ? await this.renames(run, tree) : new Map<string, string>();
-    const filtered = await this.filteredPaths(run, gone);
+    const filtered = await filteredPaths(run.repoRoot, gone);
     const known = [...statusOf].filter(([path, status]) => status === "M" || movedTo.has(path) || filtered.has(path)).map(([path]) => path);
     try {
       await mkdir(before, { recursive: true });

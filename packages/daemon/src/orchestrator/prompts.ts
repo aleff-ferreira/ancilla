@@ -3,6 +3,7 @@ import { isIndependentVerification, isPureVisualUpscaler } from "./parse.js";
 import { ORTHOGONAL_LENSES } from "./profile.js";
 import { PROGRAM_OPTION } from "./programs.js";
 import { isArtifactActive, isArtifactDirty } from "./resilience.js";
+import type { TxnRunHandle } from "./txnTypes.js";
 import type {
   ClaimPoolSummary,
   CompiledExecutorSpec,
@@ -1012,6 +1013,8 @@ export function buildExecutorTaskPrompt(params: {
   missionChecklist?: readonly OrchestratorMissionItem[];
   /** Agents that change files or run commands do so in copies of the project. */
   inCopies?: boolean;
+  /** From `describeSubmodules`, for an agent in such a copy. */
+  submodules?: string;
 }): string {
   const {
     executor,
@@ -1030,6 +1033,7 @@ export function buildExecutorTaskPrompt(params: {
     threadContext,
     missionChecklist,
     inCopies,
+    submodules,
   } = params;
 
   if (isVisual) {
@@ -1093,6 +1097,7 @@ export function buildExecutorTaskPrompt(params: {
     `You are operating inside an orchestrated multi-model team (${topologyName}) led by ${orchestratorLabel}.`,
     `Execution Mode: \`${mode}\`${perspective ? ` | Epistemic Lens: **${perspective}**` : ""}${mode === "read-only" ? " (inspect/analyze only — do NOT edit files or run mutating commands)" : mode === "pure-inference" ? " (answer directly from the data provided below — do NOT invoke tools)" : " (you may inspect, edit workspace files, and run verification tests within the project)"}.`,
     ...(inCopies && mode === "workspace-write" && !verifyArtifact ? [WORK_IN_A_COPY] : []),
+    ...(inCopies && mode === "workspace-write" && submodules ? [submodules] : []),
     ...(executor.profile.hasVision && executor.profile.supportsTools && mode !== "pure-inference"
       ? [
           `Visual Tool Guidance: You have multimodal vision + workspace tools (\`list_folder\`, \`read_image\`). Always inspect the relevant workspace images directly via \`list_folder\` and \`read_image\` (using bounded batches) before issuing any visual verdict. Tie every finding, be it a lesion, a defect or a line of code, to the exact file and slice, line or coordinate where you saw it (\`file:slice\` or \`path:line\`). Never state a location that no tool output has shown you; report such a finding under \`Uncertainties\` as unlocalized/unverified.`,
@@ -1465,6 +1470,27 @@ const CHECK_OF_A_COPY =
   "The author worked in a copy of the project, and you see the files that came out of it. The copy's commits, hashes, paths and scratch files are not here, and that is no fault. Judge the files and what they do.";
 const CHECK_IN_A_COPY = "You have a copy of your own to try them in; nothing that you change there reaches the project.";
 
+/**
+ * What an agent that works in a copy has to know of the project's submodules, if there are any. The answer names those
+ * that agents have changed, but only their own reports can say how.
+ */
+export function describeSubmodules(run: Pick<TxnRunHandle, "submodules" | "submodulesLeftOut"> | null): string {
+  const list = (paths: readonly string[]): string =>
+    `${paths.slice(0, 12).map((path) => `\`${path}/\``).join(", ")}${paths.length > 12 ? ` and ${paths.length - 12} more` : ""}`;
+  const present = (run?.submodules ?? []).map(({ path }) => path);
+  const missing = run?.submodulesLeftOut ?? [];
+  return [
+    ...(present.length > 0
+      ? [
+          `The project has submodules, which are repositories of their own: ${list(present)}. Your copy has their files as the user has them, with changes that are not committed, for you to read, build and run. What you change in them stays in your copy. If the request needs a change there, try it out, and give it in your answer as a patch, for the user to apply.`,
+        ]
+      : []),
+    ...(missing.length > 0
+      ? [`These submodules could not be copied, so in your copy their folders are empty, although the user has files in them: ${list(missing)}. If you would need those files, say so in your answer.`]
+      : []),
+  ].join("\n");
+}
+
 /** The same in a project, where every agent works in a copy of its own. */
 export const INDEPENDENT_PROJECT_INSTRUCTIONS = [
   "Do the complete request yourself, not a part of it. Other agents do the same separately, each in its own copy of the project; you never see their work.",
@@ -1493,8 +1519,11 @@ export function buildIndependentPrompt(params: {
   objective: string;
   threadContext?: string | null;
   instructions: string;
+  /** From `describeSubmodules`, for an agent in a copy. */
+  submodules?: string;
 }): string {
-  const { executor, mode, objective, threadContext, instructions } = params;
+  const { executor, mode, objective, threadContext } = params;
+  const instructions = mode === "workspace-write" && params.submodules ? `${params.instructions}\n${params.submodules}` : params.instructions;
   const window = executor.profile.contextWindowTokens;
   const isTight = window !== null && window <= 20_000;
   const thread = neutralizeEmbeddedDirectives(extractSalientExcerpts((threadContext ?? "").trim(), isTight ? 800 : 6_000));
@@ -1627,8 +1656,10 @@ export function buildSettleVersionsPrompt(params: {
   /** Where the differing files lie: one folder for each version from the second on. */
   folders: readonly string[];
   originalFolder: string;
+  /** From `describeSubmodules`. */
+  submodules?: string;
 }): string {
-  const { executor, objective, added = [], threadContext, versions, readers, differences, agreedFiles, folders, originalFolder } = params;
+  const { executor, objective, added = [], threadContext, versions, readers, differences, agreedFiles, folders, originalFolder, submodules } = params;
   const room = convergenceRoom(objective, versions.length + readers.length, executor.profile.contextWindowTokens);
   const report = (text: string): string => neutralizeEmbeddedDirectives(clipAnswer(text, Math.min(12_000, room.perAnswer)));
   const steps = [
@@ -1648,6 +1679,7 @@ export function buildSettleVersionsPrompt(params: {
     ...(added.length > 0 ? [`The user added the end of the request after this work had begun. Do that as well, on top of it.`] : []),
     ...(GIT_HISTORY_WORDS.test(objective) ? [HISTORY_STAYS] : []),
     HAND_OVER,
+    ...(submodules ? [submodules] : []),
     `Run the project's own tests if it has any, and leave alone what the request does not ask for. ${SCRATCH_FILES} Files and folders whose names start with \`.ancilla\` are not part of the project: do not mention them in your answer.`,
   ];
   return [
@@ -1691,8 +1723,10 @@ export function buildFinishWorkPrompt(params: {
   begun: ReadonlyArray<{ report: string; folder: string; deleted: readonly string[] }>;
   /** The reports of those who finished without changing anything. */
   finished: readonly string[];
+  /** From `describeSubmodules`. */
+  submodules?: string;
 }): string {
-  const { executor, objective, added = [], threadContext, begun, finished } = params;
+  const { executor, objective, added = [], threadContext, begun, finished, submodules } = params;
   const room = convergenceRoom(objective, begun.length + finished.length, executor.profile.contextWindowTokens);
   const report = (text: string): string => neutralizeEmbeddedDirectives(clipAnswer(text, Math.min(12_000, room.perAnswer)));
   const steps = [
@@ -1701,6 +1735,7 @@ export function buildFinishWorkPrompt(params: {
     ...(added.length > 0 ? [`The user added the end of the request after this work had begun: do that as well.`] : []),
     ...(GIT_HISTORY_WORDS.test(objective) ? [HISTORY_STAYS] : []),
     HAND_OVER,
+    ...(submodules ? [submodules] : []),
     `Run the project's own tests if it has any. ${SCRATCH_FILES} Files and folders whose names start with \`.ancilla\` are not part of the project: do not mention them in your answer.`,
   ];
   return [
