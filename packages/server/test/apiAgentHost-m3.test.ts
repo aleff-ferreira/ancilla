@@ -1104,8 +1104,14 @@ describe("M3 Area 5: Coding tools, malformed JSON feedback, PGID shell kill, web
 
 /** The process ID a command has written to `file`, once the whole line is there. */
 function pidIn(file: string): number | undefined {
-  if (!existsSync(file)) return undefined;
-  const line = /^(\d+)\r?\n/.exec(readFileSync(file, "utf8"));
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    // It is not there yet, or PowerShell is still writing it: until that is done, nobody else can open it.
+    return undefined;
+  }
+  const line = /^(\d+)\r?\n/.exec(text);
   return line ? Number(line[1]) : undefined;
 }
 
