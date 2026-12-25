@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A new thread opens without a pause on slow machines (`packages/ui/src/app/travel.ts`, `packages/ui/src/rendering/scheduler.ts`).** The composer travels from Home to the thread that a message opens. Where frames come late, as without a graphics card, that showed two or three pictures, and the thread appeared only after more than a second. It now opens at once there. With *Full*, under Visual effects, the composer still travels.
+
 ## 1.2.1
 
 This release includes everything under 1.2.0.
