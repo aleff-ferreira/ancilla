@@ -1992,7 +1992,8 @@ export function ComposerFooter(props: { cwd: string | null; branch: string | nul
     ? `Enter queues · ${MOD}+Enter steers · Esc stops`
     : "Enter to send · Shift+Enter newline · / commands · ! shell";
 
-  return ( <div className="flex h-8 min-w-0 items-center gap-3 px-2 text-xs text-subtle">
+  // Positioned, so that it lies over the shadow of the composer above it, which would dim the words.
+  return ( <div className="relative flex h-8 min-w-0 items-center gap-3 px-2 text-xs text-subtle">
       {props.lead}
       {props.cwd ? <FooterCwdPill path={props.cwd} /> : null}
       {props.branch ? <FooterBranchPill branchName={props.branch} /> : null}

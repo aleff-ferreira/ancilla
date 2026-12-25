@@ -288,5 +288,6 @@ describe("Small print", () => {
     assert.match(renderPanel(), /text-subtle tabular-nums">\d+\/\d+<span class="ml-1">\d+%</, "how much of the run is done");
     for (const list of [/<span class="([^"]*)">Enter to send/.exec(composer)![1]!, panel]) assert.doesNotMatch(list, /opacity-|text-[a-z]+\/\d/);
     assert.match(panel, /text-subtle(?!\/)/);
+    assert.match(/^<div class="([^"]*)"/.exec(composer)![1]!, /^relative /, "the composer's shadow would fall on words that are not positioned");
   });
 });
