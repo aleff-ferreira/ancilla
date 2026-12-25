@@ -1000,3 +1000,39 @@ describe("verify-command hardening, env scrubbing, and skill replay validation",
     }
   });
 });
+
+describe("runBrainWriteStep verdict on a check without an exit code", () => {
+  const stepWithTwoRuns = async (args: { program: string; args: string[] }, execCheck?: Parameters<typeof runBrainWriteStep>[0]["execCheck"]) => {
+    const root = makeTempProject();
+    try {
+      // Stands for a test run or a build that the system ends, as it does one that runs out of memory.
+      writeFileSync(join(root, "crash.mjs"), 'process.kill(process.pid, "SIGKILL");\n');
+      const check = { name: "run_check", args };
+      const brain = new ScriptedWriteBrain([{ calls: [check] }, { calls: [check] }, { text: "The check cannot pass." }]);
+      const outcome = await runBrainWriteStep({ brain, root, prompt: "Run the check.", signal: new AbortController().signal, ...(execCheck ? { execCheck } : {}) });
+      assert.equal(outcome.ok, true);
+      const results = brain.requests.at(-1)!.messages.filter((m) => m.role === "tool").map((m) => m.content);
+      return { checksRun: outcome.ok ? outcome.checksRun : [], results };
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+  const warnedOfFailure = /\[Loop warning: run_check with identical arguments failed 2 times/;
+
+  it("counts a check killed by a signal as failed, and says which signal", { skip: process.platform === "win32" }, async () => {
+    const { checksRun, results } = await stepWithTwoRuns({ program: "node", args: ["crash.mjs"] });
+    assert.deepEqual(checksRun, ["node crash.mjs (killed by SIGKILL)", "node crash.mjs (killed by SIGKILL)"]);
+    assert.match(results[0]!, /^\[killed by SIGKILL\] node crash\.mjs\n/);
+    assert.match(results[1]!, warnedOfFailure);
+  });
+
+  it("counts a check that never started as failed", async () => {
+    const { checksRun, results } = await stepWithTwoRuns({ program: "npm", args: ["test"] }, async () => ({
+      exitCode: null,
+      output: "spawn npm ENOENT",
+      timedOut: false,
+    }));
+    assert.deepEqual(checksRun, ["npm test (exit error)", "npm test (exit error)"]);
+    assert.match(results[1]!, warnedOfFailure);
+  });
+});

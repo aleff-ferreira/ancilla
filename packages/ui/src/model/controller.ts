@@ -3383,6 +3383,7 @@ const effectiveApprovalMode: ApprovalMode = this.state.yoloSettings?.enabled ===
     };
 
     this.patchFold(sessionId, (f) => addEcho(f, initialEcho));
+    if (!retried) this.markSent(sessionId);
 
     try {
       const providerId = this.sessionProviderId(sessionId);
@@ -3462,6 +3463,13 @@ const effectiveApprovalMode: ApprovalMode = this.state.yoloSettings?.enabled ===
         this.inflightSends.delete(deduplicationKey);
       }
     }
+  }
+  /**
+   * The user has sent something to this thread: its view goes to the end, wherever they had scrolled to. What arrives
+   * without them, such as output or a run that was started elsewhere, does not come through here.
+   */
+  private markSent(sessionId: string): void {
+    this.update((st) => ({ ...st, sent: { sessionId, nth: (st.sent?.nth ?? 0) + 1 } }));
   }
   private checkUnconfirmedSend(send: {
     sessionId: string;
@@ -6124,6 +6132,7 @@ this.setSkills(cwd, {
       try { const shellResult = await this.client.runShellProxy(sessionId, command);
         
 this.addShellRun(sessionId, shellResult);
+        this.markSent(sessionId);
         return true;
       } catch (err) {
         this.toast("error", "Command not run", errorMessage(err)); return false;
@@ -6241,6 +6250,7 @@ this.addShellRun(sessionId, shellResult);
     };
     this.setBusy(key, true);
     this.applyResearchRuns(sessionId, [optimistic]);
+    this.markSent(sessionId);
     try {      const run = await this.client.startResearch(sessionId, trimmed, config, commandId);
       this.applyResearchRuns(sessionId, [run], placeholder);
       // The question went out; the next thing typed is a message again.
@@ -6720,6 +6730,7 @@ this.addShellRun(sessionId, shellResult);
         commandId,
       );
       this.applyOrchestratorRuns(sessionId, [run]);
+      this.markSent(sessionId);
       return true;
     } catch (error) {
       this.toast("error", "Could not start Orchestrator run", errorMessage(error));
@@ -6880,7 +6891,7 @@ ${codeFence}`;
 
     switch (targetCommand.action) {
       case "compact": {
-        await this.compact(effectiveSessionId as string);
+        if (await this.compact(effectiveSessionId as string)) this.markSent(effectiveSessionId as string);
         return true;
       }
       case "fork": {
@@ -6997,7 +7008,7 @@ ${codeFence}`;
     }
 
     try { await this.client.goal(sessionId, "set", objective);
-      
+      this.markSent(sessionId);
 return true;
     } catch (goalErr) {
       if (errorKind(goalErr) === "methodNotFound") {
@@ -7013,7 +7024,7 @@ return true;
     this.setBusy(actionKey, true);
 
     try { await this.client.goal(sessionId, action, objective);
-      
+      if (action === "resume") this.markSent(sessionId);
 return true;
     } catch (actionErr) {
       if (!options.quiet) {
