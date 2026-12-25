@@ -602,6 +602,7 @@ describe("The pace of the frames", () => {
     }
     assert.ok(told.length <= 3 + 2 * 5, `${told.length} changes in ten minutes`);
     assert.ok(above < 20_000, `${Math.round(above / 1000)} s of them above what the machine can take`);
+    assert.ok(scheduler.sinceLowest < 5_000, "and it is known that the quality was at its lowest just now");
     scheduler.dispose();
   });
 
@@ -629,6 +630,8 @@ describe("The pace of the frames", () => {
     assert.deepEqual(told.slice(5), ["medium"], "what was given back did not last, so it takes twice as long now");
     await rest(1_000);
     assert.deepEqual(told.slice(5), ["medium", "high"], "and it comes when the surface itself said that it is done");
+    assert.equal(Math.round(scheduler.sinceLowest / 1000), 181, "since it left the lowest quality");
+    assert.equal(new RenderScheduler().sinceLowest, Infinity);
     scheduler.dispose();
   });
 });

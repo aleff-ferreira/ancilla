@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { constants } from "node:fs";
-import { open } from "node:fs/promises";
+import { copyFile, lstat, open, stat, utimes } from "node:fs/promises";
+import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 
@@ -32,15 +33,27 @@ export const GIT_TXN_FLAGS: readonly string[] = [
   "gc.auto=0",
 ];
 
+/** Lets git treat files outside a sparse checkout like all others. Otherwise it refuses to add them. */
+export const NOT_SPARSE = ["-c", "core.sparseCheckout=false"];
+
+/** Git's mode for a submodule, whose contents are not part of the project. */
+export const SUBMODULE_MODE = "160000";
+
+export interface GitOptions {
+  env?: NodeJS.ProcessEnv;
+  maxBuffer?: number;
+  signal?: AbortSignal;
+  timeout?: number;
+  allowFailure?: boolean;
+  paths?: readonly string[];
+  records?: readonly string[];
+}
+
 /**
  * Runs git. `paths`, or `records` in the form that the command takes, are given to it on its standard input, which
  * takes any number of them.
  */
-export async function execGit(
-  cwd: string,
-  args: readonly string[],
-  options: { env?: NodeJS.ProcessEnv; maxBuffer?: number; signal?: AbortSignal; timeout?: number; allowFailure?: boolean; paths?: readonly string[]; records?: readonly string[] } = {},
-): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+export async function execGit(cwd: string, args: readonly string[], options: GitOptions = {}): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   const fullArgs = [...GIT_TXN_FLAGS, ...args, ...(options.paths ? ["-z", "--stdin"] : [])];
   if (options.records) fullArgs.splice(fullArgs.length - 1, 0, "-z");
   try {
@@ -115,4 +128,77 @@ export async function storeForPath(
   } finally {
     await handle.close();
   }
+}
+
+/**
+ * Copies a git index along with its timestamp. An edit made within a second of the checkout, at the same file size,
+ * shows only because the index is no newer than the file; a copy with a fresh timestamp would hide it.
+ */
+export async function copyGitIndex(from: string, to: string): Promise<void> {
+  const { atime, mtime } = await stat(from);
+  await copyFile(from, to);
+  await utimes(to, atime, mtime);
+}
+
+/** What an index has at a path. The flag is a letter as in `git ls-files -v`. */
+export interface IndexEntry {
+  flag: string;
+  mode: string;
+  id: string;
+  path: string;
+}
+
+export async function indexEntries(cwd: string, options: GitOptions): Promise<IndexEntry[]> {
+  // Lines of "<flag> <mode> <id> <stage>", a tab and the path.
+  return (await execGit(cwd, [...NOT_SPARSE, "ls-files", "-v", "--stage", "-z"], options)).stdout.split("\0").flatMap((line) => {
+    const [, flag, mode, id, path] = /^(\S) (\d+) (\S+) [^\t]*\t([\s\S]+)$/.exec(line) ?? [];
+    return path === undefined ? [] : [{ flag: flag!, mode: mode!, id: id!, path }];
+  });
+}
+
+/**
+ * What makes `git add` leave out a path. It has a wildcard in the first name on purpose: git refuses to add anything
+ * when a plain path to leave out is in .gitignore, or in a folder that is.
+ */
+export function leavingOut(path: string): string {
+  const plain = path.replace(/[*?[\\]/g, (special) => (special === "\\" ? "[\\\\]" : `[${special}]`));
+  return `:(glob,exclude)${/^[^/]*\[/.test(plain) ? plain : plain.replace(/[\w.-]/, "[$&]")}`;
+}
+
+/** The submodules among the entries of an index, and the commit that each is to stand at. */
+export const submodulesAmong = (entries: readonly IndexEntry[]): Map<string, string> =>
+  new Map(entries.filter(({ mode }) => mode === SUBMODULE_MODE).map(({ path, id }) => [path, id]));
+
+/** Makes edits count that the user has told git to overlook: agents must build on them, not undo them. */
+export async function overlookNothing(cwd: string, entries: readonly IndexEntry[], options: GitOptions): Promise<void> {
+  const assumed = entries.filter(({ flag }) => /[a-z]/.test(flag)).map(({ path }) => path);
+  // A sparse checkout marks the files that it leaves out in the same way as "skip worktree".
+  const skipped: string[] = [];
+  for (const { flag, path } of entries) if (/s/i.test(flag) && (await lstat(join(cwd, path)).catch(() => null))) skipped.push(path);
+  for (const [flag, paths] of [["--no-assume-unchanged", assumed], ["--no-skip-worktree", skipped]] as const) {
+    if (paths.length > 0) await execGit(cwd, [...NOT_SPARSE, "update-index", flag], { ...options, paths });
+  }
+}
+
+/** Takes files into an index as they are. Those that git refuses are passed over: some names stop it. */
+export async function addToIndex(cwd: string, paths: readonly string[], options: GitOptions, how: readonly string[] = ["--add"]): Promise<void> {
+  options.signal?.throwIfAborted();
+  if (paths.length === 0) return;
+  const { exitCode } = await execGit(cwd, ["update-index", ...how], { ...options, paths, allowFailure: true });
+  const half = paths.length >> 1;
+  if (exitCode === 0 || half === 0) return;
+  await addToIndex(cwd, paths.slice(0, half), options, how);
+  await addToIndex(cwd, paths.slice(half), options, how);
+}
+
+/** Which of these paths a repository has a filter for. */
+export async function filteredPaths(cwd: string, paths: readonly string[]): Promise<Set<string>> {
+  if (paths.length === 0) return new Set();
+  const drivers = await execGit(cwd, ["config", "--name-only", "-z", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"], { allowFailure: true });
+  const names = new Set(drivers.stdout.split("\0").flatMap((key) => /^filter\.([\s\S]+)\.\w+$/.exec(key)?.[1] ?? []));
+  if (names.size === 0) return new Set();
+  const found = new Set<string>();
+  const answers = (await execGit(cwd, ["check-attr", "filter"], { paths })).stdout.split("\0");
+  for (let i = 0; i + 2 < answers.length; i += 3) if (names.has(answers[i + 2]!)) found.add(answers[i]!);
+  return found;
 }

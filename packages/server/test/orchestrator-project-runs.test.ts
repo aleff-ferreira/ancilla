@@ -791,6 +791,40 @@ describe("Orchestrator runs in a project", () => {
     assert.equal(other.outcome.status, "partial");
   });
 
+  it("tells agents which submodules they have, and that changes there are for the user to make", async () => {
+    const [library, repo] = [project({ "src/add.mjs": FIXED }), project({ "src/add.mjs": 'export { add } from "../lib/src/add.mjs";\n' })];
+    const git = (...args: string[]): string => execFileSync("git", [...GIT_TXN_FLAGS, "-c", "protocol.file.allow=always", ...args], { cwd: repo, encoding: "utf8" });
+    for (const path of ["lib", "broken"]) git("submodule", "--quiet", "add", library, path);
+    git("commit", "-q", "-m", "libraries");
+    rmSync(join(repo, "broken/.git"));
+    const agent = (content: string): Agent => (root) => {
+      assert.equal(read(root, "lib/src/add.mjs").trim(), FIXED.trim());
+      assert.deepEqual(readdirSync(join(root, "broken")), []);
+      writeFileSync(join(root, "src/other.mjs"), content);
+      writeFileSync(join(root, "lib/src/other.mjs"), content);
+      return "Changed both.";
+    };
+    const agents = { small: agent("1;\n"), strong: agent("2;\n"), third: agent("2;\n"), lead: () => "Settled." };
+    const { answer, outcome, requests } = await run({ repo, agents });
+    assert.deepEqual(requests.map((r) => r.executor.agentKey).sort(), ["lead", "small", "strong", "third"]);
+    for (const { prompt } of requests) {
+      assert.match(prompt, /The project has submodules, which are repositories of their own: `lib\/`\. .*give it in your answer as a patch/);
+      assert.match(prompt, /could not be copied, .*although the user has files in them: `broken\/`\./);
+    }
+    assert.match(answer, /^> \*Not copied into the project, because it belongs to a repository of its own or to installed packages: lib\/\.\*\n\nSettled\.$/);
+    assert.equal(outcome.status, "partial");
+    assert.equal(read(repo, "src/other.mjs"), "2;\n");
+    assert.match(read(repo, "lib/src/other.mjs"), /other = 1/);
+
+    const planned = await run({
+      repo,
+      agents: { strong: () => "Nothing to do." },
+      config: { executionRegime: "coordinated-team", verificationPolicy: "off", maxWaves: 1 },
+      plans: [[{ agentKey: "strong", mode: "workspace-write" }]],
+    });
+    assert.match(planned.requests[0]!.prompt, /The project has submodules, which are repositories of their own: `lib\/`\./);
+  });
+
   it("keeps the output of a notebook that git does not have, and says that it is from before", async () => {
     const cells = (outputs: Array<string | null>, code = ["net()", "vat(32)", "gross()"]): string =>
       `${JSON.stringify({ cells: code.map((source, i) => ({ cell_type: "code", metadata: {}, outputs: outputs[i] ? [{ output_type: "stream", text: [outputs[i]] }] : [], source: [source] })), nbformat: 4 }, null, 1)}\n`;

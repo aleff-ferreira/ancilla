@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { open, stat } from "node:fs/promises";
 
@@ -55,11 +56,28 @@ async function sameBytes(a: AsyncIterable<Buffer>, b: AsyncIterable<Buffer>): Pr
   }
 }
 
+/** Windows has no such permission, so there nothing counts as executable. */
+export function isExecutable(mode: number): boolean {
+  return process.platform !== "win32" && (mode & 0o111) !== 0;
+}
+
 /** How two files compare: the same, the same but for their line endings, or different. */
 export async function compareFiles(a: string, b: string): Promise<"same" | "line endings" | "different"> {
   const [x, y] = await Promise.all([stat(a), stat(b)]);
   if (x.size === y.size && (await sameBytes(partsOf(a), partsOf(b)))) return "same";
   return (await sameBytes(withoutReturns(partsOf(a)), withoutReturns(partsOf(b)))) ? "line endings" : "different";
+}
+
+/** The id that git has for the pointer that Git LFS keeps in place of a file with this content. */
+export async function largeFilePointerId(file: string, algorithm: "sha1" | "sha256"): Promise<string> {
+  const hash = createHash("sha256");
+  let size = 0;
+  for await (const part of partsOf(file)) {
+    hash.update(part);
+    size += part.length;
+  }
+  const pointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${hash.digest("hex")}\nsize ${size}\n`;
+  return createHash(algorithm).update(`blob ${pointer.length}\0${pointer}`).digest("hex");
 }
 
 /** The line ending of a file, or null if it has none or more than one kind. */

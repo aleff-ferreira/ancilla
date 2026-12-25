@@ -49,6 +49,7 @@ import {
   buildVerdictReadingPrompt,
   correctsReport,
   extractSalientExcerpts,
+  describeSubmodules,
   WAVE_RETRY_NUDGE,
 } from "./prompts.js";
 import {
@@ -3587,6 +3588,7 @@ export async function runOrchestratorEngine(
               threadContext: input.threadContext,
               begun: begun.map((v, i) => ({ report: report(v.artifact), folder: folders[i] ?? "", deleted: v.candidate.filesDeleted })),
               finished: work.filter((a) => !a.salvagedPartial).map(report),
+              submodules: describeSubmodules(txnRun),
             })
           : start
           ? buildSettleVersionsPrompt({
@@ -3600,6 +3602,7 @@ export async function runOrchestratorEngine(
               agreedFiles: comparison.agreed,
               folders: folders.slice(0, -1),
               originalFolder: folders.at(-1) ?? "",
+              submodules: describeSubmodules(txnRun),
             })
           : buildSettleAnswersPrompt({
               executor,
@@ -5765,6 +5768,7 @@ export async function runOrchestratorEngine(
                   objective: requestNow(),
                   threadContext: input.threadContext,
                   instructions: rec.instructions,
+                  submodules: describeSubmodules(txnRun),
                 })
               : buildExecutorTaskPrompt({
             executor: ex,
@@ -5783,6 +5787,7 @@ export async function runOrchestratorEngine(
             threadContext: input.threadContext,
             missionChecklist: view.missionChecklist,
             inCopies: worksInCopies(),
+            submodules: describeSubmodules(txnRun),
           });
 
           const useIsolatedWorktree = Boolean(

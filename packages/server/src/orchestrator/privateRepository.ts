@@ -1,5 +1,5 @@
 import { appendFile, copyFile, cp, lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { dirname, join, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { execGit } from "./git.js";
 
 /**
@@ -35,10 +35,13 @@ const OWN_SETTINGS = `
 	auto = false
 `;
 
-/** What Ancilla puts into a copy, so that it does not turn up in an agent's `git status`. */
-const OWN_FILES = "\n.ancilla-tmp/\n.ancilla-txn-links.json\nnode_modules\n";
+/** Caches that running or testing code leaves behind: never part of what an agent changed. */
+export const TOOL_CACHE_DIRS = ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"];
 
-const forGit = (path: string): string => path.split(sep).join("/");
+/** What Ancilla puts into a copy, and what tools leave there, so that it does not turn up in an agent's `git status`. */
+const OWN_FILES = ["", ".ancilla-tmp/", ".ancilla-txn-links.json", "node_modules", ...TOOL_CACHE_DIRS.map((name) => `${name}/`), ""].join("\n");
+
+export const forGit = (path: string): string => path.split(sep).join("/");
 
 /** Where a repository keeps its objects. */
 export const objectsOf = (folder: string): string => join(folder, ".git", "objects");
@@ -61,9 +64,10 @@ function withoutFilters(settings: readonly string[]): string {
 
 /**
  * Makes `folder` the repository of a run on the project at `repoRoot`. What the user has in the stash is only shown to
- * agents if `showStash`: one that stashes its own work and takes it back could otherwise take the user's.
+ * agents if `showStash`: one that stashes its own work and takes it back could otherwise take the user's. The settings
+ * in `more` prevail over the user's.
  */
-export async function createRunRepository(repoRoot: string, folder: string, showStash = false): Promise<void> {
+export async function createRunRepository(repoRoot: string, folder: string, showStash = false, more = ""): Promise<void> {
   const names = ["objects", "config", "logs/HEAD", "shallow", "info/exclude", "info/attributes", "info/sparse-checkout"];
   const asked = await execGit(repoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir", ...names.flatMap((name) => ["--git-path", name])]);
   const [common, objects, config, headLog, shallow, exclude, attributes, sparse] = asked.stdout.split(/\r?\n/) as [string, string, string, string, string, string, string, string];
@@ -114,7 +118,7 @@ export async function createRunRepository(repoRoot: string, folder: string, show
   if ((await lstat(largeFiles).catch(() => null))?.isDirectory()) await change(["lfs.storage", forGit(largeFiles)]);
   // What git finds out about the disk when it makes a repository: the user's may be on another one.
   const ignoresCase = (await lstat(join(folder, ".GIT")).catch(() => null)) !== null;
-  await appendFile(settings, `${OWN_SETTINGS}[core]\n\tignorecase = ${ignoresCase}\n`);
+  await appendFile(settings, `${OWN_SETTINGS}[core]\n\tignorecase = ${ignoresCase}\n${more}`);
   await copyFile(settings, join(own, SETTINGS_FOR_COPIES));
   await appendFile(settings, withoutFilters(users));
 }
@@ -124,21 +128,25 @@ export async function standAt(folder: string, commit: string): Promise<void> {
   await writeFile(join(folder, ".git", "HEAD"), `${commit}\n`);
 }
 
-/** Makes `copy` a repository like the run's, standing at `commit`. Its files are still to be checked out. */
-export async function createCopyRepository(runFolder: string, copy: string, commit: string): Promise<void> {
+/**
+ * Makes `copy` a repository like the run's, standing at `commit`. Its files are still to be checked out, or copied. For
+ * a submodule, `own` is where its repository goes: git keeps it inside that of the project.
+ */
+export async function createCopyRepository(runFolder: string, copy: string, commit: string, own = join(copy, ".git")): Promise<void> {
   const from = join(runFolder, ".git");
-  const own = join(copy, ".git");
   for (const name of FOLDERS) await mkdir(join(own, name), { recursive: true });
   for (const name of ["logs", "refs"]) await cp(join(from, name), join(own, name), { recursive: true });
   await writeFile(join(own, "objects/info/alternates"), `${forGit(objectsOf(runFolder))}\n`);
   for (const name of PARTS) await copyFile(join(from, name), join(own, name)).catch(() => undefined);
   await copyFile(join(from, SETTINGS_FOR_COPIES), join(own, "config"));
   await writeFile(join(own, "HEAD"), `${commit}\n`);
+  if (own === join(copy, ".git")) return;
+  await writeFile(join(copy, ".git"), `gitdir: ${forGit(relative(copy, own))}\n`);
+  await appendFile(join(own, "config"), `[core]\n\tworktree = "${forGit(relative(own, copy)).replace(/["\\]/g, "\\$&")}"\n`);
 }
 
 /** Whether an agent has committed, switched or created a branch, or made a tag or a repository in its copy. */
-export async function hasOwnHistory(copy: string, commit: string | null): Promise<boolean> {
-  const own = join(copy, ".git");
+export async function hasOwnHistory(copy: string, commit: string | null, own = join(copy, ".git")): Promise<boolean> {
   if (commit === null) return (await lstat(own).catch(() => null)) !== null;
   // An agent may have left anything there, even a pipe that never ends.
   if (!(await lstat(join(own, "HEAD")).catch(() => null))?.isFile()) return true;
