@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -53,6 +54,24 @@ const read = (root: string, ...path: string[]): string => readFileSync(join(root
 const git = (cwd: string, ...args: string[]): string =>
   execFileSync("git", ["-c", "user.name=User", "-c", "user.email=user@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8" });
 const posix = process.platform !== "win32";
+
+/** Submodules of these tests come from other folders, which git does not fetch from unless it is told to. */
+const fromFolders = ["-c", "protocol.file.allow=always"];
+function addSubmodule(repo: string, library: string, path: string): void {
+  git(repo, ...fromFolders, "submodule", "--quiet", "add", "--force", library, path);
+  git(repo, "commit", "-q", "-m", `add ${path}`);
+}
+
+/** Every file and link below these folders, with its content and permissions. */
+const everything = (...folders: string[]): string[] =>
+  folders.flatMap((folder) =>
+    readdirSync(folder, { recursive: true, withFileTypes: true }).flatMap((entry) => {
+      const path = join(entry.parentPath, entry.name);
+      if (entry.isDirectory()) return [];
+      const content = entry.isSymbolicLink() ? readlinkSync(path) : createHash("sha256").update(readFileSync(path)).digest("hex");
+      return [`${path} ${lstatSync(path).mode} ${content}`];
+    }),
+  );
 
 /** One agent makes a change in its copy; the user does something in the project meanwhile; the change is applied. */
 async function apply(repo: string, edit: Edit, user: { before?: Edit; after?: Edit; showStash?: boolean } = {}) {
@@ -296,6 +315,21 @@ describe("an agent's copy of a git project", () => {
       assert.deepEqual(candidate.filesModified, [".gitattributes", "src/a.txt"]);
       assert.equal(existsSync(trace), false);
     }
+
+    // Git would look into submodules by settings of theirs, and into those that lie in them.
+    const [inner, library, repo] = [project("git"), project("git"), project("git")];
+    addSubmodule(library, inner, "inner");
+    for (const path of ["lib", "fetched", "node_modules/@scope/library"]) addSubmodule(repo, library, path);
+    git(repo, ...fromFolders, "submodule", "--quiet", "update", "--init", "--recursive");
+    git(repo, "submodule", "--quiet", "deinit", "--force", "fetched");
+    const { candidate, result } = await apply(repo, (root) => {
+      git(root, ...fromFolders, "submodule", "--quiet", "update", "--init", "--recursive", "fetched");
+      git(root, ...fromFolders, "submodule", "--quiet", "add", library, "added");
+      for (const path of ["lib", "lib/inner", "fetched", "fetched/inner", "node_modules/@scope/library", "added"]) use(join(root, path));
+    });
+    assert.deepEqual(candidate.notCarried, ["fetched/", "lib/", "lib/inner/", "node_modules/@scope/library/", "added/"]);
+    assert.equal(result.promoted, true, result.reason);
+    assert.equal(existsSync(trace), false);
   });
 
   it("runs a filter of the user's only in the project, not where an agent may have changed what it loads", async () => {
@@ -413,12 +447,137 @@ describe("an agent's copy of a git project", () => {
     }
   });
 
+  it("has the submodules as the user has them, and keeps what an agent does there to itself", async () => {
+    const [inner, library, repo, outside] = [project("git"), project("git"), project("git"), temp("outside")];
+    for (const path of ["inner", "parts/inner"]) addSubmodule(library, inner, path);
+    for (const path of ["lib", "tools", "vendor/not checked out"]) addSubmodule(repo, library, path);
+    git(repo, ...fromFolders, "submodule", "--quiet", "update", "--init", "--recursive", "lib");
+    git(repo, "submodule", "--quiet", "deinit", "--force", "vendor/not checked out");
+    const [lib, tools] = [join(repo, "lib"), join(repo, "tools")];
+    writeFileSync(join(lib, "src", "a.txt"), "unfinished\n");
+    writeFileSync(join(lib, "new.txt"), "new\n");
+    git(lib, "add", "new.txt");
+    rmSync(join(lib, "src", "gone.txt"));
+    writeFileSync(join(lib, "inner", "src", "b.txt"), "unfinished, too\n");
+    writeFileSync(join(lib, "inner", "untracked.txt"), "untracked\n");
+    if (posix) {
+      symlinkSync(join(lib, "src"), join(lib, "full-path"));
+      rmSync(join(lib, "parts"), { recursive: true });
+      symlinkSync(outside, join(lib, "parts"));
+    }
+    // If git looked into this one for a command in the project, it would bring the index there up to date.
+    utimesSync(join(tools, "src", "b.txt"), 1_700_000_000, 1_700_000_000);
+    const start = everything(lib, tools, join(repo, ".git", "modules"));
+
+    const { candidate, result } = await apply(repo, (root) => {
+      const files = ["lib/src/a.txt", "lib/new.txt", "lib/inner/src/b.txt", "lib/inner/untracked.txt"];
+      assert.deepEqual(files.map((path) => read(root, path)), ["unfinished\n", "new\n", "unfinished, too\n", "untracked\n"]);
+      for (const path of ["lib", "tools"]) assert.match(read(root, path, "src", "b.txt"), /^b\r?\n$/);
+      assert.equal(existsSync(join(root, "lib", "src", "gone.txt")), false);
+      assert.deepEqual(readdirSync(join(root, "vendor", "not checked out")), []);
+      for (const folder of ["", "lib", "lib/inner"]) assert.equal(git(join(root, folder), "status", "--short"), "", "an agent sees only its own changes");
+      assert.match(git(join(root, "lib"), "log", "--oneline"), /add parts\/inner[^]*start/);
+      // Many builds begin with this. It finds everything there.
+      git(root, "-c", "protocol.allow=never", "submodule", "--quiet", "update", "--init", "--recursive", "lib");
+      assert.equal(read(root, "lib", "src", "a.txt"), "unfinished\n");
+      writeFileSync(join(root, "src", "a.txt"), "A\n");
+    });
+    assert.deepEqual(candidate.notCarried, []);
+    assert.equal(result.promoted, true, result.reason);
+    assert.equal(git(repo, "--no-optional-locks", "diff", "--ignore-submodules", "--name-only"), "src/a.txt\n");
+
+    const changed = await apply(repo, (root) => {
+      const copy = join(root, "lib");
+      git(copy, "checkout", "-q", "-b", "mine");
+      writeFileSync(join(copy, posix ? "full-path" : "src", "b.txt"), "B\n");
+      git(copy, "commit", "-q", "-am", "by the agent");
+      git(copy, "config", "core.hooksPath", "elsewhere");
+      git(copy, "gc", "--quiet", "--prune=now");
+      git(root, "submodule", "--quiet", "foreach", "--recursive", "git clean -fdxq");
+    });
+    assert.deepEqual([changed.candidate.notCarried, changed.candidate.usedGit], [["lib/"], true]);
+    const nested = await apply(repo, (root) => writeFileSync(join(root, "lib", "inner", "src", "b.txt"), "B\n"));
+    assert.deepEqual(nested.candidate.notCarried, ["lib/inner/"]);
+    const removed = await apply(repo, (root) => git(root, "rm", "-q", "--force", "lib"));
+    assert.deepEqual([removed.candidate.notCarried, removed.candidate.filesModified], [["lib/"], [".gitmodules"]]);
+    assert.deepEqual(everything(lib, tools, join(repo, ".git", "modules")), start, "the user's submodules are as they were");
+    assert.deepEqual(readdirSync(outside), []);
+  });
+
+  it("does not take the large files of Git LFS in a submodule for changes, and leaves the user's store alone", async () => {
+    const folder = temp("lfs");
+    const server = join(folder, "server");
+    mkdirSync(server);
+    // Like Git LFS, it keeps large files in the repository that git works for, and gets missing ones from a server.
+    writeFileSync(
+      join(folder, "lfs.mjs"),
+      `import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+const input = readFileSync(0);
+const store = join(resolve(execFileSync("git", ["rev-parse", "--git-dir"], { encoding: "utf8" }).trim()), "lfs");
+mkdirSync(store, { recursive: true });
+if (process.argv[2] === "clean") {
+  const id = createHash("sha256").update(input).digest("hex");
+  for (const place of [store, process.argv[3]]) if (existsSync(place)) writeFileSync(join(place, id), input);
+  process.stdout.write(\`version https://git-lfs.github.com/spec/v1\\noid sha256:\${id}\\nsize \${input.length}\\n\`);
+} else {
+  const id = /sha256:(\\w+)/.exec(String(input))[1];
+  const place = [store, process.argv[3]].find((some) => existsSync(join(some, id)));
+  writeFileSync(join(store, id), readFileSync(join(place, id)));
+  process.stdout.write(readFileSync(join(store, id)));
+}
+`,
+    );
+    const run = (what: string): string => `node "${join(folder, "lfs.mjs").replaceAll("\\", "/")}" ${what} "${server.replaceAll("\\", "/")}"`;
+    const before = process.env["GIT_CONFIG_GLOBAL"];
+    process.env["GIT_CONFIG_GLOBAL"] = join(folder, "settings");
+    try {
+      for (const [key, value] of [["clean", run("clean")], ["smudge", run("smudge")], ["required", "true"]]) git(folder, "config", "--global", `filter.lfs.${key}`, value!);
+      const [library, repo, other] = [project("git"), project("git"), project("git")];
+      const content = Buffer.from([0, 255, 13, 10, 0, ...Array.from({ length: 5_000 }, (_, i) => i % 251)]);
+      writeFileSync(join(library, ".gitattributes"), "*.large filter=lfs -text\n");
+      writeFileSync(join(library, "film.large"), content);
+      git(library, "add", "-A");
+      git(library, "commit", "-q", "-m", "a large file");
+      assert.match(git(library, "show", "HEAD:film.large"), /^version https:\/\/git-lfs/);
+      for (const each of [repo, other]) addSubmodule(each, library, "lib");
+      git(other, "submodule", "--quiet", "deinit", "--force", "lib");
+
+      const rewrite = (root: string): void => writeFileSync(join(root, "lib", "film.large"), content);
+      const edit = (root: string): void => writeFileSync(join(root, "lib", "film.large"), Buffer.concat([content, content]));
+      const fetch = (root: string): string => git(root, ...fromFolders, "submodule", "--quiet", "update", "--init");
+      // One that the user has not checked out.
+      assert.deepEqual((await apply(other, fetch)).candidate.notCarried, []);
+      assert.deepEqual((await apply(other, (root) => (fetch(root), edit(root)))).candidate.notCarried, ["lib/"]);
+
+      // One that is there needs no server: the user may have the file itself, a changed one, or only the pointer to it.
+      rmSync(server, { recursive: true });
+      const pointer = git(library, "show", "HEAD:film.large");
+      for (const [users, tries] of [[content, [rewrite, edit]], ["changed\n", [edit]], [pointer, [rewrite]]] as const) {
+        writeFileSync(join(repo, "lib", "film.large"), users);
+        const start = everything(join(repo, "lib"), join(repo, ".git", "modules"));
+        const head = (root: string): string => git(join(root, "lib"), "rev-parse", "HEAD");
+        const { candidate } = await apply(repo, (root) => {
+          assert.deepEqual(readFileSync(join(root, "lib", "film.large")), Buffer.from(users));
+          assert.equal(head(root), head(repo), "without the filter, Ancilla cannot say what git would keep of it");
+        });
+        assert.deepEqual(candidate.notCarried, []);
+        for (const change of tries) assert.deepEqual((await apply(repo, change)).candidate.notCarried, change === edit ? ["lib/"] : []);
+        assert.deepEqual(everything(join(repo, "lib"), join(repo, ".git", "modules")), start);
+      }
+    } finally {
+      if (before === undefined) delete process.env["GIT_CONFIG_GLOBAL"];
+      else process.env["GIT_CONFIG_GLOBAL"] = before;
+    }
+  });
+
   it("tells of changes to a submodule, but not when an agent has only fetched it", async () => {
     const [library, repo] = [project("git"), project("git")];
-    const allow = ["-c", "protocol.file.allow=always"];
-    git(repo, ...allow, "submodule", "add", "-q", library, "lib");
-    git(repo, "commit", "-q", "-m", "library");
-    const fetch = (root: string): string => git(root, ...allow, "submodule", "update", "--init", "--quiet");
+    addSubmodule(repo, library, "lib");
+    git(repo, "submodule", "--quiet", "deinit", "--force", "lib");
+    const fetch = (root: string): string => git(root, ...fromFolders, "submodule", "update", "--init", "--quiet");
     const fetched = await apply(repo, (root) => {
       fetch(root);
       assert.match(read(root, "lib", "src", "a.txt"), /^a\r?\n$/);
@@ -584,6 +743,35 @@ describe("putting a result into the project", () => {
     const run = await txn.beginRun({ runId: "run-npm", repoRoot: repo });
     for (const [content, expected] of [['exports.add = (a, b) => require("plus")(b, a);\n', "passed"], ["exports.add = (a, b) => a - b;\n", "failed"]] as const) {
       const candidate = await versionBy(txn, run, "one", (root) => writeFileSync(join(root, "add.js"), content));
+      const check = await txn.runHarborCheck({ run, candidate, stage: "E_strict" });
+      assert.deepEqual([check.status, check.executedTests], [expected, 1], check.outputExcerpt);
+    }
+    await txn.endRun(run);
+  });
+
+  it("runs the project's own tests with the code of its submodules, wherever these are", async () => {
+    const repository = (files: Record<string, string>): string => {
+      const folder = temp("part");
+      for (const [path, content] of Object.entries(files)) {
+        mkdirSync(join(folder, path, ".."), { recursive: true });
+        writeFileSync(join(folder, path), content);
+      }
+      for (const args of [["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "start"]]) git(folder, ...args);
+      return folder;
+    };
+    const repo = repository({
+      "package.json": '{"name":"p","version":"1.0.0","scripts":{"test":"node --test"}}\n',
+      ".gitignore": "vendor/\n",
+      "total.js": 'exports.total = require("./vendor/sum/sum.js");\n',
+      "test/total.test.js": 'require("node:test")("adds", () => require("node:assert").equal(require("../total.js").total(require("./data/build/numbers.json")), 6));\n',
+    });
+    addSubmodule(repo, repository({ "sum.js": "module.exports = (all) => all.reduce((a, b) => a + b, 0);\n" }), "vendor/sum");
+    addSubmodule(repo, repository({ "build/numbers.json": "[1, 2, 3]\n" }), "test/data");
+    const txn = new NodeWorkspaceTxnManager({ dataDir: temp("data"), stageBaseDir: temp("stage") });
+    const run = await txn.beginRun({ runId: "run-parts", repoRoot: repo });
+    for (const [content, expected] of [['const sum = require("./vendor/sum/sum.js");\nexports.total = (all) => sum(all);\n', "passed"], ["exports.total = () => 0;\n", "failed"]] as const) {
+      const candidate = await versionBy(txn, run, "one", (root) => writeFileSync(join(root, "total.js"), content));
+      assert.deepEqual([candidate.filesModified, candidate.notCarried], [["total.js"], []]);
       const check = await txn.runHarborCheck({ run, candidate, stage: "E_strict" });
       assert.deepEqual([check.status, check.executedTests], [expected, 1], check.outputExcerpt);
     }

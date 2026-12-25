@@ -59,6 +59,28 @@ export interface HostIntegrityCheckResult {
   violations: string[];
 }
 
+/** A submodule that agents find in their copies, as the run found it in the project. */
+export interface TxnSubmodule {
+  /** Its path in the project, with forward slashes. One that lies in another submodule comes after that one. */
+  path: string;
+  /** The run's own repository for it, which reads the user's. In its folder lie the files that copies get. */
+  baseDir: string;
+  /** Where its repository goes in a copy of the project. */
+  gitDir: string;
+  /** Where the user's repository has its objects, which copies read. */
+  objects: string;
+  /** The commit that copies stand at: the user's, or one of the run's on top of it if the user has unfinished work. */
+  commit: string;
+  /** The commit that whatever it lies in asks for. */
+  recorded: string;
+  /** Its files and links, with the time of their last change in seconds. */
+  files: ReadonlyArray<{ path: string; mtime: number; link?: string }>;
+  /** Its own submodules, whether they are checked out or not, and the commits that copies ask for. */
+  submodules: ReadonlyMap<string, string>;
+  /** Reads differently once the user has changed anything in it. */
+  state: string;
+}
+
 export interface TxnRunHandle {
   runId: string;
   repoRoot: string;
@@ -80,6 +102,12 @@ export interface TxnRunHandle {
    * reads the user's and holds everything that is recorded for the run.
    */
   baseDir?: string | null;
+  /** In a git project, the submodules that the user has checked out. */
+  submodules?: readonly TxnSubmodule[];
+  /** Submodules that the user has files in, but that could not be copied: they are empty in the copies. */
+  submodulesLeftOut?: readonly string[];
+  /** Whether copies show what the user has in git's stash. */
+  showStash?: boolean;
   isPnpm: boolean;
   createdAt: string;
 }
