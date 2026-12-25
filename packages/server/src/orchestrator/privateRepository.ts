@@ -1,5 +1,5 @@
-import { appendFile, copyFile, cp, lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { dirname, join, relative, sep } from "node:path";
+import { appendFile, copyFile, cp, lstat, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { execGit } from "./git.js";
 
 /**
@@ -14,13 +14,19 @@ const FOLDERS = ["objects/info", "objects/pack", "refs/heads", "refs/tags", "inf
 /** The settings that copies get. The run's repository has its own, by which no filter of the user's runs. */
 const SETTINGS_FOR_COPIES = "config-of-copies";
 
+/** The folders of objects that copies read. */
+const ALTERNATES_FOR_COPIES = "alternates-of-copies";
+
 /** Parts of a repository, beside its history, that decide how files look in a copy. */
 const PARTS = ["packed-refs", "shallow", "info/exclude", "info/attributes", "info/sparse-checkout"];
 
 /** What only makes sense where the user's repository is, or how it is stored. */
 const NOT_CARRIED = /^(?:core\.(?:worktree|bare|repositoryformatversion)|extensions\.(?:worktreeconfig|refstorage|relativeworktrees)|include\.|includeif\.)/i;
 
+/** What an agent does stays in its copy, also what Git LFS stores for it. */
 const OWN_SETTINGS = `
+[lfs]
+	storage = lfs
 [core]
 	bare = false
 	fsmonitor = false
@@ -65,9 +71,10 @@ function withoutFilters(settings: readonly string[]): string {
 /**
  * Makes `folder` the repository of a run on the project at `repoRoot`. What the user has in the stash is only shown to
  * agents if `showStash`: one that stashes its own work and takes it back could otherwise take the user's. The settings
- * in `more` prevail over the user's.
+ * in `more` prevail over the user's. Returns where Git LFS keeps the user's large files, for `takeLargeFiles`, or null
+ * if copies can read them there.
  */
-export async function createRunRepository(repoRoot: string, folder: string, showStash = false, more = ""): Promise<void> {
+export async function createRunRepository(repoRoot: string, folder: string, showStash = false, more = ""): Promise<string | null> {
   const names = ["objects", "config", "logs/HEAD", "shallow", "info/exclude", "info/attributes", "info/sparse-checkout"];
   const asked = await execGit(repoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir", ...names.flatMap((name) => ["--git-path", name])]);
   const [common, objects, config, headLog, shallow, exclude, attributes, sparse] = asked.stdout.split(/\r?\n/) as [string, string, string, string, string, string, string, string];
@@ -114,13 +121,22 @@ export async function createRunRepository(repoRoot: string, folder: string, show
       if (!NOT_CARRIED.test(key)) await change(["--add", key, value.length > 0 ? value.join("\n") : "true"]);
     }
   }
-  const largeFiles = join(common, "lfs");
-  if ((await lstat(largeFiles).catch(() => null))?.isDirectory()) await change(["lfs.storage", forGit(largeFiles)]);
   // What git finds out about the disk when it makes a repository: the user's may be on another one.
   const ignoresCase = (await lstat(join(folder, ".GIT")).catch(() => null)) !== null;
   await appendFile(settings, `${OWN_SETTINGS}[core]\n\tignorecase = ${ignoresCase}\n${more}`);
   await copyFile(settings, join(own, SETTINGS_FOR_COPIES));
   await appendFile(settings, withoutFilters(users));
+
+  // git-lfs knows only the objects that a copy names itself, not those that these name in turn, so the user's are named,
+  // too. Beside them it finds the user's large files, and it links to what it needs if it can: through that, an agent
+  // could write to them. From another disk it has to copy them. On the same one, a slash at the end, which means nothing
+  // to git, keeps it from looking there, and it finds the copies that the run has beside its own objects.
+  const storage = users.findLast((entry) => entry.startsWith("lfs.storage\n"))?.slice("lfs.storage\n".length);
+  const largeFiles = join(resolve(common, storage || "lfs"), "objects");
+  const [theirs, ours] = await Promise.all([largeFiles, own].map((place) => stat(place).catch(() => null)));
+  const canRead = theirs !== null && theirs.dev !== ours?.dev && largeFiles === join(dirname(objects), "lfs", "objects");
+  await writeFile(join(own, ALTERNATES_FOR_COPIES), `${forGit(objectsOf(folder))}\n${forGit(objects)}${canRead ? "" : "/"}\n`);
+  return canRead ? null : largeFiles;
 }
 
 /** Records in the run's repository which commit its copies stand at. */
@@ -136,7 +152,7 @@ export async function createCopyRepository(runFolder: string, copy: string, comm
   const from = join(runFolder, ".git");
   for (const name of FOLDERS) await mkdir(join(own, name), { recursive: true });
   for (const name of ["logs", "refs"]) await cp(join(from, name), join(own, name), { recursive: true });
-  await writeFile(join(own, "objects/info/alternates"), `${forGit(objectsOf(runFolder))}\n`);
+  await copyFile(join(from, ALTERNATES_FOR_COPIES), join(own, "objects/info/alternates"));
   for (const name of PARTS) await copyFile(join(from, name), join(own, name)).catch(() => undefined);
   await copyFile(join(from, SETTINGS_FOR_COPIES), join(own, "config"));
   await writeFile(join(own, "HEAD"), `${commit}\n`);

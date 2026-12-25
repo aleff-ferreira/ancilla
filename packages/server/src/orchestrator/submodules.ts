@@ -1,11 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { chmod, copyFile, lstat, lutimes, mkdir, readFile, readdir, readlink, rm, statfs, symlink, unlink } from "node:fs/promises";
+import { chmod, copyFile, lstat, lutimes, mkdir, readFile, readdir, readlink, rm, symlink, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { TxnSubmodule } from "@ancilla/daemon";
 import { forAll, isOfGit } from "./applyChanges.js";
-import { compareFiles, isExecutable, largeFilePointerId } from "./diskContent.js";
+import { compareFiles, isExecutable, largeFilePointerId, roomForCopies } from "./diskContent.js";
 import { SUBMODULE_MODE, addToIndex, copyGitIndex, execGit, filteredPaths, indexEntries, overlookNothing, submodulesAmong, type GitOptions } from "./git.js";
+import { takeLargeFiles } from "./largeFiles.js";
 import { createCopyRepository, createRunRepository, forGit, standAt } from "./privateRepository.js";
 
 /**
@@ -18,24 +19,15 @@ import { createCopyRepository, createRunRepository, forGit, standAt } from "./pr
 
 /**
  * What prevails over the user's settings. Files are copied with their times, by which git sees that they are the same
- * without reading them all, as long as it does not mind what is new in every copy. And what Git LFS stores for an agent
- * goes into its copy.
+ * without reading them all, as long as it does not mind what is new in every copy.
  */
 const SETTINGS = `[core]
 	checkStat = minimal
 	trustctime = false
-[lfs]
-	storage = lfs
 `;
 
 /** Submodules that are recorded or looked at together. */
 const AT_ONCE = 4;
-
-/**
- * How many times the disk must have room for all submodules: once for the run and once for each agent that works at the
- * same time, with enough left for what they build. Otherwise agents do better without a submodule than on a full disk.
- */
-const ROOM_FOR = 10;
 
 type SubmoduleFile = TxnSubmodule["files"][number];
 
@@ -75,6 +67,7 @@ export interface Recording {
   signal?: AbortSignal;
   /** Told of files, and of submodules as a whole, that agents have to do without. */
   leaveOut: (submodule: string, why: string, files?: readonly string[]) => void;
+  log?: (message: string) => void;
 }
 
 /** A recording that is going on, with the size of what it has copied so far. */
@@ -106,11 +99,11 @@ async function recordIn(holder: Holder, submodules: ReadonlyMap<string, string |
 
 /** Records a submodule and those in it. `commit` is what its holder asks for; null if that does not know it yet. */
 async function recordSubmodule(holder: Holder, name: string, commit: string | null, baseDir: string, recording: Work): Promise<TxnSubmodule[]> {
-  const { signal, known } = recording;
+  const { signal, known, log } = recording;
   const users = await findSubmodule(holder, name, signal);
   if (!users) return [];
   const { folder, head } = users;
-  await createRunRepository(folder, baseDir, recording.showStash, SETTINGS);
+  const largeFiles = await createRunRepository(folder, baseDir, recording.showStash, SETTINGS);
   await standAt(baseDir, head);
   // From here on, git goes by the run's repository, and only reads the user's folder.
   const own = join(baseDir, ".git");
@@ -143,6 +136,7 @@ async function recordSubmodule(holder: Holder, name: string, commit: string | nu
   }
 
   const copied = await takeFiles(files, users, baseDir, recording);
+  await takeLargeFiles({ project: folder, users: largeFiles, runFolder: baseDir, entries, cwd: baseDir, env: offline(), signal, log });
   return [
     {
       path,
@@ -186,9 +180,7 @@ async function takeIndex({ folder, index }: Found, own: string, options: GitOpti
 async function takeFiles(files: readonly UsersFile[], users: Found, baseDir: string, { signal, copied, leaveOut }: Work): Promise<UsersFile[]> {
   const size = files.reduce((sum, file) => sum + file.size, 0);
   copied.bytes += size;
-  // Some file systems do not tell what they have room for, and say that it is nothing.
-  const { bavail, bsize } = await statfs(baseDir);
-  if (bavail > 0 && copied.bytes * ROOM_FOR > bavail * bsize) throw new Error(`the disk has no room for copies of its ${Math.ceil(size / 2 ** 20)} MB`);
+  if (copied.bytes > (await roomForCopies(baseDir))) throw new Error(`the disk has no room for copies of its ${Math.ceil(size / 2 ** 20)} MB`);
   const unread = new Set<string>();
   await copyFiles(files, users.folder, baseDir, {
     signal,

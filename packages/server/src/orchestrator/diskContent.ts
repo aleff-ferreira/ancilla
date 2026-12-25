@@ -1,12 +1,18 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { open, stat } from "node:fs/promises";
+import { open, stat, statfs } from "node:fs/promises";
 
 /** Files are read in parts and as bytes: they may be larger than memory allows, and in any encoding. */
 const PART = 1 << 20;
 const LF = 10;
 const CR = 13;
 const NOTHING = Buffer.alloc(0);
+
+/**
+ * How many times the disk must have room for what a run copies: once for the run and once for each agent that works at
+ * the same time, with enough left for what they build. Otherwise agents do better without it than on a full disk.
+ */
+const ROOM_FOR = 10;
 
 export type LineEnding = "\n" | "\r\n";
 
@@ -54,6 +60,13 @@ async function sameBytes(a: AsyncIterable<Buffer>, b: AsyncIterable<Buffer>): Pr
   } finally {
     await Promise.all([left.return?.(), right.return?.()]);
   }
+}
+
+/** How many bytes a run may copy to the disk that a folder is on. */
+export async function roomForCopies(folder: string): Promise<number> {
+  const { bavail, bsize } = await statfs(folder);
+  // Some file systems do not tell what they have room for, and say that it is nothing.
+  return bavail > 0 ? (bavail * bsize) / ROOM_FOR : Infinity;
 }
 
 /** Windows has no such permission, so there nothing counts as executable. */

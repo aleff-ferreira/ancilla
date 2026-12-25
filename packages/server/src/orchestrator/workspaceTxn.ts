@@ -57,12 +57,14 @@ import {
   indexEntries,
   leavingOut,
   NOT_SPARSE,
+  outlastCheckout,
   overlookNothing,
   storeForPath,
   SUBMODULE_MODE,
   submodulesAmong,
 } from "./git.js";
 import { mergeLines, mergeNotebook } from "./hiddenContent.js";
+import { takeLargeFiles } from "./largeFiles.js";
 import { endServersIn } from "./leftBehind.js";
 import { createCopyRepository, createRunRepository, hasOwnHistory, objectsOf, standAt, TOOL_CACHE_DIRS } from "./privateRepository.js";
 import { layOutSubmodules, recordSubmodules, submoduleEntry, workInSubmodules } from "./submodules.js";
@@ -116,7 +118,7 @@ const COPY_TIMEOUT_AFTER_STOP_MS = 5_000;
 const HAND_OVER_LIST = "hand-over.txt";
 
 /** What a snapshot of a git project is made for, and what an earlier one of the same run has found. */
-type SnapshotOf = Pick<TxnRunHandle, "runId" | "repoRoot" | "showStash" | "submodules"> & { baseDir: string };
+type SnapshotOf = Pick<TxnRunHandle, "runId" | "repoRoot" | "showStash" | "largeFiles" | "submodules"> & { baseDir: string };
 
 /** What the copies of a git project start from. */
 interface Snapshot {
@@ -989,6 +991,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       const { passedOver } = await this.indexWorkingCopy(repoRoot, { env: envWithIdx, signal }, true);
       if (passedOver) this.log?.(`orchestrator-txn: git could not take in every file of ${repoRoot}, so agents go without: ${passedOver}`);
       const listed = await indexEntries(repoRoot, { env: envWithIdx, signal });
+      await takeLargeFiles({ project: repoRoot, users: run.largeFiles, runFolder: baseDir, entries: listed, cwd: repoRoot, env, signal, log: this.log });
       const { submodules, submodulesLeftOut } = await this.recordSubmodules(run, gitDir, submodulesAmong(listed), { env: envWithIdx, signal });
       const treeRes = await execGit(repoRoot, ["write-tree"], { env: envWithIdx, signal });
       const baseTree = treeRes.stdout.trim();
@@ -1029,6 +1032,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       showStash: run.showStash === true,
       known: run.submodules ?? [],
       signal: index.signal,
+      log: this.log,
       leaveOut: (submodule, why, files) => {
         if (!files) submodulesLeftOut.push(submodule);
         const what = files ? `${files.length} files of the submodule ${submodule}` : `the submodule ${submodule}`;
@@ -1160,8 +1164,8 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
       const baseDir = base.worktreePath;
       this.activeLeases.set(base.leaseId, base);
       try {
-        await createRunRepository(repoRoot, baseDir, params.showStash);
-        const run: SnapshotOf = { runId: params.runId, repoRoot, baseDir, showStash: params.showStash };
+        const largeFiles = await createRunRepository(repoRoot, baseDir, params.showStash);
+        const run: SnapshotOf = { runId: params.runId, repoRoot, baseDir, showStash: params.showStash, largeFiles };
         const { snapshotPaths, ...snapshot } = await this.snapshotGitWorkingTree(run, params.signal);
         const { vaultDir, manifest } = await this.buildBaselineVault(params.runId, snapshotPaths, (files, folder) =>
           this.checkOutFiles({ repoRoot, baseDir }, snapshot.baseTree, files, folder),
@@ -1607,11 +1611,12 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         const gitDir = (await execGit(run.repoRoot, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
         const env = withObjects(run, { GIT_DIR: gitDir, GIT_WORK_TREE: worktreePath, GIT_INDEX_FILE: index });
         await execGit(worktreePath, ["read-tree", "--reset", "-u", "--no-recurse-submodules", run.baseCommit], { env });
-        await copyGitIndex(index, this.indexAtStart(run, leaseId));
         const files = (await execGit(worktreePath, ["ls-files", "-z"])).stdout.split("\0").filter(Boolean);
         const filtered = new Map<string, string>();
         await forAll([...(await filteredPaths(run.repoRoot, files))], async (path) => void filtered.set(path, await untouchedState(join(worktreePath, path))));
         this.filteredAtStart.set(leaseId, filtered);
+        await outlastCheckout(index, [...filtered.keys()].map((path) => join(worktreePath, path)));
+        await copyGitIndex(index, this.indexAtStart(run, leaseId));
         await layOutSubmodules(run.submodules ?? [], worktreePath);
       } else {
         await mkdir(worktreePath, { recursive: true });

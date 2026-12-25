@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -17,8 +17,8 @@ after(() => {
   for (const dir of made) rmSync(dir, { recursive: true, force: true });
 });
 
-function temp(name: string): string {
-  const dir = mkdtempSync(join(tmpdir(), `ancilla-versions-${name}-`));
+function temp(name: string, within = tmpdir()): string {
+  const dir = mkdtempSync(join(within, `ancilla-versions-${name}-`));
   made.push(dir);
   return dir;
 }
@@ -72,6 +72,69 @@ const everything = (...folders: string[]): string[] =>
       return [`${path} ${lstatSync(path).mode} ${content}`];
     }),
   );
+
+/**
+ * Does what Git LFS does as far as it matters here, so that no test needs an installation of it. It keeps large files in
+ * the repository that git works for. One that is missing there it takes from beside the objects which that repository
+ * names, by a link if it can, or else from a server, which is a folder here. Like in Go, a path that ends in a slash is
+ * its own parent.
+ */
+const LARGE_FILES = `import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+const [what, server] = process.argv.slice(2);
+const git = (...args) => { try { return execFileSync("git", args, { encoding: "utf8" }).trim(); } catch { return ""; } };
+const repository = resolve(git("rev-parse", "--git-common-dir"));
+const store = resolve(repository, git("config", "lfs.storage") || "lfs");
+const pathIn = (folder, id) => join(folder, "objects", id.slice(0, 2), id.slice(2, 4), id);
+const input = readFileSync(0);
+const id = what === "clean" ? createHash("sha256").update(input).digest("hex") : /sha256:(\\w+)/.exec(String(input))[1];
+const file = pathIn(store, id);
+mkdirSync(dirname(file), { recursive: true });
+if (what === "clean") {
+  const written = join(store, id + process.pid);
+  writeFileSync(written, input);
+  if (existsSync(file)) unlinkSync(written); else renameSync(written, file);
+  if (existsSync(server)) writeFileSync(join(server, id), input);
+  process.stdout.write(\`version https://git-lfs.github.com/spec/v1\\noid sha256:\${id}\\nsize \${input.length}\\n\`);
+} else {
+  const alternates = join(repository, "objects/info/alternates");
+  const named = existsSync(alternates) ? readFileSync(alternates, "utf8").split("\\n").filter(Boolean) : [];
+  const found = named.map((objects) => pathIn(join(objects.replace(/[^/]*$/, ""), "lfs"), id)).find((path) => existsSync(path));
+  if (!existsSync(file) && found) try { linkSync(found, file); } catch { copyFileSync(found, file); }
+  if (!existsSync(file)) copyFileSync(join(server, id), file);
+  process.stdout.write(readFileSync(file));
+}
+`;
+const hasGitLfs = spawnSync("git-lfs", ["version"]).status === 0;
+
+/** Has git use Git LFS during `work`, or the stand-in, whose server is a folder. Nothing in the machine's settings counts. */
+async function withLargeFiles(by: "stand-in" | "git-lfs", work: (server: string) => Promise<void>): Promise<void> {
+  const folder = temp("lfs");
+  const server = join(folder, "server");
+  mkdirSync(server);
+  writeFileSync(join(folder, "lfs.mjs"), LARGE_FILES);
+  const names = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"] as const;
+  const before = names.map((name) => process.env[name]);
+  process.env["GIT_CONFIG_GLOBAL"] = join(folder, "settings");
+  process.env["GIT_CONFIG_NOSYSTEM"] = "1";
+  try {
+    const set = (key: string, value: string): string => git(folder, "config", "--global", `filter.lfs.${key}`, value);
+    for (const what of ["clean", "smudge"]) set(what, by === "git-lfs" ? `git-lfs ${what} -- %f` : `node "${join(folder, "lfs.mjs").replaceAll("\\", "/")}" ${what} "${server.replaceAll("\\", "/")}"`);
+    if (by === "git-lfs") set("process", "git-lfs filter-process");
+    set("required", "true");
+    await work(server);
+  } finally {
+    for (const [i, name] of names.entries()) {
+      if (before[i] === undefined) delete process.env[name];
+      else process.env[name] = before[i];
+    }
+  }
+}
+
+/** Content that is no text, but has what git would take for a line ending. */
+const film = (scene: number): Buffer => Buffer.alloc(5_000, Buffer.from([0, 255, 13, 10, 0, ...Array.from({ length: 251 }, (_, i) => (i * scene) % 251)]));
 
 /** One agent makes a change in its copy; the user does something in the project meanwhile; the change is applied. */
 async function apply(repo: string, edit: Edit, user: { before?: Edit; after?: Edit; showStash?: boolean } = {}) {
@@ -447,6 +510,94 @@ describe("an agent's copy of a git project", () => {
     }
   });
 
+  const otherDisk = existsSync("/dev/shm") && statSync("/dev/shm").dev !== statSync(tmpdir()).dev ? "/dev/shm" : undefined;
+  for (const [name, by, disk, place] of [
+    ["on the same disk", "stand-in", tmpdir(), ".git/lfs"],
+    ["on another disk", "stand-in", otherDisk, ".git/lfs"],
+    ["from a place that the user has chosen", "stand-in", tmpdir(), "large files"],
+    ["with Git LFS itself", "git-lfs", hasGitLfs ? tmpdir() : undefined, ".git/lfs"],
+  ] as const) {
+    it(`has a place of its own for the large files of Git LFS, and finds the project's (${name})`, { skip: disk === undefined }, () =>
+      withLargeFiles(by, async (server) => {
+        // Everything has to come from the disk.
+        rmSync(server, { recursive: true });
+        const repo = project("git");
+        const store = join(repo, place);
+        if (place !== ".git/lfs") {
+          git(repo, "config", "lfs.storage", store);
+          writeFileSync(join(repo, ".gitignore"), `/${place}/\n`);
+        }
+        writeFileSync(join(repo, ".gitattributes"), "*.large filter=lfs -text\n");
+        writeFileSync(join(repo, "other.large"), film(9));
+        for (const scene of [1, 2, 3]) {
+          writeFileSync(join(repo, "film.large"), film(scene));
+          git(repo, "add", "-A");
+          git(repo, "commit", "-q", "-m", `scene ${scene}`);
+        }
+        const start = everything(store);
+        const folders = [store, ...readdirSync(store, { recursive: true, withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? [join(entry.parentPath, entry.name)] : []))];
+        const allow = (mode: number): void => folders.forEach((folder) => posix && chmodSync(folder, mode));
+        // This one the user fetches while agents are at work.
+        const id = createHash("sha256").update(film(1)).digest("hex");
+        const [late, elsewhere] = [join(store, "objects", id.slice(0, 2), id.slice(2, 4), id), join(temp("late"), id)];
+        renameSync(late, elsewhere);
+
+        const txn = new NodeWorkspaceTxnManager({ dataDir: temp("data"), stageBaseDir: temp("stage", disk) });
+        const run = await txn.beginRun({ runId: `large files ${name}`, repoRoot: repo });
+        try {
+          const candidate = await versionBy(txn, run, "one", (root) => {
+            const shown = (): Buffer => readFileSync(join(root, "film.large"));
+            const stored = (): string[] => everything(join(root, ".git", "lfs", "objects")).map((line) => line.replace(/ \d+ \w+$/, ""));
+            renameSync(elsewhere, late);
+            // In the Linux sandbox, an agent can only read the user's folder.
+            allow(0o555);
+            try {
+              writeFileSync(join(root, "film.large"), film(4));
+              writeFileSync(join(root, "new.large"), film(5));
+              assert.equal(git(root, "status", "--short"), " M film.large\n?? new.large\n", "an edit made at once shows, too");
+              assert.equal(stored().length, 1, "git has not read the other files again, which would store them here");
+              if (by === "git-lfs") assert.match(git(root, "lfs", "ls-files"), /film\.large/, "Git LFS can read the project's history");
+              git(root, "add", "-A");
+              git(root, "stash");
+              assert.deepEqual(shown(), film(3), "the project's version is back");
+              git(root, "stash", "pop");
+              assert.deepEqual(shown(), film(4));
+              for (const [commit, scene] of [["HEAD~2", 2], ["HEAD", 3]] as const) {
+                git(root, "checkout", commit, "--", "film.large");
+                assert.deepEqual(shown(), film(scene));
+              }
+              const goBack = (): string => git(root, "checkout", "HEAD~3", "--", "film.large");
+              if (disk === otherDisk) assert.deepEqual((goBack(), shown()), film(1));
+              else assert.throws(goBack, "on the same disk, it would become a link to the user's file");
+              // Git LFS makes links if it can. Whatever is written to them must not get to the user's files.
+              for (const file of stored()) {
+                chmodSync(file, 0o644);
+                writeFileSync(file, "broken");
+              }
+              writeFileSync(join(root, "film.large"), film(4));
+            } finally {
+              allow(0o755);
+            }
+            assert.deepEqual(everything(store), start, "the user's large files are as they were");
+          });
+          assert.deepEqual(candidate.filesModified, ["film.large", "new.large"]);
+          const result = await txn.promoteCandidate(run, candidate);
+          assert.equal(result.promoted, true, result.reason);
+          const both = (root: string): Buffer[] => ["film.large", "new.large"].map((file) => readFileSync(join(root, file)));
+          assert.deepEqual(both(repo), [film(4), film(5)]);
+          assert.equal(git(repo, "status", "--short"), " M film.large\n?? new.large\n");
+
+          await versionBy(txn, await txn.refreshBaseSnapshot(run), "two", (root) => {
+            for (const file of ["film.large", "new.large"]) rmSync(join(root, file));
+            git(root, "checkout", "--", ".");
+            assert.deepEqual(both(root), [film(4), film(5)], "agents of the next round find what the first has made");
+          });
+        } finally {
+          await txn.endRun(run);
+        }
+      }));
+  }
+
   it("has the submodules as the user has them, and keeps what an agent does there to itself", async () => {
     const [inner, library, repo, outside] = [project("git"), project("git"), project("git"), temp("outside")];
     for (const path of ["inner", "parts/inner"]) addSubmodule(library, inner, path);
@@ -504,39 +655,10 @@ describe("an agent's copy of a git project", () => {
     assert.deepEqual(readdirSync(outside), []);
   });
 
-  it("does not take the large files of Git LFS in a submodule for changes, and leaves the user's store alone", async () => {
-    const folder = temp("lfs");
-    const server = join(folder, "server");
-    mkdirSync(server);
-    // Like Git LFS, it keeps large files in the repository that git works for, and gets missing ones from a server.
-    writeFileSync(
-      join(folder, "lfs.mjs"),
-      `import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-const input = readFileSync(0);
-const store = join(resolve(execFileSync("git", ["rev-parse", "--git-dir"], { encoding: "utf8" }).trim()), "lfs");
-mkdirSync(store, { recursive: true });
-if (process.argv[2] === "clean") {
-  const id = createHash("sha256").update(input).digest("hex");
-  for (const place of [store, process.argv[3]]) if (existsSync(place)) writeFileSync(join(place, id), input);
-  process.stdout.write(\`version https://git-lfs.github.com/spec/v1\\noid sha256:\${id}\\nsize \${input.length}\\n\`);
-} else {
-  const id = /sha256:(\\w+)/.exec(String(input))[1];
-  const place = [store, process.argv[3]].find((some) => existsSync(join(some, id)));
-  writeFileSync(join(store, id), readFileSync(join(place, id)));
-  process.stdout.write(readFileSync(join(store, id)));
-}
-`,
-    );
-    const run = (what: string): string => `node "${join(folder, "lfs.mjs").replaceAll("\\", "/")}" ${what} "${server.replaceAll("\\", "/")}"`;
-    const before = process.env["GIT_CONFIG_GLOBAL"];
-    process.env["GIT_CONFIG_GLOBAL"] = join(folder, "settings");
-    try {
-      for (const [key, value] of [["clean", run("clean")], ["smudge", run("smudge")], ["required", "true"]]) git(folder, "config", "--global", `filter.lfs.${key}`, value!);
+  it("does not take the large files of Git LFS in a submodule for changes, and leaves the user's store alone", () =>
+    withLargeFiles("stand-in", async (server) => {
       const [library, repo, other] = [project("git"), project("git"), project("git")];
-      const content = Buffer.from([0, 255, 13, 10, 0, ...Array.from({ length: 5_000 }, (_, i) => i % 251)]);
+      const content = film(1);
       writeFileSync(join(library, ".gitattributes"), "*.large filter=lfs -text\n");
       writeFileSync(join(library, "film.large"), content);
       git(library, "add", "-A");
@@ -548,6 +670,12 @@ if (process.argv[2] === "clean") {
       const rewrite = (root: string): void => writeFileSync(join(root, "lib", "film.large"), content);
       const edit = (root: string): void => writeFileSync(join(root, "lib", "film.large"), Buffer.concat([content, content]));
       const fetch = (root: string): string => git(root, ...fromFolders, "submodule", "--quiet", "update", "--init");
+      const restore = (root: string): void => {
+        edit(root);
+        git(join(root, "lib"), "add", "film.large");
+        git(join(root, "lib"), "checkout", "HEAD", "--", "film.large");
+        assert.deepEqual(readFileSync(join(root, "lib", "film.large")), content);
+      };
       // One that the user has not checked out.
       assert.deepEqual((await apply(other, fetch)).candidate.notCarried, []);
       assert.deepEqual((await apply(other, (root) => (fetch(root), edit(root)))).candidate.notCarried, ["lib/"]);
@@ -555,7 +683,7 @@ if (process.argv[2] === "clean") {
       // One that is there needs no server: the user may have the file itself, a changed one, or only the pointer to it.
       rmSync(server, { recursive: true });
       const pointer = git(library, "show", "HEAD:film.large");
-      for (const [users, tries] of [[content, [rewrite, edit]], ["changed\n", [edit]], [pointer, [rewrite]]] as const) {
+      for (const [users, tries] of [[content, [rewrite, restore, edit]], ["changed\n", [restore, edit]], [pointer, [rewrite]]] as const) {
         writeFileSync(join(repo, "lib", "film.large"), users);
         const start = everything(join(repo, "lib"), join(repo, ".git", "modules"));
         const head = (root: string): string => git(join(root, "lib"), "rev-parse", "HEAD");
@@ -567,11 +695,7 @@ if (process.argv[2] === "clean") {
         for (const change of tries) assert.deepEqual((await apply(repo, change)).candidate.notCarried, change === edit ? ["lib/"] : []);
         assert.deepEqual(everything(join(repo, "lib"), join(repo, ".git", "modules")), start);
       }
-    } finally {
-      if (before === undefined) delete process.env["GIT_CONFIG_GLOBAL"];
-      else process.env["GIT_CONFIG_GLOBAL"] = before;
-    }
-  });
+    }));
 
   it("tells of changes to a submodule, but not when an agent has only fetched it", async () => {
     const [library, repo] = [project("git"), project("git")];
