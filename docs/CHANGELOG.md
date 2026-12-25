@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **You go on writing where you were when a dialog closes (`packages/ui/src/components/ui/{focusReturn.ts,overlays.tsx}`).** After the command palette, "Add project", the Studio, the activity drawer or any other dialog, nothing had the keyboard focus. What you typed next was lost, or worse: while an approval waited, the letter `a` allowed it and `r` refused it. The focus is now back as soon as the dialog closes, before it has faded, so not even the first letter goes missing. It returns to the message that you were writing, also if you opened the dialog with the mouse, from the palette or from a menu. If you had reached a button with the keyboard, it returns to that button.
+- **What you have just opened keeps the keyboard (`packages/ui/src/components/ui/{focusReturn.ts,overlays.tsx}`).** "New thread" in a project's menu opened a thread that you could not write in at once, and "Rename folder…" a dialog that you could not type in: the menu took the focus back while it closed. And a thread that came up behind "Add project" took the focus from it. It now stays in the dialog, and the thread has it when the dialog closes.
+- **Escape closes one thing at a time (`packages/ui/src/components/ui/focusReturn.ts`, `packages/ui/src/components/composer/Composer.tsx`).** In the question whether to stop a run, it closed the Run Monitor behind the question as well. And an Escape that you press twice or hold down to close a dialog does not stop the turn that is running, although the message has the focus again by then. A later one stops it, as before.
+
 ## 1.2.1
 
 This release includes everything under 1.2.0.

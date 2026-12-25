@@ -628,6 +628,7 @@ describe("M4 error recovery, format parity, streaming perf, and UI fixes", () =>
     assert.equal(isImeComposingKeyEvent({ nativeEvent: { isComposing: false, keyCode: 13 }, key: "Enter" }), false);
     assert.equal(shouldEscapeStopTurn({ key: "Escape", running: true, sessionId: "s1", menuOpen: false }), true);
     assert.equal(shouldEscapeStopTurn({ key: "Escape", running: true, sessionId: "s1", menuOpen: true }), false);
+    assert.equal(shouldEscapeStopTurn({ key: "Escape", repeat: true, running: true, sessionId: "s1", menuOpen: false }), false, "held down since it closed a dialog");
 
     // Reload file clears draft & conflict and bumps fileVersions
     const key = fileKey("/work/app", "src/a.ts");
