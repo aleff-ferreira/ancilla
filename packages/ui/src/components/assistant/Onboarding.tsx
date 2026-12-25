@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useNow } from "../../app/context.js";
 import { errorMessage } from "../../client.js";
 import type { AssistantAutonomy, AssistantCharacterView, AssistantProfileView } from "../../types.js";
 import { Pick } from "../settings/layout.js";
@@ -39,6 +40,7 @@ export function Onboarding(props: { profile: AssistantProfileView; onDone: () =>
   const [autonomy, setAutonomy] = useState<AssistantAutonomy>(props.profile.autonomy);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const now = useNow(60_000);
   const shown = name.trim() || "Ancilla";
   const change = (patch: CharacterChange) => setCharacter((c) => mergeCharacter(c, patch));
 
@@ -107,7 +109,7 @@ export function Onboarding(props: { profile: AssistantProfileView; onDone: () =>
       ) : (
         <div className="grid gap-5 @min-[760px]:grid-cols-[minmax(0,260px)_minmax(0,1fr)]">
           <div className="pinned @min-[760px]:sticky @min-[760px]:top-2 @min-[760px]:self-start">
-            <Preview draft={character} name={shown} size={132} line={step === 3 ? say("hello", character, { name: shown }, Date.now()) : greeting(character, { name: shown }, Date.now())} />
+            <Preview draft={character} name={shown} size={132} line={step === 3 ? say("hello", character, { name: shown }, now) : greeting(character, { name: shown }, now)} />
           </div>
           <div className="min-w-0 ancilla-surface-elevated rounded-2xl p-4 @min-[560px]:p-5">
             {step === 1 ? <LookEditor draft={character} onChange={change} /> : null}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { AcousticString, VoiceSpectrumBars } from "./VoiceVisuals.js";
-import { useApp, useController } from "../../app/context.js";
+import { useApp, useController, useNow } from "../../app/context.js";
 import { errorMessage } from "../../client.js";
 import { providerBadgeName } from "../../model/models.js";
 import type { ProviderId, VoiceBrainSetting, VoiceConversationView, VoiceSettingsView, VoiceStatusView } from "../../types.js";
@@ -862,6 +862,7 @@ function Conversations(props: { settings: VoiceSettingsView; save: (patch: Recor
   const [utterances, setUtterances] = useState<UtteranceView[]>([]);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [titleDraft, setTitleDraft] = useState("");
+  const now = useNow(30_000);
   useEffect(() => {
     if (typeof controller.voice !== "function") return;
     let cancelled = false;
@@ -918,7 +919,6 @@ function Conversations(props: { settings: VoiceSettingsView; save: (patch: Recor
       setError(errorMessage(e));
     }
   };
-  const now = Date.now();
   return (
     <Section title="Conversations it keeps">
       {projects.length > 0 ? (

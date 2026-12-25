@@ -1,4 +1,5 @@
 import { useCallback, useState } from "react";
+import { useNow } from "../../app/context.js";
 import { errorMessage } from "../../client.js";
 import { desktopRequests, digestLine, isEdited, networkChoices, startingPick, switchesReads, type DesktopRequest } from "../../model/desktop.js";
 import type { DesktopDigestView, DesktopFindingView, DesktopOrderView, DesktopProfilesView, DesktopSettingsReply, DesktopSettingsView, DesktopStatusView } from "../../types.js";
@@ -265,11 +266,13 @@ export function AwaySummaryView(props: { finding: DesktopFindingView; now: numbe
 
 function AwaySummary(props: { finding: DesktopFindingView }) {
   const [seen, setSeen] = useState<string | null>(awaySeen);
-  if (seen === props.finding.id) return null;
+  const read = seen === props.finding.id;
+  const now = useNow(30_000, !read);
+  if (read) return null;
   return (
     <AwaySummaryView
       finding={props.finding}
-      now={Date.now()}
+      now={now}
       onDismiss={() => {
         try {
           window.localStorage.setItem(AWAY_SEEN_KEY, props.finding.id);

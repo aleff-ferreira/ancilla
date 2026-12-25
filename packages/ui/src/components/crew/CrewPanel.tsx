@@ -1032,19 +1032,6 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
   const isExecutionFinalized = resolvedRun !== null && !runLive(resolvedRun);
 
   useEffect(() => {
-    const targetId = scheduledFocusIdRef.current;
-    if (targetId === null) {
-      return;
-    }
-    const matchingElement = registeredRowElements.current.get(targetId);
-    if (matchingElement) {
-      scheduledFocusIdRef.current = null;
-      matchingElement.focus({ preventScroll: true });
-      matchingElement.scrollIntoView?.({ block: "nearest" });
-    }
-  });
-
-  useEffect(() => {
     if (activePeekId !== null && activePeekId !== effectiveFocusTarget) {
       setActivePeekId(null);
     }
@@ -1062,21 +1049,37 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
     };
   }, []);
 
+  /**
+   * Gives the focus to the row that was asked for: at once or, in a long list, when the list has scrolled to it and drawn it.
+   * Left for the next time this panel is drawn, the request would take the focus from whatever the user does by then.
+   */
+  const settleFocus = useCallback(() => {
+    const targetId = scheduledFocusIdRef.current;
+    const matchingElement = targetId === null ? undefined : registeredRowElements.current.get(targetId);
+    if (matchingElement) {
+      scheduledFocusIdRef.current = null;
+      matchingElement.focus({ preventScroll: true });
+      matchingElement.scrollIntoView?.({ block: "nearest" });
+    }
+  }, []);
+
   const changeFocusRow = useCallback((rowId: string | null) => {
     if (rowId === null) {
       return;
     }
     scheduledFocusIdRef.current = rowId;
     setActiveFocusedId(rowId);
-  }, []);
+    settleFocus();
+  }, [settleFocus]);
 
   const registerRowRef = useCallback((rowId: string, elem: HTMLElement | null) => {
     if (elem) {
       registeredRowElements.current.set(rowId, elem);
+      settleFocus();
     } else {
       registeredRowElements.current.delete(rowId);
     }
-  }, []);
+  }, [settleFocus]);
 
   const openInspectorForAgent = useCallback(
     (agentId: string | null) => {

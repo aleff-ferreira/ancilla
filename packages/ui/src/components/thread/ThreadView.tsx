@@ -36,6 +36,7 @@ import { ApprovalPanel, PlanPanel, QuestionPanel, QueuedList, ReadOnlyNotice, St
 import { GoalPanel } from "./GoalPanel.js";
 import { ThreadMoveSubmenu, revealLabel } from "../sidebar/Sidebar.js";
 import { NeedsYouChip, CrewStatus, CrewToggle, focusRequestPanel, headerRun, staleAge, useLanded } from "../crew/HeaderChips.js";
+import { ThreadCrew } from "../crew/CrewAnchorRow.js";
 import { CrewDockCard, primaryRun } from "../crew/CrewCard.js";
 import { ThreadPresence, lastOutcome } from "../assistant/companion/ThreadPresence.js";
 import { SubstrateField, exciteSubstrate } from "../../rendering/index.js";
@@ -158,7 +159,7 @@ export function ThreadView(props: { sessionId: string }) {
         <div className="@container cyber-grid-canvas flex min-w-0 flex-1 flex-col" data-column="">
           <SubstrateField column={728} />
           <TurnSignal key={props.sessionId} running={running} fold={fold} />
-          {thread ? <Transcript sessionId={props.sessionId} thread={thread} /> : <div className="min-h-0 flex-1" />}
+          {thread ? <ThreadCrew.Provider value={crew}><Transcript sessionId={props.sessionId} thread={thread} /></ThreadCrew.Provider> : <div className="min-h-0 flex-1" />}
           <Dock session={session} thread={thread} running={running} crew={crew} crewStale={crewStale} />
         </div>
         {sidePanel === "crew" ? <CrewPanel sessionId={props.sessionId} />

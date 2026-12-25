@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import { useApp, useController } from "../../app/context.js";
+import { useApp, useController, useNow } from "../../app/context.js";
 import { AncillaError, errorMessage } from "../../client.js";
 import {
   ASSISTANT_AVATAR_MAX,
@@ -129,13 +129,14 @@ export function PersonaPanel(props: { profile: AssistantProfileView; changed: ()
   const hasCustomSpot = useApp((s) => s.prefs.assistantPosition !== null);
   const invite = useApp((s) => s.prefs.assistantInvite);
   const { draft, update, saving, error } = useSettings(props.profile, props.changed);
+  const now = useNow(60_000);
   const c = draft.character;
   const name = draft.name.trim() || "Ancilla";
   return (
     <div>
       {/* It follows you down the page, so a change made far from it still shows on it, when the window is tall and wide enough to spare the room (a narrow one has no room to give). */}
       <div className="pinned z-10 mt-6 [@media(min-height:760px)_and_(min-width:640px)]:sticky [@media(min-height:760px)_and_(min-width:640px)]:top-2">
-        <Preview draft={c} name={name} line={greeting(c, { name }, Date.now())} />
+        <Preview draft={c} name={name} line={greeting(c, { name }, now)} />
       </div>
       <p className="mt-2 h-4 text-right text-2xs text-subtle" role="status">{saving ? "Saving..." : error ? "" : "Saved as you go"}</p>
       {error ? <Notice tone="error">{error}</Notice> : null}
