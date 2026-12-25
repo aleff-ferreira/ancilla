@@ -76,8 +76,8 @@ const everything = (...folders: string[]): string[] =>
 /**
  * Does what Git LFS does as far as it matters here, so that no test needs an installation of it. It keeps large files in
  * the repository that git works for. One that is missing there it takes from beside the objects which that repository
- * names, by a link if it can, or else from a server, which is a folder here. Like in Go, a path that ends in a slash is
- * its own parent.
+ * names, by a link if it can, or else from a server, which is a folder here. It also puts a hook where git is to look
+ * for them. Like in Go, a path that ends in a slash is its own parent, and on Windows a full path has a drive.
  */
 const LARGE_FILES = `import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -86,7 +86,15 @@ import { dirname, join, resolve } from "node:path";
 const [what, server] = process.argv.slice(2);
 const git = (...args) => { try { return execFileSync("git", args, { encoding: "utf8" }).trim(); } catch { return ""; } };
 const repository = resolve(git("rev-parse", "--git-common-dir"));
-const store = resolve(repository, git("config", "lfs.storage") || "lfs");
+const settings = new Map(git("config", "--get-regexp", "^(lfs.storage|core.hookspath)$").split("\\n").map((line) => [line.slice(0, line.indexOf(" ")), line.slice(line.indexOf(" ") + 1)]));
+const hooks = settings.get("core.hookspath");
+if (hooks) try {
+  const isFull = process.platform === "win32" ? /^[a-z]:/i.test(hooks) : hooks.startsWith("/");
+  const folder = isFull ? hooks : join(process.cwd(), hooks);
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, "post-checkout"), "");
+} catch {}
+const store = resolve(repository, settings.get("lfs.storage") || "lfs");
 const pathIn = (folder, id) => join(folder, "objects", id.slice(0, 2), id.slice(2, 4), id);
 const input = readFileSync(0);
 const id = what === "clean" ? createHash("sha256").update(input).digest("hex") : /sha256:(\\w+)/.exec(String(input))[1];

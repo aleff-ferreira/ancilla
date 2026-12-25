@@ -26,9 +26,11 @@ export const GIT_TXN_FLAGS: readonly string[] = [
   "core.safecrlf=false",
   "-c",
   "core.longpaths=true",
-  // Hooks are for what the user does, not for making copies: a failing post-checkout hook would stop every agent.
+  // Hooks are for what the user does, not for making copies: a failing post-checkout hook would stop every agent. Git LFS
+  // makes the folder that this names and puts hooks of its own there. On Windows, it even took /dev/null for a folder of
+  // the project. This one cannot be made anywhere, as it would have to lie in a file.
   "-c",
-  "core.hooksPath=/dev/null",
+  `core.hooksPath=${process.execPath}/none`,
   "-c",
   "gc.auto=0",
 ];
