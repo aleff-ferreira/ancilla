@@ -82,12 +82,16 @@ test("a thread's view stays at its end while the composer changes, and goes to w
       const { x, y } = await read<{ x: number; y: number }>(`(() => { const { x, y, width, height } = ${find}.getBoundingClientRect(); return { x: x + width / 2, y: y + height / 2 }; })()`);
       for (const type of ["mousePressed", "mouseReleased"]) await send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
     };
+    /** Until the view has come to rest, and the page has heard of the last move. */
+    const atRest = () => {
+      let top = -1;
+      return until("the view stands still", (seen) => seen.top === top || ((top = seen.top), false));
+    };
     const scrollUp = async () => {
       const { x, y } = await read<{ x: number; y: number }>(`(() => { const { x, y } = document.querySelector('[data-column] .overflow-y-auto').getBoundingClientRect(); return { x: x + 60, y: y + 60 }; })()`);
       await send("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY: -260 });
       await until("the user has scrolled up", (seen) => seen.latest);
-      let top = -1;
-      return until("the view stands still", (seen) => seen.top === top || ((top = seen.top), false));
+      return atRest();
     };
     /** A message that goes to this thread, but not from this window. */
     const fromElsewhere = (text: string) => read<boolean>(`window.ancillaDemo.sendTurn(decodeURIComponent(location.hash.replace('#/t/', '')), ${JSON.stringify(text)}).then(() => true)`);
@@ -144,6 +148,19 @@ test("a thread's view stays at its end while the composer changes, and goes to w
     await enter();
     await until("the run is in view", () => read<boolean>(`(() => { const view = document.querySelector('[data-column] .overflow-y-auto').getBoundingClientRect(); const run = [...document.querySelectorAll('[data-column] .overflow-y-auto p')].find((p) => p.textContent === 'Compare three cache designs')?.closest('section, article'); const box = run?.getBoundingClientRect(); return Boolean(box) && box.bottom > view.top && box.top < view.bottom; })()`), 20_000);
     await atEnd("a mission is sent by a user who had scrolled up");
+    await idle();
+
+    // A run's diagram raises its agents above the lines between them. They must not lie over the way to the end as well.
+    await scrollUp();
+    await read<number>(`(() => {
+      const view = document.querySelector('[data-column] .overflow-y-auto');
+      const latest = [...document.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Latest');
+      const middle = (element) => { const { y, height } = element.getBoundingClientRect(); return y + height / 2; };
+      return (view.scrollTop += middle([...view.querySelectorAll('[data-node="lead"]')].at(-1)) - middle(latest));
+    })()`);
+    assert.ok((await atRest()).latest, "the way to the end is offered over the diagram");
+    await click("button", "Latest");
+    await atEnd("the way to the end is pressed where it lies over a run's diagram");
   } finally {
     await browser?.killTree();
     await browser?.exited;
