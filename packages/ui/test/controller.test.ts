@@ -1579,6 +1579,54 @@ describe("AncillaController", () => {
     stopController();
   });
 
+  it("numbers what the user sends to a thread, so that its view goes there, and nothing else", async () => {
+    const client = new MockAncillaRpcClient();
+    const { controller, stop: stopController } = await started(client);
+    try {
+      const count = async (what: string, act: () => unknown, by: 0 | 1) => {
+        const before = controller.store.get().sent?.nth ?? 0;
+        await act();
+        const { sent } = controller.store.get();
+        assert.strictEqual((sent?.nth ?? 0) - before, by, what);
+        if (by) assert.strictEqual(sent?.sessionId, "s1", what);
+      };
+
+      await count("a message", () => controller.send("hello"), 1);
+      await count("a message while a turn runs", () => controller.send("and then?"), 1);
+      await count("a prompt sent again", () => controller.retryTurn("s1", "hello, again"), 1);
+      await count("a shell command", () => controller.send("!ls"), 1);
+      await count("a goal, which starts the work itself", () => controller.send("/goal Ship the release"), 1);
+      await count("a paused goal that goes on", () => controller.continueGoal("s1", "Ship the release", "paused"), 1);
+      await count("a blocked goal that goes on", () => controller.continueGoal("s1", "Ship the release", "blocked"), 1);
+      await count("a compaction", () => controller.send("/compact"), 1);
+      await count("a research question", () => controller.send("/research what changed in WCAG 2.2?"), 1);
+
+      client.compactNoop = true;
+      await count("a compaction with nothing to compact", () => controller.send("/compact"), 0);
+      await count("a goal that is paused", () => controller.send("/goal pause"), 0);
+      await count("a setting", () => controller.send("/effort high"), 0);
+      await count("an unknown command", () => controller.send("/deploy now"), 0);
+      await count("a prompt that goes back to the composer", () => controller.prefillComposer("s1", "hello"), 0);
+      await count("a run that was started elsewhere", () => client.handler?.({ type: "research-run", sessionId: "s1", run: runningResearch({ runId: "theirs" }) }), 0);
+      await count("output", async () => {
+        client.handler?.({ type: "msp", sessionId: "s1", method: "item/completed", params: { item: { itemId: "own", kind: "agentMessage", status: "completed", revision: 1, turnId: "own", text: "Done." } }, at: 1 });
+        controller.flush();
+        assert.ok(controller.store.get().threads["s1"]?.fold.items["own"], "it is in the thread");
+      }, 0);
+
+      const answer = client.sendResult;
+      client.sendResult = async () => {
+        client.sendResult = answer;
+        throw new AncillaError("Session is not loaded", 409, "sessionNotLoaded");
+      };
+      await count("a message that its host takes at the second try", () => controller.send("once more"), 1);
+      controller.store.set((s) => ({ ...s, threads: { ...s.threads, s1: { ...s.threads["s1"]!, readOnly: true } } }));
+      await count("a message to a thread that is read-only here", () => controller.send("too late"), 0);
+    } finally {
+      stopController();
+    }
+  });
+
   it("falls back to asking the model for a goal on a host without goal commands", async () => {
     const client = new MockAncillaRpcClient();
     client.goalError = new AncillaError("no such method", 409, "methodNotFound");

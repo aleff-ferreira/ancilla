@@ -35,7 +35,15 @@ env:
   RELEASE_PRERELEASE: ${{ inputs.dry_run && 'true' || 'false' }}
   # The GitHub release page. tauri-action also copies it into latest.json as the update's notes.
   RELEASE_BODY: |
-    **New in 1.2.0**
+    **New in 1.2.1**
+    - **Close Ancilla, and go on later:** An Orchestrator run that is still at work when you close Ancilla can now be resumed after the next start. Before, it ended for good. Changes that had reached your project by then are not made twice.
+    - **"Completed" when the work is right:** In runs that the Lead plans, a checker that objects only to a sentence in a report no longer leaves the run partial, or starts another round of repairs. The answer is corrected instead. It also no longer tells of commits that only the agents' copies had.
+    - **The Linux window recovers by itself:** If WebKitGTK, which shows the page of the window, ends it, the page is loaded again with your thread open and your run still at work. Before, the window froze.
+    - **Closing the window leaves Ancilla in the tray:** On Linux with a tray, the AppImage used to quit instead.
+    - **A crash no longer passes for a success:** With API models and with the assistant, a command or a check that was killed, as when it runs out of memory, could read as passed.
+    - **A thread goes to what you send, and stays at its end:** Whatever you send, the view goes to it, also if you had scrolled up. It no longer leaves the end when the ensemble panel opens or closes, or, in the Linux app, while you type a message of several lines.
+
+    **With 1.2.0, new since 1.0.0**
     - **Every model does the whole job, then only the differences are settled:** In a project, each agent works in a copy of its own, and one agent settles what they did differently by running the versions. Your files change once, with the one result. Without a project, the same happens with their answers.
     - **Answers that are computed:** For sums, dates, long lists or a rule to be found from examples, any model can now answer with a small program. It runs in a sandbox that sees nothing but your text.
     - **Agreement saves a step:** When the strongest agent and another reach exactly the same result separately, that is the answer, and the run says how many agreed.

@@ -42,6 +42,28 @@ describe("closing the desktop window", () => {
     assert.deepEqual(await close(sent), ["close_hides_window", "onClose handler", "plugin:window|destroy"]);
   });
 
+  // The shell has told its server to close by now, so a window that went at once would end the app mid-install.
+  it("holds the window for a second close request until the first one's work is over, and lets it go if that fails", async () => {
+    const sent = shell({ close_hides_window: () => false });
+    const updater = desktopUpdater();
+    assert.ok(updater);
+    let fail: () => void = () => assert.fail("the close handler was not called");
+    updater.onClose(() => {
+      sent.push("onClose handler");
+      return new Promise<void>((_resolve, reject) => { fail = () => reject(new Error("the install failed")); });
+    });
+    await settle();
+    await emit("tauri://close-requested");
+    await emit("tauri://close-requested");
+    await settle();
+    assert.ok(!sent.includes("plugin:window|destroy"), "the window went before the work was over");
+    fail();
+    await settle();
+    await settle();
+    assert.equal(sent.filter((command) => command === "onClose handler").length, 1);
+    assert.ok(sent.includes("plugin:window|destroy"), sent.join(", "));
+  });
+
   it("still closes under a shell that cannot say which close it is", async () => {
     const sent = shell({ close_hides_window: () => { throw new Error("Command close_hides_window not allowed by ACL"); } });
     assert.deepEqual(await close(sent), ["close_hides_window", "onClose handler", "plugin:window|destroy"]);

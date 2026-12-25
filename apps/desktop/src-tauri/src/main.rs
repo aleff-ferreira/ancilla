@@ -19,11 +19,14 @@ mod activity;
 #[cfg(target_os = "linux")]
 mod linux_desktop;
 #[cfg(target_os = "linux")]
+mod linux_page;
+#[cfg(target_os = "linux")]
 mod single_instance;
 
-/// The local server and the write end of its stdin. The pipe is kept for the child's whole life: the server
-/// closes itself when the pipe ends (`STDIN_WATCHDOG_FLAG`), which happens when the quit drops it here and, with
-/// no help from anyone, when this process dies, so a sidecar never outlives a shell killed in Task Manager.
+/// The local server and the write end of its stdin. The pipe is kept until a close that ends the window: the server
+/// closes itself when the pipe ends (`STDIN_WATCHDOG_FLAG`), which happens when that close is asked for
+/// (`end_server_input`), when the quit drops it here and, with no help from anyone, when this process dies, so a
+/// sidecar never outlives a shell killed in Task Manager.
 struct Sidecar {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -52,11 +55,17 @@ const STOP_POLL: Duration = Duration::from_millis(100);
 const STDIN_WATCHDOG_FLAG: &str = "--close-on-stdin-eof";
 
 impl Sidecar {
-    /// Spawns with a pipe to its stdin, which this handle keeps until the child is stopped or this process ends.
+    /// Spawns with a pipe to its stdin, which this handle keeps until its input is ended, the child is stopped or this
+    /// process ends.
     fn spawn(cmd: &mut Command) -> std::io::Result<Sidecar> {
         let mut child = cmd.stdin(Stdio::piped()).spawn()?;
         let stdin = child.stdin.take();
         Ok(Sidecar { child, stdin })
+    }
+
+    /// The end of stdin without the wait: the server begins its own close, and a later stop waits for it.
+    fn end_input(&mut self) {
+        drop(self.stdin.take());
     }
 
     /// The updater's exit, the Linux reopen and the resource drop: at once, and waited for, so the port is free
@@ -85,6 +94,16 @@ impl Sidecar {
 }
 
 struct ServerChild(Arc<Mutex<Option<Sidecar>>>);
+
+/// Tells the server to close as soon as its window is asked to close and will go, not once it has gone: an
+/// AppImage's window goes only after its page has had its say (the updater's close listener), and until the server
+/// is told, a copy of Ancilla opened meanwhile finds it live, is refused and shows that Ancilla is already open. The
+/// quit itself still begins when the window is destroyed.
+fn end_server_input(slot: &Mutex<Option<Sidecar>>) {
+    if let Some(sidecar) = locked(slot).as_mut() {
+        sidecar.end_input();
+    }
+}
 
 /// Stops the local server, killed and waited for, when Tauri clears its resources (`cleanup_before_exit`): on
 /// every exit, and right before the updater quits the app to run the installer, since the updater builder the
@@ -1335,7 +1354,10 @@ fn build_main_window(app: &tauri::AppHandle, initial_url: Url) -> tauri::Result<
 
     let win = window_config.build()?;
     #[cfg(target_os = "linux")]
-    attach_linux_media_permissions(&win, app);
+    {
+        attach_linux_media_permissions(&win, app);
+        linux_page::keep_alive(&win, app);
+    }
     Ok(win)
 }
 
@@ -1412,7 +1434,10 @@ fn toggle_companion_hud_window(app: &tauri::AppHandle) -> Result<bool, String> {
     }
     let win = builder.build().map_err(|e| e.to_string())?;
     #[cfg(target_os = "linux")]
-    attach_linux_media_permissions(&win, app);
+    {
+        attach_linux_media_permissions(&win, app);
+        linux_page::keep_alive(&win, app);
+    }
     #[cfg(not(target_os = "linux"))]
     let _ = &win;
     Ok(true)
@@ -1857,6 +1882,7 @@ fn main() {
                             });
                         } else {
                             quit.close_asked(true);
+                            end_server_input(&app_handle.state::<ServerChild>().0);
                         }
                     }
                     tauri::WindowEvent::Destroyed => {
@@ -1951,7 +1977,7 @@ mod tests {
         parse_listening_url, plain_path, read_owner_record, remember_port, rotate_server_log, server_args, splash_page_url,
         stable_port, start_with_retry, AtExit, Began, BootError, OwnerRecord, Quit, QuitPhase, ResidentState, Sidecar,
         StartFailure, StopOutcome, ERROR_PATH, OWNER_FILE, PORT_FILE, READY_LINE_DEADLINE, SIDECAR_STOP_GRACE, SPLASH_PAGE,
-        SPLASH_PATH, STDIN_WATCHDOG_FLAG, TRAY_ICON_RGBA,
+        SPLASH_PATH, STDIN_WATCHDOG_FLAG, TRAY_ICON_RGBA, end_server_input,
     };
     #[cfg(unix)]
     use super::{latest_nvm_node, prepend_to_path, select_probe_path, well_known_nodes_in};
@@ -2420,6 +2446,24 @@ mod tests {
         deaf.arg("-e").arg("setInterval(() => {}, 1000);").stdout(Stdio::null()).stderr(Stdio::null());
         let sidecar = Sidecar::spawn(&mut deaf).unwrap();
         assert!(matches!(sidecar.stop_gracefully(Duration::from_millis(300)), StopOutcome::Killed));
+    }
+
+    #[test]
+    fn a_close_request_ends_the_servers_input_and_leaves_the_stop_to_wait_for_it() {
+        assert!(super::node_runs(Path::new("node")), "node is not on the PATH: this test needs it to run a child");
+        let mut listening = super::command("node");
+        listening
+            .arg("-e")
+            .arg("process.stdin.on('end', () => process.exit(0)); process.stdin.resume(); setTimeout(() => process.exit(3), 10000);")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let slot = std::sync::Mutex::new(Some(Sidecar::spawn(&mut listening).unwrap()));
+        end_server_input(&slot);
+        // The child ends by itself, told only by the end of its input.
+        let mut sidecar = super::locked(&slot).take().expect("the sidecar stays for the stop");
+        assert_eq!(sidecar.child.wait().unwrap().code(), Some(0));
+        assert!(matches!(sidecar.stop_gracefully(Duration::from_secs(8)), StopOutcome::Exited(Some(0))));
+        end_server_input(&slot);
     }
 
     #[cfg(unix)]

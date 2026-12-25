@@ -1,6 +1,5 @@
 import { ArrowCounterClockwiseIcon, ArrowDownIcon, CaretRightIcon, ClockCounterClockwiseIcon, NotePencilIcon, SquareIcon, TerminalWindowIcon, WarningCircleIcon, XIcon } from "../ui/icons.js";
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useStickToBottom } from "use-stick-to-bottom";
 import { useApp, useController, useNow } from "../../app/context.js";
 import { useSampled } from "../../app/sampled.js";
 import type { AncillaController } from "../../model/controller.js";
@@ -24,6 +23,7 @@ import { Collapse, PixelLoader } from "../ui/sourced.js";
 import { AgentText, CompactionRow, DiffChips, GenericRow, ReasoningRow, ShellRow, SteerBubble, SubagentRow, ToolRow, type Gate } from "./items.js";
 import { CrewAnchorRow } from "../crew/CrewAnchorRow.js";
 import { OrchestratorRunRow } from "../orchestrator/OrchestratorRunRow.js";
+import { useFollowEnd } from "./followEnd.js";
 import { ResearchRunRow } from "./ResearchRunRow.js";
 
 type GateMapping = Record<string, Gate>;
@@ -483,28 +483,13 @@ export function Transcript(props: { sessionId: string; thread: ThreadState }) {
     return registry;
   }, [thread.attachments]);
 
-  const { scrollRef, contentRef, isAtBottom, scrollToBottom } = useStickToBottom({ initial: "instant", resize: "smooth" });
+  const lastSent = useApp((s) => (s.sent?.sessionId === sessionId ? s.sent.nth : 0));
+  const { scrollRef, contentRef, isAtBottom, scrollToBottom } = useFollowEnd(lastSent);
 
   const activeInteractionRequests = Object.keys(threadFold.approvals).length + Object.keys(threadFold.userInputs).length;
   useEffect(() => {
     if (activeInteractionRequests > 0) void scrollToBottom();
   }, [activeInteractionRequests, scrollToBottom]);
-
-  const stickBottomRef = useRef(isAtBottom);
-  stickBottomRef.current = isAtBottom;
-
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    let priorHeight = el.clientHeight;
-    const ro = new ResizeObserver(() => {
-      const cur = el.clientHeight;
-      if (cur < priorHeight && stickBottomRef.current) void scrollToBottom();
-      priorHeight = cur;
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [scrollRef, scrollToBottom]);
 
   const isTranscriptBlank = chronologicalEntries.length === 0 && visibleEchoPrompts.length === 0;
   const providerLabel = useSessionProviderLabel(sessionId);
@@ -513,7 +498,8 @@ export function Transcript(props: { sessionId: string; thread: ThreadState }) {
     <FileLinksContext.Provider value={markdownFileHandlers}>
       <div className="relative min-h-0 flex-1">
         <div ref={scrollRef} className="h-full overflow-y-auto [scrollbar-gutter:stable_both-edges]">
-          <div ref={contentRef} className="mx-auto flex w-full max-w-[800px] flex-col gap-9 px-4 pt-8 pb-10 @min-[520px]:px-6">
+          {/* The outer element holds the height of the inner one (followEnd.ts). */}
+          <div><div ref={contentRef} className="mx-auto flex w-full max-w-[800px] flex-col gap-9 px-4 pt-8 pb-10 @min-[520px]:px-6">
             {thread.truncated && <p className="text-center text-xs text-subtle">Earlier turns are not shown. Open the session in {providerLabel} to see the full history.</p>}
             {thread.load === "loading" && isTranscriptBlank && <TranscriptSkeletonCards />}
             {chronologicalEntries.map((entry) =>
@@ -543,7 +529,7 @@ export function Transcript(props: { sessionId: string; thread: ThreadState }) {
             {visibleEchoPrompts.map((echo) => <InTransitPromptIndicator key={echo.localId} echo={echo} />)}
             {thread.load === "error" && <SessionLoadFailureView sessionId={sessionId} message={thread.error} />}
             {isTranscriptBlank && thread.load === "ready" && <FreshThreadCleanSlate sessionId={sessionId} />}
-          </div>
+          </div></div>
         </div>
         {!isAtBottom && !isTranscriptBlank && (<div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center"><button type="button" onClick={() => void scrollToBottom()} className="enter-up floats ancilla-surface-glass pointer-events-auto inline-flex h-8 items-center gap-1.5 rounded-full border-brand-line/50 px-3 text-xs font-medium text-muted transition-[border-color,color,transform] duration-[var(--dur-micro)] ease-[var(--ease-out)] hover:border-brand-line hover:text-fg active:scale-[0.98]"><ArrowDownIcon size={13} /> Latest</button></div>)}
       </div>

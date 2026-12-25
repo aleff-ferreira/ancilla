@@ -3,10 +3,12 @@
 # user does, through the window, and checks what that leaves: the server gone within the app's grace, server-port as it
 # was, the stdin line in server.log, the owner record gone and no process of the tree left. A second copy started as
 # soon as the window is asked to close, while the first may still be closing, has to come up on the same port. The caller
-# provides the display (xvfb-run). With --bus the caller also provides a session bus (dbus-run-session): a second copy
+# provides the display (xvfb-run). The process that shows the page is killed once, as WebKitGTK ends it when it fails: the
+# window has to load the page again, or it could not even be closed. With --bus the caller also provides a session bus (dbus-run-session): a second copy
 # started while the first runs is then forwarded to it and exits, one started during the close is opened again by
 # the first once its server has stopped, and one that the running copy never answers, as a closing copy may not, starts
-# the app itself. Without --bus the app sees no bus, and the data folder lock alone keeps the two copies apart. With
+# the app itself. Without --bus the app sees no bus, and the data folder lock alone keeps the two copies apart: the
+# first copy's server closes as soon as its window is asked to, and a copy started meanwhile waits for it. With
 # --server, the server's own command line (the built cli.js) is started by hand over the app's data folder and the app
 # launched over it: its server is refused, its window shows that Ancilla is already open and stays, and closing it
 # ends the app while the server started by hand keeps serving.
@@ -203,6 +205,23 @@ first_instance=$instance
 server="$(server_pid)"
 cp "$data/server-port" "$work/port-before"
 
+# Prints the process that shows the page of the window.
+page_process() {
+  tree_processes | awk '$2 ~ /^WebKitWebProc/ { print $1; exit }'
+}
+for _ in $(seq 1 40); do page="$(page_process)"; [ -n "$page" ] && break; sleep 0.25; done
+[ -n "$page" ] || fail 'no process shows the page'
+kill -KILL "$page"
+wait_gone "$page" 10 > /dev/null || fail 'the process of the page outlived being killed'
+for _ in $(seq 1 60); do page="$(page_process)"; [ -n "$page" ] && break; sleep 0.25; done
+[ -n "$page" ] || fail 'the window did not load its page again after the process of the page had ended'
+grep -q 'loading the page again' "$work/app-$launches.log" || fail 'the app did not notice that the process of the page had ended'
+# Closing asks the page, so it has to be there again by then.
+sleep 3
+wait_healthy "$first" || fail 'the app did not stay healthy when its page had ended'
+[ "$instance" = "$first_instance" ] || fail 'the server did not outlive the page'
+echo 'a page whose process had ended was loaded again'
+
 if $bus; then
   # A second copy while the first runs is forwarded to the first by the single-instance plugin and exits.
   launch "${cmd[@]}"
@@ -257,6 +276,40 @@ left="$(tree_processes)"
 [ "$(grep -c 'stdin EOF received' "$(server_log)")" = 2 ] || fail 'server.log does not show both servers closing on stdin EOF'
 cmp -s "$work/port-before" "$data/server-port" || fail 'server-port changed across the second quit'
 [ ! -e "$data/ancilla.owner" ] || fail 'ancilla.owner was left behind'
+
+# A window can take a while to go once it is asked to: an AppImage's page has its say first (the installed package's
+# page has none). The server has to close when the window is asked to, not when it has gone, or a copy started
+# meanwhile finds it live and is refused. The web view's process is frozen across the close, so that the page cannot
+# answer, and the second copy has to come up all the same. Without a session bus only: with one, the second launch never
+# gets as far as a server.
+if ! $bus && [[ "${cmd[0]}" == *.AppImage ]]; then
+  launch "${cmd[@]}"
+  slow=$app
+  wait_healthy "$slow" || fail 'the app did not start again'
+  slow_instance=$instance
+  server="$(server_pid)"
+  # The page asks for its say on the close once it has loaded.
+  sleep 5
+  expect_one_app 'before its page was frozen'
+  pages="$(tree_processes | awk '$2 ~ /^WebKitWebProces/ { print $1 }')"
+  [ -n "$pages" ] || fail "no web view process to freeze: $(tree_processes)"
+  kill -STOP $pages
+  close_window
+  launch "${cmd[@]}"
+  waiting=$app
+  wait_gone "$server" 25 > /dev/null || fail 'the server did not close while its window was still to go'
+  wait_healthy "$waiting" || fail 'a copy started while the window was still to go did not come up'
+  [ "$port" = "$(cat "$work/port-before")" ] || fail "that copy came up on port $port instead of $(cat "$work/port-before")"
+  [ "$instance" != "$slow_instance" ] || fail 'that copy answered with the first server'
+  windows="$(xdotool search --onlyvisible --name 'Ancilla$' 2>/dev/null | wc -l || true)"
+  [ "$windows" = 2 ] || fail "the first window did not wait for its page, so this round showed nothing: $windows windows"
+  # Let go of the page: a window that was waiting for it goes now.
+  kill -CONT $pages 2>/dev/null || true
+  wait_gone "$slow" 10 > /dev/null || fail 'the first copy outlived its page by more than ten seconds'
+  expect_one_app 'after the slow close'
+  quit_app
+  echo 'a copy started while the window was still to go came up'
+fi
 
 # A copy can end with a second launch's call unanswered, as a closing one does when the call comes last, and the launch
 # must not end with it. The running copy is frozen, so that the call stays queued at it, and killed once the call is on
