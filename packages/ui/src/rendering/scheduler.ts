@@ -113,6 +113,7 @@ class RenderScheduler {
   /** How many punctual frames in a row win back a level now, and for how many the last one has lasted if it is not held yet. */
   private recovery = FAST_STREAK_RECOVERY;
   private onTrial: number | null = null;
+  private leftLowestMs = -Infinity;
   private crawlStreak = 0;
   private still = false;
   private stillMs = STILL_MS;
@@ -146,6 +147,18 @@ class RenderScheduler {
     this.qualityListeners.add(listener);
     listener(this.toldQuality);
     return () => this.qualityListeners.delete(listener);
+  }
+
+  /** How long ago the quality last had to be at its lowest, in ms: a machine that has caught up since may be slow all the same. */
+  get sinceLowest(): number {
+    return this.qualityLevel === DPR_SCALES.length - 1 ? 0 : performance.now() - this.leftLowestMs;
+  }
+
+  /** Gives a level of quality back, on trial until it has lasted. */
+  private restoreLevel(): void {
+    if (this.qualityLevel === DPR_SCALES.length - 1) this.leftLowestMs = performance.now();
+    this.qualityLevel -= 1;
+    this.onTrial = 0;
   }
 
   private tellQuality(): void {
@@ -421,8 +434,7 @@ class RenderScheduler {
     if (this.still || this.qualityLevel === 0 || this.restTimer !== null) return;
     this.restTimer = setTimeout(() => {
       this.restTimer = null;
-      this.qualityLevel -= 1;
-      this.onTrial = 0;
+      this.restoreLevel();
       this.tellQuality();
       if (this.lookTimer !== null) clearTimeout(this.lookTimer);
       this.lookTimer = null;
@@ -502,9 +514,8 @@ class RenderScheduler {
         if (rawDt < FAST_FRAME_THRESHOLD_MS * stretch && this.qualityLevel > 0) {
           this.fastStreak += 1;
           if (this.fastStreak >= this.recovery) {
-            this.qualityLevel -= 1;
+            this.restoreLevel();
             this.fastStreak = 0;
-            this.onTrial = 0;
           }
         } else {
           this.fastStreak = 0;

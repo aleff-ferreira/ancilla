@@ -1,17 +1,23 @@
 import { useLayoutEffect, useReducer, useRef } from "react";
 import { flushSync } from "react-dom";
-import { getRenderCapabilities } from "../rendering/index.js";
+import { getEffectsPreference, getRenderCapabilities, renderScheduler } from "../rendering/index.js";
 import type { Route } from "../model/store.js";
 
 type Travels = (update: () => void) => { readonly finished: Promise<unknown>; readonly ready: Promise<unknown>; readonly updateCallbackDone: Promise<unknown> };
 
-/**
- * Whether this platform can carry a surface from one view to the next, and the user has not asked for stillness. A machine that
- * is behind with its frames would show a pause instead of a journey.
- */
+/** On a machine that was behind with its frames within this time, the journey would be a pause. */
+const BEHIND_MS = 5 * 60_000;
+/** A journey that takes longer than this to set out was one. */
+const SLOW_START_MS = 400;
+let slow = false;
+
+/** Whether there is time for a journey now. Whoever wants all visual effects gets it in any case. */
+const inTime = (): boolean =>
+  getEffectsPreference() === "full" || (!slow && document.documentElement?.dataset["quality"] !== "low" && renderScheduler.sinceLowest > BEHIND_MS);
+
+/** Whether this platform can carry a surface from one view to the next, and the user has not asked for stillness. */
 function travels(): Travels | null {
-  if (typeof document === "undefined" || document.visibilityState !== "visible") return null;
-  if (document.documentElement?.dataset["quality"] === "low") return null;
+  if (typeof document === "undefined" || document.visibilityState !== "visible" || !inTime()) return null;
   const start = (document as Document & { startViewTransition?: Travels }).startViewTransition;
   return typeof start === "function" && !getRenderCapabilities().reducedMotion ? start.bind(document) : null;
 }
@@ -76,6 +82,7 @@ export function useTravel(route: Route): Route {
     traveling = true;
     const root = document.documentElement;
     root.dataset["travel"] = "send";
+    const left = performance.now();
     const done = () => {
       delete root.dataset["travel"];
       if (bound.current === route) arrive();
@@ -84,6 +91,7 @@ export function useTravel(route: Route): Route {
       const journey = start(arrive);
       // A journey cut short (the window hidden, another one begun) still arrives; there is nothing to report.
       for (const step of [journey.ready, journey.updateCallbackDone]) step.catch(() => undefined);
+      void journey.ready.then(() => { slow ||= performance.now() - left > SLOW_START_MS; }, () => undefined);
       journey.finished.then(done, done);
     } catch {
       done();
