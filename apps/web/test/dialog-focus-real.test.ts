@@ -21,10 +21,8 @@ const FOCUS = `(() => {
   return name + (at.closest('[role="dialog"]') ? ', in a dialog' : at.closest('[role="menu"]') ? ', in a menu' : '');
 })()`;
 
-/** Effects are calm for the machine's sake, but what closes is to fade so, or not at all. */
-const fade = (how: string) => `document.head.append(Object.assign(document.createElement('style'), { textContent: ':root[data-effects="calm"] :is(.modal-pop, .overlay-fade, .sheet-in, .pop)[data-state="closed"] { ${how} !important }' }))`;
-/** Slowly, so that there is time to do something meanwhile. */
-const SLOWLY = "animation-duration: 400ms";
+/** Effects are calm for the machine's sake, but what closes fades, and slowly, so that there is time to do something meanwhile. */
+const FADES = `document.head.append(Object.assign(document.createElement('style'), { textContent: ':root[data-effects="calm"] :is(.modal-pop, .overlay-fade, .sheet-in, .pop)[data-state="closed"] { animation-duration: 400ms !important }' }))`;
 
 /** No view uses a sheet yet, so this puts one on the page. */
 const SHEET = `
@@ -86,10 +84,12 @@ test("the keyboard goes back to where it was when a dialog closes", { skip: SKIP
         return (await count('[role="menu"]')) === menus;
       }, 10_000);
 
-    const openThread = async (query: string, how = SLOWLY) => {
+    /** Whether anything fades. The machine may have its animations switched off, so this does not leave it to the machine. */
+    const motion = (value: "no-preference" | "reduce") => send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value }] });
+    const openThread = async (query: string) => {
       await open(`${query}&theme=dark&effects=calm`);
       await until("the thread is open", () => read<boolean>(`Boolean(document.activeElement?.matches('${COMPOSER}'))`), 120_000);
-      await read(`(${fade(how)}, true)`);
+      await read(`(${FADES}, true)`);
     };
     const palette = async () => {
       await press("k", 75, undefined, MOD);
@@ -115,6 +115,7 @@ test("the keyboard goes back to where it was when a dialog closes", { skip: SKIP
       assert.deepStrictEqual({ text: await text(), focus: await focus() }, { text: `${was}two three`, focus: "the composer" });
     };
 
+    await motion("no-preference");
     await openThread("view=diff");
     // A case that failed may have left something open, which is no reason for the next one to fail.
     t.beforeEach(async () => {
@@ -293,7 +294,8 @@ test("the keyboard goes back to where it was when a dialog closes", { skip: SKIP
       assert.strictEqual(await focus(), "the composer");
     });
 
-    await openThread("view=agents", "animation: none"); // From here on, what closes goes at once, as with reduced motion.
+    await motion("reduce"); // From here on, what closes goes at once.
+    await openThread("view=agents");
 
     await t.test("the palette, closed and called back in one breath", async () => {
       await writing();
