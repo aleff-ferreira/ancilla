@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { isProtectedProjectPath, runBrainReadStep, runBrainWriteStep, scrubbedCheckEnv, validateCheckCommand } from "../src/assistant/brain-step.js";
+import { defaultCheckExec, isProtectedProjectPath, runBrainReadStep, runBrainWriteStep, scrubbedCheckEnv, validateCheckCommand } from "../src/assistant/brain-step.js";
 import { FakeHost } from "../src/assistant/eval/fakeHost.js";
 import { Executive, type ExecutiveHost } from "../src/assistant/executive.js";
 import { distillProceduralSkill } from "../src/assistant/innerThoughts.js";
@@ -11,6 +13,7 @@ import { buildPrivilegedPlan } from "../src/assistant/planner.js";
 import { MemoryStore } from "../src/assistant/store.js";
 import { TaskStore, parseTaskSpec, parseVerifier } from "../src/assistant/tasks.js";
 import { withTextTools, type BrainEvent, type BrainProvider, type BrainRequest } from "../src/voice/brain.js";
+import { waitFor } from "./harness.js";
 
 type ScriptStep = {
   text?: string;
@@ -583,6 +586,145 @@ describe("brain-step resident model guard, timeouts, token clamping, and error r
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+/** The process ID written to `file`, once the whole line is there. */
+function pidIn(file: string): number | undefined {
+  if (!existsSync(file)) return undefined;
+  const line = /^(\d+)\n/.exec(readFileSync(file, "utf8"));
+  return line ? Number(line[1]) : undefined;
+}
+
+/** Whether a process has ended, even if nothing has collected it yet. */
+function hasEnded(pid: number): boolean {
+  try {
+    if (process.platform !== "win32") {
+      return execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim().startsWith("Z");
+    }
+    process.kill(pid, 0);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/** Blocks the event loop until `done`, so that no timer and no exit is heard of before then. */
+function holdEventLoop(done: () => boolean): void {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  const giveUp = Date.now() + 60_000;
+  while (!done() && Date.now() < giveUp) Atomics.wait(pause, 0, 0, 20);
+  // A moment for the news of an exit to arrive.
+  Atomics.wait(pause, 0, 0, 100);
+}
+
+/**
+ * A check that passes and leaves a process running, whose ID it writes to `left.pid`. It does not exit before that
+ * process has written `armed`, so that whatever stops it finds it ready.
+ */
+function leavingCheck(options: { stdio: "inherit" | "ignore"; detached?: boolean }, ignoresStop = false): string {
+  const trap = ignoresStop ? 'process.on("SIGTERM", () => {}); ' : "";
+  const leftover = `${trap}require("node:fs").writeFileSync("armed", ""); setTimeout(() => {}, 60_000);`;
+  return [
+    'import { spawn } from "node:child_process";',
+    'import { existsSync, writeFileSync } from "node:fs";',
+    `const left = spawn(process.execPath, ["-e", ${JSON.stringify(leftover)}], ${JSON.stringify(options)});`,
+    "left.unref();",
+    'writeFileSync("left.pid", `${left.pid}\\n`);',
+    'const waiting = setInterval(() => existsSync("armed") && clearInterval(waiting), 10);',
+    'console.log("check passed");',
+  ].join("\n");
+}
+
+describe("run_check: the check's own exit, and what it leaves running", () => {
+  const posixOnly = { skip: process.platform === "win32" };
+
+  /** A project whose `check.mjs` is `script`. Whatever the check left running is ended with it. */
+  async function withCheck(script: string, body: (root: string) => Promise<void>): Promise<void> {
+    const root = makeTempProject();
+    try {
+      writeFileSync(join(root, "check.mjs"), script);
+      await body(root);
+    } finally {
+      const pid = pidIn(join(root, "left.pid"));
+      try {
+        if (pid && !hasEnded(pid)) process.kill(pid, "SIGKILL");
+      } catch {
+        /* it ended by itself just now */
+      }
+      // Windows holds the folder for a moment after the process is ended, and only the async removal waits that out.
+      await rm(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    }
+  }
+
+  /** Has the write step run `node check.mjs`, and returns what it recorded and what it told the model. */
+  async function runCheckStep(root: string): Promise<{ checksRun: string[]; told: string | undefined }> {
+    const check = { name: "run_check", args: { program: "node", args: ["check.mjs"] } };
+    const brain = new ScriptedWriteBrain([{ calls: [check] }, { text: "Done." }]);
+    const outcome = await runBrainWriteStep({ brain, root, prompt: "Run the check.", signal: new AbortController().signal });
+    assert.ok(outcome.ok);
+    return { checksRun: outcome.checksRun, told: brain.requests.at(-1)!.messages.find((m) => m.role === "tool")?.content };
+  }
+
+  // In a group of its own (on Windows, outside the check's job), nothing stops it, so the answer must not wait for it.
+  it("passes a check while a process out of its reach still holds the output", async () => {
+    await withCheck(leavingCheck({ stdio: "inherit", detached: true }), async (root) => {
+      const { checksRun, told } = await runCheckStep(root);
+      assert.deepEqual(checksRun, ["node check.mjs (exit 0)"]);
+      assert.equal(told, "[exit 0] node check.mjs\ncheck passed");
+      assert.equal(hasEnded(pidIn(join(root, "left.pid"))!), false, "the answer came while it was still running");
+    });
+  });
+
+  it("says which signal killed a check, also when the check left a process that holds the output", posixOnly, async () => {
+    const script = `${leavingCheck({ stdio: "inherit", detached: true })}\nsetInterval(() => existsSync("armed") && process.kill(process.pid, "SIGKILL"), 10);`;
+    await withCheck(script, async (root) => {
+      const { checksRun } = await runCheckStep(root);
+      assert.deepEqual(checksRun, ["node check.mjs (killed by SIGKILL)"]);
+      assert.equal(hasEnded(pidIn(join(root, "left.pid"))!), false, "the answer came while it was still running");
+    });
+  });
+
+  const leftovers = [
+    { that: "holds the output", stdio: "inherit", ignoresStop: false },
+    { that: "holds no pipe", stdio: "ignore", ignoresStop: false },
+    { that: "ignores the request to stop", stdio: "inherit", ignoresStop: true },
+  ] as const;
+  for (const { that, stdio, ignoresStop } of leftovers) {
+    it(`passes a check and stops a process it left in its group that ${that}`, posixOnly, async () => {
+      await withCheck(leavingCheck({ stdio }, ignoresStop), async (root) => {
+        const { checksRun } = await runCheckStep(root);
+        assert.deepEqual(checksRun, ["node check.mjs (exit 0)"]);
+        await waitFor(() => hasEnded(pidIn(join(root, "left.pid"))!), "the left process to be stopped", 30_000);
+      });
+    });
+  }
+
+  it("does not call a check timed out that had exited before a stalled event loop got to its time limit", async () => {
+    const script = 'import { writeFileSync } from "node:fs";\nwriteFileSync("check.pid", `${process.pid}\\n`);\nconsole.log("check passed");\n';
+    await withCheck(script, async (root) => {
+      // Started from an immediate, the loop comes to the time limit before it hears of the exit.
+      await new Promise((resolve) => setImmediate(resolve));
+      const pending = defaultCheckExec("node", ["check.mjs"], root, new AbortController().signal, 1);
+      holdEventLoop(() => {
+        const pid = pidIn(join(root, "check.pid"));
+        return pid !== undefined && hasEnded(pid);
+      });
+      const { exitCode, output, timedOut } = await pending;
+      assert.deepEqual({ exitCode, output, timedOut }, { exitCode: 0, output: "check passed\n", timedOut: false });
+    });
+  });
+
+  it("kills at the time limit also a process that ignores the request and holds no pipe", posixOnly, async () => {
+    // The check itself goes on waiting, so it is the time limit that ends it.
+    const script = `${leavingCheck({ stdio: "ignore" }, true)}\nsetInterval(() => {}, 1_000);`;
+    await withCheck(script, async (root) => {
+      const pending = defaultCheckExec("node", ["check.mjs"], root, new AbortController().signal, 1);
+      // Held until the process is ready, so the limit has certainly passed when the loop next looks.
+      holdEventLoop(() => existsSync(join(root, "armed")) && pidIn(join(root, "left.pid")) !== undefined);
+      assert.equal((await pending).timedOut, true);
+      await waitFor(() => hasEnded(pidIn(join(root, "left.pid"))!), "the left process to be killed", 30_000);
+    });
   });
 });
 
