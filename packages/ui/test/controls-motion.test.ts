@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -15,7 +15,7 @@ import { OrchestratorStrategyControls } from "../src/components/orchestrator/Orc
 import { attachGlide, useGlide } from "../src/components/ui/glide.js";
 import { defaultOrchestratorDraft } from "../src/model/orchestrator.js";
 import { Store, defaultPrefs, initialState, type AppState, type Route } from "../src/model/store.js";
-import { subscribeSubstrate } from "../src/rendering/index.js";
+import { renderScheduler, setEffectsPreference, subscribeSubstrate } from "../src/rendering/index.js";
 import { session } from "./crew-fixtures.js";
 import { renderWith } from "./crew-panel-fixture.js";
 
@@ -243,22 +243,27 @@ describe("A message sent from Home", () => {
   const thread = (sessionId: string): Route => ({ kind: "thread", sessionId });
 
   /** What is on the page after each redraw; `picture` lets the browser take its picture of the old view and go on. */
-  const journey = () => {
+  const journey = (travel = { useTravel, departWith }) => {
     let picture: () => void = () => assert.fail("no journey");
+    let begin: () => void = () => assert.fail("no journey");
     const slab = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 700, height: 200 }), contains: () => true } as unknown as Element;
     page["elementFromPoint"] = () => slab;
     page.startViewTransition = (update: () => void) => {
       picture = update;
       const under = new Promise(() => {});
-      return { finished: under, ready: under, updateCallbackDone: under };
+      return { finished: under, ready: new Promise<void>((ready) => { begin = ready; }), updateCallbackDone: under };
     };
     let shown: Route = home;
     const Probe = (props: { route: Route }) => {
-      shown = useTravel(props.route);
+      shown = travel.useTravel(props.route);
       return null;
     };
     const view = mount(createElement(Probe, { route: home }));
-    return { slab, go: (route: Route) => view.draw(createElement(Probe, { route })), picture: () => picture(), shown: () => shown, end: () => view.root.unmount() };
+    return {
+      go: (route: Route) => view.draw(createElement(Probe, { route })),
+      send: (sessionId: string) => { travel.departWith(slab, { old: {} }); view.draw(createElement(Probe, { route: thread(sessionId) })); },
+      slab, picture: () => picture(), begin: () => begin(), shown: () => shown, end: () => view.root.unmount(),
+    };
   };
 
   it("stays on the page until the browser has its picture, however often the page redraws", () => {
@@ -283,18 +288,59 @@ describe("A message sent from Home", () => {
     trip.end();
   });
 
-  it("opens its thread at once where the frames come late: there a journey would be a pause", () => {
-    const trip = journey();
+  it("opens its thread at once where the frames come late, or came late just now: there a journey would be a pause", () => {
     const root = (page as unknown as { documentElement: { dataset: Record<string, string> } }).documentElement;
-    root.dataset["quality"] = "low";
+    let sinceLowest = Infinity;
+    const pace = mock.getter(renderScheduler, "sinceLowest", () => sinceLowest);
+    const travels = () => {
+      const trip = journey();
+      trip.send("new");
+      const under = trip.shown() === home;
+      if (under) trip.picture();
+      trip.end();
+      return under;
+    };
     try {
-      departWith(trip.slab, { old: {} });
-      trip.go(thread("new"));
-      assert.deepEqual(trip.shown(), thread("new"));
-      assert.throws(trip.picture, /no journey/);
+      assert.equal(travels(), true);
+      root.dataset["quality"] = "low";
+      assert.equal(travels(), false, "a local model needs the machine, for one");
+      delete root.dataset["quality"];
+      sinceLowest = 60_000;
+      assert.equal(travels(), false, "at rest the quality is given back on trust, which proves nothing");
+      setEffectsPreference("full");
+      assert.equal(travels(), true, "whoever wants all of it gets it");
+      setEffectsPreference("auto");
+      sinceLowest = 10 * 60_000;
+      assert.equal(travels(), true);
     } finally {
       delete root.dataset["quality"];
+      setEffectsPreference("auto");
+      pace.mock.restore();
+    }
+  });
+
+  it("does not travel again on a machine that took too long to set out", async () => {
+    // A module of its own, for it remembers.
+    const travel = (await import(`${"../src/app/travel.js"}?slow`)) as { useTravel: typeof useTravel; departWith: typeof departWith };
+    let now = performance.now();
+    const clock = mock.method(performance, "now", () => now);
+    const takes = async (ms: number) => {
+      const trip = journey(travel);
+      trip.send("new");
+      const under = trip.shown() === home;
+      if (under) {
+        now += ms;
+        trip.picture();
+        trip.begin();
+        await Promise.resolve();
+      }
       trip.end();
+      return under;
+    };
+    try {
+      assert.deepEqual([await takes(80), await takes(900), await takes(80)], [true, true, false]);
+    } finally {
+      clock.mock.restore();
     }
   });
 
