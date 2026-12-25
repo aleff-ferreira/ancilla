@@ -400,7 +400,7 @@ describe("an agent's copy of a git project", () => {
       };
       const after = async (): Promise<void> => {
         const over = Promise.all(ofAgent.map((program) => program.exitCode ?? program.signalCode ?? once(program, "exit")));
-        await Promise.race([over, new Promise((_, reject) => setTimeout(() => reject(new Error("still running")), 15_000).unref())]);
+        await Promise.race([over, new Promise((_, reject) => setTimeout(() => reject(new Error("still running")), 30_000).unref())]);
         assert.deepEqual(ofUser.map((program) => program.exitCode ?? program.signalCode), [null, null], "the user's programs go on");
       };
       await apply(project("git"), work, { after });

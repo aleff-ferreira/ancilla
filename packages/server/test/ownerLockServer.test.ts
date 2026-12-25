@@ -320,7 +320,8 @@ describe("close({ freePortFirst: true })", () => {
     assert.equal((await send(base, "/api/sessions", { cwd: dir })).status, 200);
     const port = Number(new URL(base).port);
     const closing = server.close({ freePortFirst: true });
-    await waitFor(() => bindable(port), "the port to be free while the host is still closing");
+    // Less than the 40 s after which the close gives up on the host, and the port is free whatever the order.
+    await waitFor(() => bindable(port), "the port to be free while the host is still closing", 30_000);
     assert.equal(readOwner(dir)?.closingAt === null, false, "the record says the close has begun while the host winds down");
     releaseHost();
     await closing;

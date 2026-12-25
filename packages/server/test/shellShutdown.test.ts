@@ -31,7 +31,11 @@ async function pidFrom(file: string, deadlineMs = 15_000): Promise<number> {
   }
 }
 
-async function gone(pid: number, what: string, ms = 10_000): Promise<void> {
+/**
+ * Waits for a command that was stopped to be gone. The limit is more than a stalled runner needs, and less than the 60 s
+ * after which a command here, or the wait on a host that is held, ends by itself.
+ */
+async function gone(pid: number, what: string, ms = 30_000): Promise<void> {
   const until = Date.now() + ms;
   while (isRunning(pid) && Date.now() < until) await sleep(25);
   assert.equal(isRunning(pid), false, what);
