@@ -41,6 +41,7 @@ env:
     - **The Linux window recovers by itself:** If WebKitGTK, which shows the page of the window, ends it, the page is loaded again with your thread open and your run still at work. Before, the window froze.
     - **Closing the window leaves Ancilla in the tray:** On Linux with a tray, the AppImage used to quit instead.
     - **A crash no longer passes for a success:** With API models and with the assistant, a command or a check that was killed, as when it runs out of memory, could read as passed.
+    - **A thread goes to what you send, and stays at its end:** Whatever you send, the view goes to it, also if you had scrolled up. It no longer leaves the end when the ensemble panel opens or closes, or, in the Linux app, while you type a message of several lines.
 
     **With 1.2.0, new since 1.0.0**
     - **Every model does the whole job, then only the differences are settled:** In a project, each agent works in a copy of its own, and one agent settles what they did differently by running the versions. Your files change once, with the one result. Without a project, the same happens with their answers.
