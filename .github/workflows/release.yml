@@ -37,10 +37,13 @@ env:
   RELEASE_BODY: |
     **New in 1.2.1**
     - **Close Ancilla, and go on later:** An Orchestrator run that is still at work when you close Ancilla can now be resumed after the next start. Before, it ended for good. Changes that had reached your project by then are not made twice.
-    - **"Completed" when the work is right:** In runs that the Lead plans, a checker that objects only to a sentence in a report no longer leaves the run partial, or starts another round of repairs. The answer is corrected instead. It also no longer tells of commits that only the agents' copies had.
+    - **"Completed" when the work is right:** In runs that the Lead plans, a check that confirms the work is no longer taken for an objection because it speaks of the bugs that were fixed, and one that objects only to a sentence in a report no longer starts another round of repairs.
+    - **An answer, not a list:** Such a run could end with a list of claims in place of the answer that had been written. The answer now stays, and it no longer tells of commits that only the agents' copies had.
+    - **Projects with Git submodules:** Agents have the submodules' files in their copies, as you have them on your disk. Before, those folders were empty, and builds and tests that need them failed.
     - **The Linux window recovers by itself:** If WebKitGTK, which shows the page of the window, ends it, the page is loaded again with your thread open and your run still at work. Before, the window froze.
     - **Closing the window leaves Ancilla in the tray:** On Linux with a tray, the AppImage used to quit instead.
-    - **A crash no longer passes for a success:** With API models and with the assistant, a command or a check that was killed, as when it runs out of memory, could read as passed.
+    - **Checks say what happened:** A command or a check that was killed, as when it runs out of memory, could read as passed, and a test run that had passed could read as timed out because it left a process running.
+    - **The interface keeps up:** Pictures no longer go blank, clicks are no longer lost while things move, and without a graphics card motion pauses instead of stuttering. Contrast themes show what you chose.
     - **A thread goes to what you send, and stays at its end:** Whatever you send, the view goes to it, also if you had scrolled up. It no longer leaves the end when the ensemble panel opens or closes, or, in the Linux app, while you type a message of several lines.
 
     **With 1.2.0, new since 1.0.0**
