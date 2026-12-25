@@ -276,6 +276,7 @@ describe("crewView and Thread Activity with orchestratorRuns", () => {
 
   it("projects initial zero-wave planning as a live Lead Plan run with drawable timeline", () => {
     const planningRun = makeOrchestratorRun({
+      config: { ...makeOrchestratorRun().config, verificationPolicy: "strict" },
       phase: "planning",
       wave: 0,
       waves: [],

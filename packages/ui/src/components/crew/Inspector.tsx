@@ -172,7 +172,7 @@ function TabBarNavigation({
             data-tab={tabItem.id}
             onClick={() => onSelectTab(tabItem.id)}
             className={cn(
-              "relative inline-flex h-[34px] items-center gap-1.5 text-sm font-medium whitespace-nowrap transition-colors duration-150 outline-none",
+              "relative inline-flex h-[34px] items-center gap-1.5 text-sm font-medium whitespace-nowrap transition-colors duration-150",
               isCurrent
                 ? "text-fg after:absolute after:inset-x-0 after:-bottom-px after:h-0.5 after:rounded-sm after:bg-fg after:content-['']"
                 : "text-subtle hover:text-fg",

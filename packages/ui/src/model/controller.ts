@@ -11,6 +11,7 @@ import type {
   OrchestratorAgentSelection, OrchestratorCatalogEntry, OrchestratorChangeEventInput, OrchestratorPreset, OrchestratorRunView,
 } from "../types.js";
 import {
+  isStaleRunSnapshot,
   orchestratorLive,
   orchestratorThreadTitle,
   reconcileOrchestratorRuns,
@@ -387,6 +388,8 @@ export class AncillaController {
   private readonly quietStalls = new Set<string>();
   private readonly childParents = new Map<string, string>();
   private readonly childActivity = new Set<string>();
+  /** The views of Orchestrator runs that came on the event stream; any other is an answer over HTTP. */
+  private readonly streamedRuns = new WeakSet<OrchestratorRunView>();
   private refreshing: Promise<void> | null = null;
   private planUsageLoad: Promise<void> | null = null;
   private planUsageLoadRefreshing = false;
@@ -669,6 +672,7 @@ if (this.disposed || currentRev !== this.bootRev) return;
       void this.loadPlanUsage();
       void this.loadAccounts();
       void this.loadProviders();
+      void this.loadLocalRuntimeStatus();
       void this.readDesktop();
     } catch (err) {
       if (this.disposed || currentRev !== this.bootRev) return;
@@ -1985,6 +1989,7 @@ if (rev === this.yoloSettingsRev) {
           this.resyncAfterLost();
           void this.loadAssistantGlance();
           void this.loadMachineStatus();
+          void this.loadLocalRuntimeStatus();
           // Whatever the Sentinel found while the stream was down is news now.
           void this.readDesktop();
         }
@@ -2149,7 +2154,13 @@ if (rev === this.yoloSettingsRev) {
         break;
       }
       case "orchestrator-run": {
-        this.applyOrchestratorRuns(event.sessionId, [event.run]);
+        const { sessionId, run } = event;
+        const shown = this.state.threads[sessionId]?.orchestratorRuns?.find((r) => r.runId === run.runId);
+        // The stream is in order, so its views are taken as they come, also where a run goes back or starts over. Only an
+        // answer over HTTP can show what the stream is still to bring.
+        if (shown && !this.streamedRuns.has(shown) && isStaleRunSnapshot(shown, run, false)) break;
+        this.streamedRuns.add(run);
+        this.applyOrchestratorRuns(sessionId, [run], run.runId);
         break;
       }
       case "app-control": {
@@ -2329,6 +2340,12 @@ if (rev === this.yoloSettingsRev) {
           (event.status as LocalRuntimeStatusView).hardware !== null
             ? (event.status as LocalRuntimeStatusView)
             : null;
+        // A status asked for earlier and still on its way is older than this one.
+        if (inlineStatus) this.localRuntimeRev += 1;
+        if (inlineStatus && event.fleetInvalidated === false) {
+          this.update((st) => ({ ...st, localRuntime: inlineStatus }));
+          break;
+        }
         this.update((st) => {
           const modelsStatus = { ...st.modelsStatus };
           let statusChanged = false;
@@ -6753,7 +6770,7 @@ this.addShellRun(sessionId, shellResult);
     this.setBusy(key, true);
     try {
       const run = await this.client.resumeOrchestratorRun(runId);
-      this.applyOrchestratorRuns(run.sessionId, [run], runId);
+      this.applyOrchestratorRuns(run.sessionId, [run]);
       return true;
     } catch (error) {
       this.toast("error", "Could not resume orchestration run", errorMessage(error));

@@ -1594,6 +1594,7 @@ export class AncillaServer {
               onStateChange: () => {
                 this.notifyLocalRuntimeChanged({ fleetInvalidated: true });
               },
+              onAnsweringChange: () => this.notifyLocalAnsweringChanged(),
             })
           : null;
 
@@ -7112,6 +7113,14 @@ export class AncillaServer {
     } else {
       emitEvent();
     }
+  }
+
+  /** A local model began to answer, or is done. No model came or went, so nothing that is cached is dropped, here or by a client. */
+  private notifyLocalAnsweringChanged(): void {
+    void this.localRuntime?.knownStatus().then(
+      (status) => this.emit("ancilla", { type: "local-runtime-changed", status, fleetInvalidated: false }),
+      () => undefined,
+    );
   }
 
   private async isVerifiedTailnetServeHost(req: IncomingMessage, routePath: string): Promise<boolean> {

@@ -3,6 +3,7 @@ import {
   drawCompanionOptic2D,
   getVoiceTelemetry,
   isDarkThemeActive,
+  photonStage,
   ProceduralCanvas,
   renderCompanionStage,
   subscribeVoiceTelemetry,
@@ -140,7 +141,14 @@ export function Avatar({ spec, name = "Assistant", mood = "idle", burst = 0, siz
   const handleDraw2D = (ctx: CanvasRenderingContext2D, frame: ProceduralCanvasFrame): void | boolean => {
     const going = solidStudio ? studio.paint(ctx, frame) : null;
     if (going !== null) return going;
-    if (size < 44) return undefined;
+    // The flat picture comes back with the next render. Until then the canvas keeps what it has, if another frame is to come.
+    if (studio.solid && photonStage.compiling) return true;
+    if (size < 44) {
+      // There is no plain version this small: the picture stands in, over an empty canvas. Only shaders are waited for; maps
+      // wake the canvas when they come.
+      ctx.clearRect(0, 0, frame.width, frame.height);
+      return photonStage.compiling;
+    }
     const voice = getVoiceTelemetry();
     const liveGaze = gazeRef.current;
     const stageVariant = isStudioCompanion
@@ -156,7 +164,8 @@ export function Avatar({ spec, name = "Assistant", mood = "idle", burst = 0, siz
     const optic = wears.kind === "companion" ? wears.companion.optic : undefined;
     const voiceLevel = Math.max(voice.voiceRms, voice.micRms * 0.85);
     const timeSec = frame.reducedMotion ? 0.35 : frame.elapsedSec;
-    const blitterTier = useSharedGpuBlit ? capabilities.tier : "canvas2d";
+    // The moments before the stage can draw it are not worth a second WebGL context: Canvas2D stands in.
+    const blitterTier = solidStudio ? "canvas2d" : capabilities.tier;
 
     renderCompanionStage(
       ctx,
@@ -233,7 +242,7 @@ export function Avatar({ spec, name = "Assistant", mood = "idle", burst = 0, siz
         </>
       ) : null}
       {wears.kind === "sigil" ? (
-        <g className={useClientCanvas && isSdfSigil && canvasReady ? "av-calm opacity-0" : undefined}>
+        <g className={useClientCanvas && isSdfSigil && (size < 44 ? studio.solid : canvasReady) ? "av-calm opacity-0" : undefined}>
           <Sigil id={id} spec={spec} />
         </g>
       ) : null}
@@ -278,7 +287,7 @@ export function Avatar({ spec, name = "Assistant", mood = "idle", burst = 0, siz
       priority={canvasPriority}
       fpsCap={resolvedFpsCap}
       prefer2D={true}
-      redrawKey={`${wears.kind}:${wears.kind === "companion" ? wears.companion.id : ""}:${spec.form}:${spec.hue}:${spec.glow}:${spec.detail}:${mood}:${stage ? 1 : 0}`}
+      redrawKey={`${wears.kind}:${wears.kind === "companion" ? wears.companion.id : ""}:${spec.form}:${spec.hue}:${spec.glow}:${spec.detail}:${mood}:${stage ? 1 : 0}:${solidStudio ? 1 : 0}`}
       onDrawCanvas2D={handleDraw2D}
       onFirstFrame={(tier) => {
         if (tier !== "static") setCanvasReady(true);

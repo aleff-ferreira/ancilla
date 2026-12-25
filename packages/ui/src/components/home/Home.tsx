@@ -1,6 +1,7 @@
 import { FormEvent, useMemo, useRef, useState } from "react";
 import { SubstrateField } from "../../rendering/index.js";
 import { useApp, useController, useNow } from "../../app/context.js";
+import { isDestination } from "../../app/travel.js";
 import { relativeTime, shortenPath } from "../../model/format.js";
 import { bindingRow, planView } from "../../model/plan.js";
 import { draftProvider, projectForCwd } from "../../model/status.js";
@@ -243,7 +244,7 @@ export function NewThread(props: { cwd: string | null }) {
 
   const recentList = useMemo(() => {
     return Object.values(activeSessions)
-      .filter((sess) => matchedProject ? matchedProject.folders.some((f) => f.cwd === sess.cwd) : sess.scope === "general")
+      .filter((sess) => (matchedProject ? matchedProject.folders.some((f) => f.cwd === sess.cwd) : sess.scope === "general") && !isDestination(sess.sessionId))
       .sort((a, b) => (a.activityAt < b.activityAt ? 1 : -1))
       .slice(0, 5);
   }, [activeSessions, matchedProject]);

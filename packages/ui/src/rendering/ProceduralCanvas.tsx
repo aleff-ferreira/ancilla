@@ -13,6 +13,7 @@ import {
   type GPUDeviceLike,
   type RenderTier,
 } from "./capabilities.js";
+import { photonStage } from "./photon/stage.js";
 import { renderScheduler, type QualityTier, type RenderTaskHandle } from "./scheduler.js";
 
 export interface ProceduralCanvasFrame {
@@ -28,6 +29,8 @@ export interface ProceduralCanvasFrame {
   readonly reducedMotion: boolean;
   readonly forcedColors: boolean;
   readonly tier: RenderTier;
+  /** The canvas is empty: it is new, has another size, or was given back by the browser. A frame left out now shows as a gap. */
+  readonly fresh: boolean;
 }
 
 export interface WebGPUCanvasInitContext {
@@ -66,6 +69,9 @@ export interface ProceduralCanvasProps {
   readonly testId?: string;
   readonly "aria-hidden"?: boolean;
 }
+
+/** How often a surface that holds still looks whether the shaders it waits for are there. */
+const STILL_RETRY_MS = 120;
 
 function readThemeIsDark(): boolean {
   if (typeof document === "undefined") return true;
@@ -181,23 +187,31 @@ export function ProceduralCanvas({
   const runs = active && !capabilities.reducedMotion;
   const runsRef = useRef(runs);
   runsRef.current = runs;
-  useImperativeHandle(controlRef, () => ({
-    wake: () => {
-      if (runsRef.current && taskRef.current) taskRef.current.setActive(true);
-      else drawStaticRef.current?.();
-    },
-  }), []);
+  const wake = () => {
+    if (runsRef.current && taskRef.current) taskRef.current.setActive(true);
+    else drawStaticRef.current?.();
+  };
+  useImperativeHandle(controlRef, () => ({ wake }), []);
+
+  // The theme's light is different light: what was drawn in the other one is drawn again.
+  useEffect(() => {
+    if (typeof MutationObserver === "undefined") return undefined;
+    const observer = new MutationObserver(wake);
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => observer.disconnect();
+  }, []);
 
   // Sync backing pixel dimensions cleanly without layout reads in RAF
-  const syncCanvasBacking = (canvas: HTMLCanvasElement, dprScale: number): { cssW: number; cssH: number; bw: number; bh: number; effectiveDpr: number } => {
+  const syncCanvasBacking = (canvas: HTMLCanvasElement, dprScale: number): { cssW: number; cssH: number; bw: number; bh: number; effectiveDpr: number; fresh: boolean } => {
     const cssW = Math.max(1, sizeRef.current.cssW);
     const cssH = Math.max(1, sizeRef.current.cssH);
     const effectiveDpr = Math.min(dprRef.current, Math.max(1, dprScale));
     const bw = Math.max(1, Math.round(cssW * effectiveDpr));
     const bh = Math.max(1, Math.round(cssH * effectiveDpr));
+    const fresh = canvas.width !== bw || canvas.height !== bh;
     if (canvas.width !== bw) canvas.width = bw;
     if (canvas.height !== bh) canvas.height = bh;
-    return { cssW, cssH, bw, bh, effectiveDpr };
+    return { cssW, cssH, bw, bh, effectiveDpr, fresh };
   };
 
   useEffect(() => {
@@ -340,8 +354,19 @@ export function ProceduralCanvas({
       };
     }
 
+    // A browser whose GPU process ends takes its canvases away, and gives them back empty half a second later. A surface may
+    // have something that stands in until then. Without a width the canvas counts as new.
+    const onContextRestored = () => {
+      canvas.width = 0;
+      wake();
+    };
+
     init2D();
+    canvas.addEventListener("contextlost", wake);
+    canvas.addEventListener("contextrestored", onContextRestored);
     return () => {
+      canvas.removeEventListener("contextlost", wake);
+      canvas.removeEventListener("contextrestored", onContextRestored);
       cleanupCurrent();
     };
   }, [desiredTier]);
@@ -352,7 +377,7 @@ export function ProceduralCanvas({
 
     const renderFrame = (dt: number, now: number, dprScale: number, quality: QualityTier): void | boolean => {
       const state = gpuRef.current;
-      const { cssW, cssH, bw, bh, effectiveDpr } = syncCanvasBacking(canvas, dprScale);
+      const { cssW, cssH, bw, bh, effectiveDpr, fresh } = syncCanvasBacking(canvas, dprScale);
       const frame: ProceduralCanvasFrame = {
         width: cssW,
         height: cssH,
@@ -366,6 +391,7 @@ export function ProceduralCanvas({
         reducedMotion: capabilities.reducedMotion,
         forcedColors: capabilities.forcedColors,
         tier: state.tier,
+        fresh,
       };
 
       if (state.tier === "webgpu" && state.webgpu && drawGPURef.current) {
@@ -403,9 +429,18 @@ export function ProceduralCanvas({
       }
     };
 
-    const drawStatic = () => {
+    let retry: ReturnType<typeof setTimeout> | null = null;
+    const drawStatic = (): void | boolean => {
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-      renderFrame(16.6, now, capabilities.dpr, "high");
+      const going = renderFrame(16.6, now, capabilities.dpr, "high");
+      // No frame comes after this one for a surface that holds still, so it waits for its shaders by itself.
+      if (!runs && going !== false && photonStage.compiling && retry === null) {
+        retry = setTimeout(() => {
+          retry = null;
+          drawStatic();
+        }, STILL_RETRY_MS);
+      }
+      return going;
     };
     drawStaticRef.current = drawStatic;
 
@@ -430,7 +465,9 @@ export function ProceduralCanvas({
       active: active && !capabilities.reducedMotion,
       fpsCap: fpsCapRef.current,
       onFrame: (dt, now, budget) => {
-        if (renderFrame(dt, now, budget.dprScale, budget.quality) === false) task.setActive(false);
+        if (renderFrame(dt, now, budget.dprScale, budget.quality) !== false) return;
+        // What it comes to rest on may stay there for long: it is drawn once more with all that this screen can show.
+        if (budget.quality === "high" || drawStatic() === false) task.setActive(false);
       },
     });
     taskRef.current = task;
@@ -439,6 +476,7 @@ export function ProceduralCanvas({
     drawStatic();
 
     return () => {
+      if (retry !== null) clearTimeout(retry);
       taskRef.current = null;
       drawStaticRef.current = null;
       task.dispose();

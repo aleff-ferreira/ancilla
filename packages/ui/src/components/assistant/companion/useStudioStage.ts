@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { getVoiceTelemetry, isDarkThemeActive, paintCompanion, paintSigil, photonStage, prepareCompanion, subscribeVoiceTelemetry, type ProceduralCanvasControl, type ProceduralCanvasFrame, type SigilForm } from "../../../rendering/index.js";
+import { getVoiceTelemetry, isDarkThemeActive, paintCompanion, paintSigil, prepareCompanion, subscribeVoiceTelemetry, type ProceduralCanvasControl, type ProceduralCanvasFrame, type SigilForm } from "../../../rendering/index.js";
 import type { CompanionInfo } from "./companions/catalog.js";
 import { COMPANION_RIG, loadRelief } from "./companions/rig.js";
 import type { AvatarMood, AvatarSpec } from "./faces.js";
@@ -77,7 +77,10 @@ export function useStudioStage(options: StudioStageOptions): StudioStage {
 
   useEffect(() => {
     if (!enabled || !id) return undefined;
-    const wake = () => control.current?.wake();
+    // One that was asked to hold still has one pose, whatever its mind and the pointer do.
+    const wake = () => {
+      if (!latest.current.calm) control.current?.wake();
+    };
     const made = new CompanionBody(mindOf(identity, spec.seed), () => host.current, size >= STAGE_BREATH_PX, wake);
     body.current = made;
     const detach = made.attach();
@@ -94,7 +97,7 @@ export function useStudioStage(options: StudioStageOptions): StudioStage {
 
   const stage = useRef<StudioStage | null>(null);
   stage.current = {
-    solid,
+    solid: solid && enabled,
     paint(ctx, frame) {
       const now = latest.current;
       const rig = now.companion ? COMPANION_RIG[now.companion.id] : undefined;
@@ -114,7 +117,7 @@ export function useStudioStage(options: StudioStageOptions): StudioStage {
             mic: voice.micRms * heard,
           });
       // Breath alone is slow: half the frames show all of it.
-      if (stepped.moving === "breathing" && shown.current && frame.now - paintedAt.current < 30) return true;
+      if (stepped.moving === "breathing" && !frame.fresh && shown.current && frame.now - paintedAt.current < 30) return true;
       const px = frame.backingWidth;
       const seen = {
         backing: px,
@@ -147,7 +150,14 @@ export function useStudioStage(options: StudioStageOptions): StudioStage {
               spin: stepped.spin,
               steps: frame.quality === "low" ? 26 : frame.quality === "medium" ? 40 : 56,
             });
-      if (!painted) return photonStage.compiling ? null : shown.current ? false : null;
+      if (!painted) {
+        // The canvas no longer holds it. Its flat picture stands in until it can be painted again, if it ever can.
+        if (shown.current) {
+          shown.current = false;
+          setSolid(false);
+        }
+        return null;
+      }
       paintedAt.current = frame.now;
       if (!shown.current) {
         shown.current = true;

@@ -25,6 +25,7 @@ import {
   type LocalRuntimeSpawnerFn,
 } from "../src/runtime/manager.js";
 import { handleLocalRuntimeRoute } from "../src/runtime/routes.js";
+import { AncillaServer } from "../src/server.js";
 
 const origCudaVisible = process.env["CUDA_VISIBLE_DEVICES"];
 delete process.env["CUDA_VISIBLE_DEVICES"];
@@ -1431,6 +1432,105 @@ process.on("SIGTERM", () => { srv.closeAllConnections?.(); srv.close(() => proce
       assert.deepEqual(order, ["w1", "w3"]);
     } finally {
       await manager.close();
+    }
+  });
+});
+
+describe("What clients are told of a local model at work", () => {
+  const model = { org: "TestOrg", repo: "GLM-4-GGUF", alias: "glm-4", ctx: 32768 };
+
+  it("says once that it began to answer and once that it is done, through the pauses of one piece of work", async (t) => {
+    const dir = await makeTempDir("ancilla-answering-");
+    const dataDir = join(dir, "data");
+    await mkdir(dataDir, { recursive: true });
+    const { hfHub, fakeLlama, aliases } = await setupModelFixture(dir, { models: [model] });
+    const workerScript = await writeMockWorkerScript(dir);
+    writeLocalRuntimeConfig(dataDir, { ...DEFAULT_LOCAL_RUNTIME_CONFIG, llamaServerPath: fakeLlama, hfCacheDir: hfHub, keepKvOnUnload: false, aliases });
+
+    let looked = 0;
+    const told: boolean[] = [];
+    const manager = new LocalRuntimeManager({
+      dataDir,
+      onAnsweringChange: () => void manager.knownStatus().then((status) => told.push(status.answering)),
+      exec: async (_file, args) => {
+        looked += 1;
+        return { stdout: args.some((a) => a.includes("query-compute-apps")) ? "" : "0, NVIDIA GeForce RTX 4090, 100, 24564, 5, 44, 20.0\n", stderr: "" };
+      },
+      runtimeExec: async (_file, args) => {
+        looked += 1;
+        return { stdout: args.includes("--version") ? "version: 1.1.0 (build 13000)\n" : args.includes("--help") ? "--kv-unified --fit [on|off] --api-key-file F" : "", stderr: "" };
+      },
+      spawner: (spec) => ({
+        child: spawn(process.execPath, [workerScript, ...spec.args], { env: spec.env, stdio: ["ignore", "pipe", "pipe"] }),
+        ...(spec.apiKeyFile ? { apiKeyFile: spec.apiKeyFile } : {}),
+      }),
+      loadTimeoutMs: 10_000,
+    });
+    const ask = async () => (await manager.ensureModelReady("glm-4", { acquireLease: true })).releaseLease!;
+    const pass = async (ms: number) => {
+      t.mock.timers.tick(ms);
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    };
+    try {
+      const first = await ask();
+      assert.equal((await manager.status()).answering, true);
+      assert.deepEqual(told, [true]);
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      looked = 0;
+
+      first();
+      await pass(1_400);
+      const second = await ask();
+      const beside = await ask();
+      second();
+      await pass(60_000);
+      assert.deepEqual(told, [true], "one of two is still being answered");
+      beside();
+      await pass(1_499);
+      assert.deepEqual(told, [true]);
+      await pass(1);
+      assert.deepEqual(told, [true, false]);
+
+      t.mock.timers.reset();
+      assert.equal((await manager.fetchSlots("glm-4")).status, 200);
+      assert.deepEqual(told, [true, false], "a question about the model is no answer by it");
+      assert.equal(looked, 0, "telling it asks neither the graphics card nor the disk");
+
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      (await ask())();
+      await pass(0);
+      assert.deepEqual(told, [true, false, true]);
+      await manager.close();
+      await pass(60_000);
+      assert.deepEqual(told, [true, false, true], "a manager that has closed has nothing more to say");
+    } finally {
+      t.mock.timers.reset();
+      await manager.close();
+    }
+  });
+
+  it("drops nothing that is cached for it, and sends the status whole, so that nobody has to ask", async () => {
+    const dir = await makeTempDir("ancilla-answering-server-");
+    const server = new AncillaServer({ port: 0, dataDir: dir, dataDirLock: false, exec: async () => ({ stdout: "", exitCode: 127 }) });
+    const inner = server as unknown as {
+      localRuntime: { onAnsweringChange(): void };
+      orchestratorCatalogCache: unknown;
+      fleetCache: unknown;
+      emit(eventType: string, payload: { type: string; status: Record<string, unknown>; fleetInvalidated: boolean }): void;
+    };
+    try {
+      const cached = [{}, {}];
+      [inner.orchestratorCatalogCache, inner.fleetCache] = cached;
+      const event = await new Promise<Parameters<typeof inner.emit>[1]>((resolve) => {
+        inner.emit = (_eventType, payload) => resolve(payload);
+        inner.localRuntime.onAnsweringChange();
+      });
+      assert.deepEqual([event.type, event.fleetInvalidated, event.status["answering"]], ["local-runtime-changed", false, false]);
+      for (const part of ["models", "hardware", "instances"]) assert.ok(event.status[part], `a paired device reads the status again without its ${part}`);
+      assert.deepEqual([inner.orchestratorCatalogCache, inner.fleetCache], cached);
+      assert.ok(inner.orchestratorCatalogCache === cached[0] && inner.fleetCache === cached[1]);
+    } finally {
+      await server.close();
     }
   });
 });

@@ -1,8 +1,9 @@
 import { forwardRef, useCallback, useRef, type JSX, type ReactNode } from "react";
 import { CheckIcon, InfoIcon, WarningCircleIcon, XIcon } from "./icons.js";
-import { AnimatePresence, motion, useReducedMotion, type Transition } from "motion/react";
+import { AnimatePresence, motion, type Transition } from "motion/react";
 import { useApp, useController } from "../../app/context.js";
 import type { Toast } from "../../model/store.js";
+import { useReducedMotionPreference } from "../../rendering/index.js";
 import { useNotice } from "../assistant/companion/useNotice.js";
 import { cn } from "./primitives.js";
 
@@ -31,7 +32,7 @@ function resolveToneTheme(tone: Toast["tone"]): { glyph: ReactNode; badgeClasses
 
 interface ToastNotificationCardProps {
   toast: Toast;
-  reducedMotion: boolean | null;
+  reducedMotion: boolean;
   onDismiss: (id: number) => void;
 }
 
@@ -99,11 +100,11 @@ export function Toasts(): JSX.Element {
   const controller = useController();
   const dismiss = useCallback((id: number) => controller.dismissToast(id), [controller]);
   const currentToasts = useApp((state) => state.toasts);
-  const isReduced = useReducedMotion();
+  const isReduced = useReducedMotionPreference();
 
   return (
     <ol aria-live="polite" aria-atomic="false" className={TOAST_CONTAINER_CLASS}>
-      <AnimatePresence initial={false} mode="popLayout">
+      <AnimatePresence initial={false} mode="popLayout" anchorY="bottom">
         {currentToasts.map((item) => (
           <ToastNotificationCard key={item.id} toast={item} reducedMotion={isReduced} onDismiss={dismiss} />
         ))}

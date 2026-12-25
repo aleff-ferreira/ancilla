@@ -124,7 +124,7 @@ export function AssistantBarView(props: AssistantBarViewProps) {
             placeholder="Ask the assistant to look something up…"
             value={props.draft}
             onChange={(event) => props.onDraft(event.target.value)}
-            className="h-7 min-w-0 flex-1 rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
+            className="h-7 min-w-0 flex-1 rounded-lg border border-transparent bg-sunken px-2.5 text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
           />
           <Button size="xs" variant="accent" type="submit" disabled={props.busy || props.draft.trim().length < 3}>
             Ask

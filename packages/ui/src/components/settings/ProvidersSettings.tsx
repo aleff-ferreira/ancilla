@@ -17,7 +17,7 @@ import { Button, Spinner, cn } from "../ui/primitives.js";
 import { Pick, Row, Section } from "./layout.js";
 
 const INPUT_CLASS =
-  "h-9 w-full rounded-lg border border-line bg-sunken px-3 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well";
+  "h-9 w-full rounded-lg border border-transparent bg-sunken px-3 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well";
 
 export const API_PRESETS: readonly {
   id: string;
@@ -224,7 +224,7 @@ function AddCliProfileModal(props: {
             className={INPUT_CLASS}
           />
         </div>
-        <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-line bg-sunken/50 p-2.5 text-xs text-muted shadow-well">
+        <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-transparent bg-sunken/50 p-2.5 text-xs text-muted shadow-well">
           <input
             type="checkbox"
             checked={allowAmbientKeys}
@@ -418,7 +418,7 @@ export function ApiEndpointModal(props: {
             </div>
             {scanError ? <p className="text-xs text-danger-text">{scanError}</p> : null}
             {discovery ? (
-              <div className="space-y-1.5 rounded-lg border border-line bg-sunken/50 p-2.5 text-xs shadow-well">
+              <div className="space-y-1.5 rounded-lg border border-transparent bg-sunken/50 p-2.5 text-xs shadow-well">
                 {discovery.hardware.gpus.length > 0 ? (
                   <p className="font-mono text-2xs text-muted">
                     Hardware: {discovery.hardware.gpus.map((g) => `${g.name} (${Math.round(g.memoryTotalMiB / 1024)} GiB)`).join(" + ")}
@@ -549,7 +549,7 @@ export function ApiEndpointModal(props: {
           />
         </div>
         {activeProject ? (
-          <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-line bg-sunken/50 p-2.5 text-xs text-muted shadow-well">
+          <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-transparent bg-sunken/50 p-2.5 text-xs text-muted shadow-well">
             <input
               type="checkbox"
               checked={useForProject}
@@ -763,7 +763,7 @@ export function ProviderLoginBody() {
           {login.code ? (
             <div className="flex flex-col gap-1.5">
               <span className="text-xs font-medium text-muted">Verification code</span>
-              <div className="flex w-fit max-w-full items-center gap-3 rounded-lg border border-line bg-sunken py-2 pr-2 pl-3 shadow-well">
+              <div className="flex w-fit max-w-full items-center gap-3 rounded-lg border border-transparent bg-sunken py-2 pr-2 pl-3 shadow-well">
                 <code className="break-all font-mono text-lg tracking-wide text-fg">{login.code}</code>
                 <CopyButton text={login.code} label="Copy sign-in code" />
               </div>
@@ -772,7 +772,7 @@ export function ProviderLoginBody() {
           {login.url ? (
             <div className="flex flex-col gap-1.5">
               <span className="text-xs font-medium text-muted">Browser sign-in link</span>
-              <div className="flex items-center gap-2 rounded-lg border border-line bg-sunken py-1.5 pr-1.5 pl-3 font-mono text-xs text-muted shadow-well">
+              <div className="flex items-center gap-2 rounded-lg border border-transparent bg-sunken py-1.5 pr-1.5 pl-3 font-mono text-xs text-muted shadow-well">
                 <span className="min-w-0 flex-1 truncate">{login.url}</span>
                 <CopyButton text={login.url} label="Copy sign-in link" />
               </div>
@@ -780,7 +780,7 @@ export function ProviderLoginBody() {
           ) : null}
           {login.needsCodeInput && login.status === "waiting" ? (
             <form
-              className="flex flex-col gap-2 rounded-lg border border-line bg-sunken/50 p-3 shadow-well"
+              className="flex flex-col gap-2 rounded-lg border border-transparent bg-sunken/50 p-3 shadow-well"
               onSubmit={(event) => {
                 event.preventDefault();
                 submitCode();
@@ -819,7 +819,7 @@ export function ProviderLoginBody() {
           {login.terminalCommand && login.status === "interactive" ? (
             <div className="flex flex-col gap-1.5">
               <span className="text-xs font-medium text-muted">Terminal sign-in command</span>
-              <div className="flex items-center gap-2 rounded-lg border border-line bg-sunken py-1.5 pr-1.5 pl-3 font-mono text-xs text-fg shadow-well">
+              <div className="flex items-center gap-2 rounded-lg border border-transparent bg-sunken py-1.5 pr-1.5 pl-3 font-mono text-xs text-fg shadow-well">
                 <span className="min-w-0 flex-1 break-all">{login.terminalCommand}</span>
                 <CopyButton text={login.terminalCommand} label="Copy command" />
               </div>

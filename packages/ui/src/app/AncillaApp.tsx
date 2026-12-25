@@ -33,6 +33,7 @@ import type { AppUpdater } from "../model/updates.js";
 import { windowTitleCount } from "../model/crew.js";
 import { startPlanSync } from "../model/plan.js";
 import { zoomStepFromKey, type ZoomStep } from "../model/zoom-shortcut.js";
+import { setPageZoom } from "../rendering/index.js";
 import { ControllerProvider, useApp, useController } from "./context.js";
 import { FrameProvider, FrameStrip, WindowControls, type WindowFrame } from "./frame.js";
 import { crewShortcut, windowTitle } from "./crew-shortcuts.js";
@@ -165,8 +166,10 @@ function ZoomSync(): null {
     const docElement = document.documentElement;
     const styleRef = docElement.style as CSSStyleDeclaration & { zoom?: unknown };
     const isDesktopTauri = "__TAURI_INTERNALS__" in window;
+    const pageZoom = !isDesktopTauri && "zoom" in styleRef ? zoomLevel : 1;
     // Viewport units ignore CSS zoom, so what is measured against the window divides by this.
-    docElement.style.setProperty("--zoom", !isDesktopTauri && "zoom" in styleRef ? String(zoomLevel) : "1");
+    docElement.style.setProperty("--zoom", String(pageZoom));
+    setPageZoom(pageZoom);
 
     if (isDesktopTauri) {
       if ("zoom" in styleRef) {

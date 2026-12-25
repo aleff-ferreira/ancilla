@@ -327,7 +327,7 @@ export function CompanionHud() {
           className="space-y-2"
         >
           <select aria-label="Quick action" value={taskProject} onChange={e => setTaskProject(e.currentTarget.value)}
-            className="h-7 w-full rounded-lg border border-line bg-sunken px-2 text-xs text-fg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus shadow-well">
+            className="h-7 w-full rounded-lg border border-transparent bg-sunken px-2 text-xs text-fg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus shadow-well">
             <option value="">Save a general note</option>
             {projects.map(p => <option key={p.cwd} value={p.cwd}>Delegate a task in {p.displayName}</option>)}
           </select>
@@ -337,7 +337,7 @@ export function CompanionHud() {
               value={command}
               onChange={(e) => setCommand(e.currentTarget.value)}
               placeholder={taskProject ? "Describe the task..." : "Write a note to remember..."}
-              className="h-8 min-w-[140px] flex-1 rounded-lg border border-line bg-sunken px-2.5 text-xs text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
+              className="h-8 min-w-[140px] flex-1 rounded-lg border border-transparent bg-sunken px-2.5 text-xs text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
             />
             <div className="flex shrink-0 items-center gap-1.5">
               <Button size="xs" variant="secondary" type="button" disabled={busy} onClick={() => void lookAtWindow()} title="Explicitly capture current window title with pre-capture secret redaction">

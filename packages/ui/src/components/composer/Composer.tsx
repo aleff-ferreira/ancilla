@@ -482,7 +482,7 @@ export function Composer(props: ComposerProps) {
     if (!verifyFreshSubmission(outgoingText, outgoingAttachments)) return;
     const surface = textAreaRef.current?.closest(".composer-surface") ?? null;
     const slab = surface?.getBoundingClientRect();
-    departWith(surface);
+    departWith(surface, controller.store.get().sessions);
     if (slab) exciteSubstrate({ x: slab.right - 28, y: slab.bottom - 28, tone: isOrchestratorTurn ? "cyber" : "brand", energy: 1 });
 
     try {
@@ -959,7 +959,7 @@ export function ModelIdForm(props: {
           spellCheck={false}
           autoComplete="off"
           aria-invalid={formatError !== null}
-          className="h-8 min-w-0 flex-1 rounded-lg border border-line bg-sunken px-3 font-mono text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
+          className="h-8 min-w-0 flex-1 rounded-lg border border-transparent bg-sunken px-3 font-mono text-xs text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well" />
         {props.onCancel ? (
           <Button size="sm" variant="ghost" onClick={props.onCancel}>
             Cancel
@@ -1997,7 +1997,7 @@ export function ComposerFooter(props: { cwd: string | null; branch: string | nul
       {props.cwd ? <FooterCwdPill path={props.cwd} /> : null}
       {props.branch ? <FooterBranchPill branchName={props.branch} /> : null}
       <span className="flex-1" />
-      <span className="hidden truncate font-mono text-[11px] tracking-[0.01em] opacity-55 transition-opacity hover:opacity-90 md:inline">{footerHint}</span>
+      <span className="hidden truncate font-mono text-[11px] tracking-[0.01em] md:inline">{footerHint}</span>
     </div>
   );
 }

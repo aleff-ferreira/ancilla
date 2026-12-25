@@ -281,7 +281,7 @@ class Spring {
   /** Moves towards `to` for `dt` seconds; true while it is still on its way. */
   step(to: number, dt: number, rest: number): boolean {
     const w = (2 * Math.PI) / this.response;
-    let left = Math.min(dt, 0.1);
+    let left = dt;
     while (left > 0) {
       const h = Math.min(left, 0.008);
       this.speed += (w * w * (to - this.value) - 2 * this.damping * w * this.speed) * h;
@@ -388,7 +388,8 @@ export class CompanionBody {
   /** The pose at `now`, and what still moves in it: nothing, only its breath, or more than that. */
   step(now: number, input: BodyInput): { pose: PresencePose; moving: "no" | "breathing" | "yes"; spin: number } {
     const first = this.last === 0;
-    const dt = first ? 0 : Math.max(0, (now - this.last) / 1000);
+    // The time it has rested is not time it has moved in.
+    const dt = first ? 0 : Math.max(0, Math.min(0.1, (now - this.last) / 1000));
     this.last = now;
     const work = workOf(input.mood);
     if (input.mood !== this.mood) {

@@ -90,7 +90,7 @@ export function OrderCardView(props: OrderCardProps) {
           onChange={(event) => props.onFallback(event.currentTarget.value)}
           placeholder="No backup network configured"
           autoComplete="off"
-          className="h-8 w-full min-w-0 rounded-lg border border-line bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
+          className="h-8 w-full min-w-0 rounded-lg border border-transparent bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
         />
         <datalist id="order-backup-names">
           {props.choices.filter((choice) => !props.kept.includes(choice.name)).map((choice) => (
@@ -106,7 +106,7 @@ export function OrderCardView(props: OrderCardProps) {
 
       {shown?.manifest ? (
         <>
-          <ul aria-label="What it will do" className="space-y-1.5 rounded-lg border border-line bg-sunken/70 px-3 py-2 text-xs text-fg shadow-well">
+          <ul aria-label="What it will do" className="space-y-1.5 rounded-lg border border-transparent bg-sunken/70 px-3 py-2 text-xs text-fg shadow-well">
             {shown.summary.map((line, index) => (
               <li key={index} className="[overflow-wrap:anywhere]">
                 {line}
@@ -123,7 +123,7 @@ export function OrderCardView(props: OrderCardProps) {
               ))}
             </ul>
           </div>
-          <dl aria-label="Its limits" className="grooves rounded-lg border border-line bg-sunken/70 px-3 py-1 text-xs shadow-well">
+          <dl aria-label="Its limits" className="grooves rounded-lg border border-transparent bg-sunken/70 px-3 py-1 text-xs shadow-well">
             {limitLines(shown.manifest).map((line) => (
               <div key={line.label} className="grid grid-cols-[minmax(6rem,auto)_1fr] gap-x-3 py-1.5">
                 <dt className="shrink-0 font-medium text-muted">{line.label}</dt>
@@ -198,7 +198,7 @@ function AddNetwork(props: { disabled: boolean; onAdd(name: string): void }) {
         }}
         placeholder="Add a network by name"
         autoComplete="off"
-        className="h-8 w-full min-w-0 rounded-lg border border-line bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
+        className="h-8 w-full min-w-0 rounded-lg border border-transparent bg-sunken px-2.5 text-sm text-fg outline-none placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus shadow-well"
       />
       <Button size="sm" variant="secondary" disabled={props.disabled || name.trim() === ""} onClick={add}>
         Add

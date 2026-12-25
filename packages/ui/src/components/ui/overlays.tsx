@@ -14,7 +14,8 @@ export function TooltipProvider({ children }: TooltipProviderProps) {
 export type TipProps = { label: ReactNode; shortcut?: readonly string[] | string[]; side?: "top" | "right" | "bottom" | "left"; align?: "start" | "center" | "end"; children: ReactElement };
 
 export const Tip = forwardRef<HTMLElement, TipProps>(function Tip({ label, shortcut, side = "bottom", align = "center", children, ...rest }, ref) {
-  const shortcutDisplay = shortcut ? <Shortcut keys={shortcut} className="opacity-80 [&_kbd]:border-transparent [&_kbd]:bg-white/15 [&_kbd]:text-inverse-fg" /> : null;
+  // In a light theme a tooltip is dark, and the white that shapes a key on the page would lie over its letters.
+  const shortcutDisplay = shortcut ? <Shortcut keys={shortcut} className="opacity-80 [&_kbd]:border-transparent [&_kbd]:bg-white/15 [&_kbd]:text-inverse-fg not-dark:[&_kbd]:bg-none not-dark:[&_kbd]:shadow-none" /> : null;
   const tipClasses = "pop z-[var(--z-tooltip)] flex max-w-[min(360px,calc(100dvw-24px))] items-center gap-2 rounded-md bg-inverse px-2 py-1 text-xs font-medium text-inverse-fg shadow-[var(--rim-top),0_4px_14px_-4px_oklch(0_0_0/0.28)]";
 
   return <RTooltip.Root>
