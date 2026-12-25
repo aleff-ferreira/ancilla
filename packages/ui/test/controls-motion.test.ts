@@ -7,14 +7,17 @@ import { createElement, useRef, type ReactElement, type RefCallback } from "reac
 import { flushSync } from "react-dom";
 import { createRoot, type Container, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { departWith, useTravel } from "../src/app/travel.js";
+import { departWith, isDestination, useTravel } from "../src/app/travel.js";
 import { useNotice } from "../src/components/assistant/companion/useNotice.js";
 import { Tabs } from "../src/components/assistant/companion/ui.js";
+import { NewThread } from "../src/components/home/Home.js";
 import { OrchestratorStrategyControls } from "../src/components/orchestrator/OrchestratorStudioModal.js";
 import { attachGlide, useGlide } from "../src/components/ui/glide.js";
 import { defaultOrchestratorDraft } from "../src/model/orchestrator.js";
-import type { Route } from "../src/model/store.js";
+import { Store, defaultPrefs, initialState, type AppState, type Route } from "../src/model/store.js";
 import { subscribeSubstrate } from "../src/rendering/index.js";
+import { session } from "./crew-fixtures.js";
+import { renderWith } from "./crew-panel-fixture.js";
 
 function repoFile(name: string): string {
   let dir = path.dirname(fileURLToPath(import.meta.url));
@@ -278,6 +281,29 @@ describe("A message sent from Home", () => {
     assert.deepEqual(trip.shown(), thread("old"), "a thread that is only picked is shown at once");
     assert.throws(trip.picture, /no journey/);
     trip.end();
+  });
+
+  it("does not find its thread listed on the page it leaves, which would push the composer aside", () => {
+    const sessions = { old: { ...session("old", "An older thread"), scope: "general" as const }, new: { ...session("new", "The new thread"), scope: "general" as const } };
+    const listed = () => {
+      const html = renderWith(new Store<AppState>({ ...initialState(defaultPrefs("")), sessions }), createElement(NewThread, { cwd: null }));
+      return ["An older thread", "The new thread"].filter((title) => html.includes(title));
+    };
+    const trip = journey();
+    departWith(trip.slab, { old: {} });
+    assert.deepEqual(listed(), ["An older thread"]);
+    trip.go(thread("new"));
+    assert.deepEqual(listed(), ["An older thread"], "nor while the browser takes its picture");
+    trip.picture();
+    assert.deepEqual([isDestination("new"), listed().length], [false, 2]);
+    trip.end();
+  });
+
+  it("travels in a slab that stays solid: the new one is there from the start, and the old one goes from over it", () => {
+    const css = repoFile("apps/web/src/theme.css");
+    const rule = (side: string) => new RegExp(`::view-transition-${side}\\(composer\\) \\{([^}]*)\\}`).exec(css)![1]!;
+    assert.match(rule("new"), /mix-blend-mode: normal;\s*animation: none;/);
+    assert.match(rule("old"), /z-index: 1;\s*mix-blend-mode: normal;/);
   });
 
   it("leaves everything but the composer within reach while it travels", () => {

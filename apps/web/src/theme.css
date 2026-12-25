@@ -1131,6 +1131,18 @@
     z-index: -1;
     pointer-events: none;
   }
+  /*
+   * WebKit, the engine of the desktop app on Linux and the Mac. When a wave starts it lifts what lies over the canvas into a
+   * layer, and shows nothing there until that is painted: the page went blank as a message set out. With a layer that is
+   * always there, nothing is lifted.
+   */
+  @supports (-webkit-hyphens: none) {
+    .substrate-field {
+      width: 100%;
+      height: 100%;
+      will-change: transform;
+    }
+  }
   .telemetry-dot {
     background-image: radial-gradient(circle at 36% 30%, color-mix(in oklab, currentColor 0%, oklch(1 0 0 / 0.75)) 0%, transparent 46%);
     box-shadow:
@@ -4703,14 +4715,25 @@
   animation-duration: 560ms;
   animation-timing-function: var(--spring-glide);
 }
-/* Each picture of it keeps its own proportions: the old one hangs from the top edge and goes, the new one sits on the lower. */
+/*
+ * Each picture of it keeps its own proportions. The new one sits on the lower edge and is there from the start; the old one
+ * lies over it, hangs from the top edge and goes. Were both to fade, the slab would be glass halfway.
+ */
 ::view-transition-old(composer) {
-  animation-duration: 140ms;
+  z-index: 1;
+  mix-blend-mode: normal;
+  animation: ancilla-slab-hands-over 160ms var(--ease-out) both;
 }
 ::view-transition-new(composer) {
   inset-block-start: auto;
   inset-block-end: 0;
-  animation-duration: 200ms;
+  mix-blend-mode: normal;
+  animation: none;
+}
+@keyframes ancilla-slab-hands-over {
+  to {
+    opacity: 0;
+  }
 }
 
 @keyframes ancilla-spin {

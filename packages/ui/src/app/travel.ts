@@ -17,6 +17,7 @@ const DEPARTURE_MS = 6000;
 let departed = -Infinity;
 /** The threads there were when it left. The one it opens is none of them. */
 let there: Readonly<Record<string, unknown>> = {};
+let traveling = false;
 
 /** A message is on its way out of this composer. If that opens a thread, the composer goes along. */
 export function departWith(composer: Element | null, threads: Readonly<Record<string, unknown>>): void {
@@ -29,8 +30,14 @@ export function departWith(composer: Element | null, threads: Readonly<Record<st
   there = threads;
 }
 
+/**
+ * Whether this is the thread that a message on its way opens. The page the message leaves does not list it any more: the list
+ * would push the composer aside just as it sets out.
+ */
+export const isDestination = (sessionId: string): boolean => !(sessionId in there) && (traveling || performance.now() - departed < DEPARTURE_MS);
+
 const isSend = (from: Route, to: Route): boolean =>
-  (from.kind === "home" || from.kind === "new") && to.kind === "thread" && !(to.sessionId in there) && performance.now() - departed < DEPARTURE_MS;
+  (from.kind === "home" || from.kind === "new") && to.kind === "thread" && isDestination(to.sessionId);
 
 /**
  * The route to show. A message sent from Home opens its thread, and the composer it was written in goes there with it:
@@ -51,6 +58,7 @@ export function useTravel(route: Route): Route {
     const start = travels();
     const arrive = () => {
       bound.current = null;
+      traveling = false;
       if (shown.current === route) return;
       shown.current = route;
       flushSync(redraw);
@@ -61,6 +69,7 @@ export function useTravel(route: Route): Route {
     }
     bound.current = route;
     departed = -Infinity;
+    traveling = true;
     const root = document.documentElement;
     root.dataset["travel"] = "send";
     const done = () => {
