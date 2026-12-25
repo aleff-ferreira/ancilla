@@ -305,6 +305,29 @@ describe("crewView and Thread Activity with orchestratorRuns", () => {
     );
   });
 
+  // Closing Ancilla leaves the agents of a run on record as they were, so that the run can be resumed.
+  for (const status of ["interrupted", "failed"] as const) {
+    it(`shows no agent of a run that was cut off (${status}) as still at work`, () => {
+      const [wave] = makeOrchestratorRun().waves;
+      const waiting = { ...wave!.dispatches[1]!, dispatchId: "d3", status: "queued" as const, startedAt: null, activity: null };
+      const live = makeOrchestratorRun({ waves: [{ ...wave!, dispatches: [...wave!.dispatches, waiting] }] });
+      const stateOf = (run: OrchestratorRunView, now: number) =>
+        crewView(emptyFold(), SESS, now, { orchestratorRuns: [run] }).runs[0]!;
+      assert.deepEqual(stateOf(live, NOW).agents.map((a) => a.state), ["done", "working", "scheduled"]);
+
+      const anHourLater = NOW + 3_600_000;
+      const run = stateOf({ ...live, status, phase: "done", endedAt: isoAt(30_000), failure: "The Ancilla server shut down." }, anHourLater);
+      assert.deepEqual(run.agents.map((a) => a.state), ["done", "skipped", "skipped"]);
+      assert.equal(run.counts.working, 0);
+      const [, cutOff, neverStarted] = run.agents;
+      assert.equal(cutOff!.durationMs, 9_000, "its clock stopped with the run");
+      assert.equal(cutOff!.orchestrator?.activity, null);
+      assert.equal(neverStarted!.startedAt, null);
+      assert.equal(neverStarted!.durationMs, null);
+      assert.equal(runLive(run), false);
+    });
+  }
+
   it("projects waves, dispatches, synthesis, KPIs, Inspector facts, CompletionReport, Sidebar, and Activity", () => {
     const completedRun = makeOrchestratorRun({
       status: "completed",
