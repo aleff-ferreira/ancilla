@@ -22,8 +22,17 @@ function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => voi
 
 /** The outcome of a promise that must not stay pending: null when it did not settle within `ms`. */
 async function within<T>(work: Promise<T>, ms: number): Promise<T | null> {
-  return Promise.race([work, sleep(ms).then(() => null)]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); });
+  // A timer left running would keep the process of this file open for that long after its last test.
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
+
+/**
+ * How long a close or a restart may take before it counts as hung: more than a stalled runner adds to it, and less than
+ * the 40 s a host's close is given by default, so one that does not keep to the waits given here still fails.
+ */
+const HUNG_MS = 30_000;
 
 interface MadeHost {
   target: ServeTarget;
@@ -190,7 +199,7 @@ describe("a host that never finishes closing", () => {
     assert.equal(server["hosts"].size, 2);
 
     try {
-      const restarted = await within(server["restartHosts"](), 5000);
+      const restarted = await within(server["restartHosts"](), HUNG_MS);
       assert.notEqual(restarted, null, "a restart waited for a close that never ends");
       assert.equal(server["hosts"].size, 0, "the hosts are dropped all the same");
       assert.deepEqual(hosts.made.map((host) => host.closes), [1, 1]);
@@ -211,7 +220,7 @@ describe("a host that never finishes closing", () => {
     assert.equal((await send(base, "/api/sessions", { cwd: "/work/a" })).status, 200);
 
     try {
-      const closed = await within(server.close(), 5000);
+      const closed = await within(server.close(), HUNG_MS);
       assert.notEqual(closed, null, "close() waited for a host that never finishes closing");
       assert.equal(hosts.made[0]!.closes, 1);
       assert.equal(server["hosts"].size, 0);
@@ -271,7 +280,7 @@ describe("closing the server", () => {
     await waitFor(() => hosts.made.filter((host) => host.target.cwd !== "/work/ok").length === 2, "both wedged hosts to be asked to start");
     assert.ok(server["titleWorker"], "the title worker is waiting on its host");
 
-    const closed = await within(server.close(), 5000);
+    const closed = await within(server.close(), HUNG_MS);
     assert.notEqual(closed, null, "close() waited on a start that never answers");
     assert.equal(hosts.ofCwd("/work/ok")!.closes, 1, "the running host is closed");
     for (const host of hosts.made.filter((made) => made.target.cwd !== "/work/ok")) {

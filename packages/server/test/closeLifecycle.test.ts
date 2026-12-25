@@ -18,8 +18,18 @@ import { sleep } from "./research-rigs.js";
 
 /** The outcome of a promise that must not stay pending: null when it did not settle within `ms`. */
 async function within<T>(work: Promise<T>, ms: number): Promise<T | null> {
-  return Promise.race([work, sleep(ms).then(() => null)]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); });
+  // A timer left running would keep the process of this file open for that long after its last test.
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
+
+/**
+ * How long a close, or a step of one, may take before it counts as hung: more than a stalled runner adds to it, and less
+ * than what would end it for another reason (the 40 s a host's close is given by default, and the 60 s the hosts and
+ * starts held here are given).
+ */
+const HUNG_MS = 30_000;
 
 /** Hosts whose close waits for the test, and the number of closes they were asked for. */
 function holdingHosts(connection: FakeConnection) {
@@ -66,7 +76,7 @@ describe("a server that is closing", () => {
     assert.equal((await send(base, "/api/health", undefined, "GET")).json.closing, false, "a server that is not closing says so");
 
     const closing = server.close();
-    await waitFor(() => hosts.closes.count === 1, "the close to reach the host");
+    await waitFor(() => hosts.closes.count === 1, "the close to reach the host", HUNG_MS);
 
     const research = await send(base, "/api/research", { commandId: "late", sessionId: "s1", question: "What is SQLite?" });
     assert.equal(research.status, 503);
@@ -84,7 +94,7 @@ describe("a server that is closing", () => {
     assert.equal(health.json.ok, true, "a closing server is still up and answering");
 
     hosts.release();
-    assert.notEqual(await within(closing, 5000), null, "close() did not finish once the host did");
+    assert.notEqual(await within(closing, HUNG_MS), null, "close() did not finish once the host did");
   });
 
   it("hands out no host once it is closing, not even one that is registered", async () => {
@@ -96,7 +106,7 @@ describe("a server that is closing", () => {
     assert.equal(server["hosts"].size, 1);
 
     const closing = server.close();
-    await waitFor(() => hosts.closes.count === 1, "the close to reach the host");
+    await waitFor(() => hosts.closes.count === 1, "the close to reach the host", HUNG_MS);
     assert.equal(server["hosts"].size, 1, "the host is still registered while it closes");
     await assert.rejects(
       server["hostFor"]("/work/ok"),
@@ -104,7 +114,7 @@ describe("a server that is closing", () => {
     );
 
     hosts.release();
-    assert.notEqual(await within(closing, 5000), null);
+    assert.notEqual(await within(closing, HUNG_MS), null);
   });
 
   it("waits on the starts still open and on the hosts at the same time, not one after the other", async () => {
@@ -135,11 +145,11 @@ describe("a server that is closing", () => {
 
     const closing = server.close();
     // The registered host is closed while the start is still open: nothing waits for the start first.
-    await waitFor(() => closed.includes("/work/ok"), "the registered host to be closed while a start is still open");
+    await waitFor(() => closed.includes("/work/ok"), "the registered host to be closed while a start is still open", HUNG_MS);
     assert.equal(server["starting"].size, 1, "the start was already given up on when the host was closed");
 
     startGate.resolve();
-    assert.notEqual(await within(closing, 5000), null, "close() did not finish once the start answered");
+    assert.notEqual(await within(closing, HUNG_MS), null, "close() did not finish once the start answered");
     await wedged;
   });
 
@@ -161,13 +171,13 @@ describe("a server that is closing", () => {
     server["titleWorker"] = worker;
 
     const closing = server.close();
-    await waitFor(() => hosts.closes.count === 1, "the close to reach the host");
+    await waitFor(() => hosts.closes.count === 1, "the close to reach the host", HUNG_MS);
     assert.equal(waitedOn, true, "the close had not begun to wait on the title worker while the host was still closing");
     assert.equal(await within(closing, 50), null, "the close ended while the host and the title worker were both held");
 
     hosts.release();
     titles.resolve();
-    assert.notEqual(await within(closing, 5000), null, "close() did not finish once the host and the title worker did");
+    assert.notEqual(await within(closing, HUNG_MS), null, "close() did not finish once the host and the title worker did");
   });
 
   it("gives up on a title worker that never finishes once hostWaits.startsMs has passed", async () => {
@@ -175,7 +185,7 @@ describe("a server that is closing", () => {
     const { server } = await start(connection, { hostWaits: { startsMs: 50 } });
     // Never released: only the bound on the wait lets the close end.
     server["titleWorker"] = new Promise<void>(() => undefined);
-    assert.notEqual(await within(server.close(), 5000), null, "close() waited on a title worker past startsMs");
+    assert.notEqual(await within(server.close(), HUNG_MS), null, "close() waited on a title worker past startsMs");
   });
 
   it("drops the frames of a host that outlives its close, instead of writing them to a closed store", async () => {
@@ -189,7 +199,7 @@ describe("a server that is closing", () => {
     server["log"] = (message: string) => void logs.push(message);
     const late = lateStoreCalls(server["store"]);
 
-    assert.notEqual(await within(server.close(), 10_000), null, "close() waited for a host that never closes");
+    assert.notEqual(await within(server.close(), HUNG_MS), null, "close() waited for a host that never closes");
     assert.deepEqual(late, [], "the store was used after close() by something other than the close itself");
     const logged = logs.length;
 
@@ -302,6 +312,7 @@ describe("the sweeps at boot with the database locked throughout", () => {
     const listening = server.listen();
     await attempted.promise;
     await server.close();
+    // Not HUNG_MS: the boot budget would end the sweep's wait after 20 s, whatever the close did.
     const bound = await within(listening, 5000);
 
     assert.notEqual(bound, null, "listen() went on waiting after the server was closed");

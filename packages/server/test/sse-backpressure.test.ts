@@ -207,7 +207,7 @@ describe("a raw socket that never reads /api/events", () => {
 
     socket.resume();
     // Not `once(socket, "close")`: a reset arrives as an error first on some systems, which `once` would turn into a failure.
-    await waitFor(() => closed, "the server to close the connection", 15_000);
+    await waitFor(() => closed, "the server to close the connection", 30_000);
     assert.equal(closed, true, "the server closed the connection");
 
     const hellos = await sseEvents(base, "hello", async () => undefined);

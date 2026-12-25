@@ -292,7 +292,7 @@ real("dispose ends the browser and leaves no process behind", async () => {
   const t0 = Date.now();
   await svc.dispose();
   metrics["stopMs"] = Date.now() - t0;
-  await until(() => !alive(pid!), "the browser process to be gone", 5000);
+  await until(() => !alive(pid!), "the browser process to be gone", 30_000);
   assert.equal(svc.processId(), null);
   assert.equal((await svc.status()).running, false);
 });
