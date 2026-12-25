@@ -2,7 +2,8 @@
  * How much the interface may move and draw, as the user asked for it.
  *
  * - `auto`: the default. The GPU draws the living surfaces, quality follows the measured frame time, and a machine whose
- *   WebGL is emulated on the CPU gets the Canvas2D versions, so drawing never takes cores from local inference.
+ *   WebGL is emulated on the CPU gets the Canvas2D versions, so drawing never takes cores from local inference. One that
+ *   cannot show motion at all is given `calm` for a while.
  * - `full`: the highest quality, held there, emulated WebGL included.
  * - `calm`: every surface keeps its light and depth and holds still, as with the system's reduced-motion setting.
  */

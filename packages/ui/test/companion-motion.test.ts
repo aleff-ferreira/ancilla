@@ -66,11 +66,7 @@ describe("M2 companion stage, optical surfaces, and motion language", () => {
     assert.match(css, /\.ancilla-surface-elevated\b/);
     assert.match(css, /\.ancilla-surface-sunken\b/);
     assert.match(css, /\.ancilla-surface-glass\b/);
-    assert.match(
-      css,
-      /\[data-quality="low"\]\s+\.ancilla-surface-glass[\s\S]*?backdrop-filter:\s*none;/,
-      "Low quality mode must disable expensive glass backdrop-filter",
-    );
+    assert.doesNotMatch(css, /surface-glass[^{}]*\{[^}]*backdrop-filter/, "Nobody sees a blur behind a solid menu, and every frame would pay for it");
     assert.match(css, /\.voice-hud-frame\b/);
     assert.match(css, /\.voice-spectrum-bar\b/);
     assert.match(

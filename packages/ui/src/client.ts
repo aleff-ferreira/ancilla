@@ -154,6 +154,8 @@ export interface LocalRuntimeInstanceInfo {
 
 export interface LocalRuntimeStatusView {
   enabled: boolean;
+  /** Whether a model is at work for somebody, through the pauses between its requests too. */
+  answering?: boolean;
   hfCacheDir: string;
   hardware: DiscoveredHardwareSummary;
   llamaBinary: {

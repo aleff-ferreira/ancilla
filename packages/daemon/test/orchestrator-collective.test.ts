@@ -867,6 +867,8 @@ describe("Orchestrator collective reasoning", () => {
     assert.deepEqual(outcome.view.waves.map((w) => w.kind), ["dispatch", "verify"]);
     assert.match(synthesisPrompt, /## Independent audit of Analyst 2: issues-found[\s\S]*AUDIT-NOTE/);
     assert.equal(outcome.status, "completed", "the audit was settled in the final answer");
+    const { convergence } = outcome.view;
+    assert.deepEqual([convergence?.status, convergence?.unresolvedContradictions], ["converged", 0], "so nothing of it is left open");
   });
 
   it("repairs a fragmented report from the whole draft and never loses its answer", async () => {

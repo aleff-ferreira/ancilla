@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { orchestratorLive } from "../model/orchestrator.js";
 import type { AppState } from "../model/store.js";
 import { renderScheduler, setEffectsPreference, type EffectsPreference, type RenderQuality } from "../rendering/index.js";
@@ -7,7 +7,10 @@ import { useApp } from "./context.js";
 /** Whether this machine is running a model right now: one loading, one answering, one with a queue, or a run placed on its GPUs. */
 export function localInferenceBusy(state: Pick<AppState, "localRuntime" | "threads">): boolean {
   const runtime = state.localRuntime;
-  if (runtime && ((runtime.queueDepth ?? 0) > 0 || runtime.instances.some((i) => i.status === "starting" || i.activeRequests > 0))) return true;
+  if (runtime) {
+    const answering = runtime.answering ?? runtime.instances.some((i) => i.activeRequests > 0);
+    if (answering || (runtime.queueDepth ?? 0) > 0 || runtime.instances.some((i) => i.status === "starting")) return true;
+  }
   for (const thread of Object.values(state.threads)) {
     for (const run of thread.orchestratorRuns ?? []) {
       if (!orchestratorLive(run)) continue;
@@ -17,7 +20,7 @@ export function localInferenceBusy(state: Pick<AppState, "localRuntime" | "threa
   return false;
 }
 
-/** What the stylesheet may spend. A local model at work, or frames that keep coming late, take its blurs and its idle sheen. */
+/** What the stylesheet may spend. A local model at work, or frames that keep coming late, take the blur behind windows and the idle sheen. */
 export function sheetQuality(effects: EffectsPreference, busy: boolean, pace: RenderQuality): RenderQuality {
   if (effects === "full") return "high";
   return busy ? "low" : pace;
@@ -25,8 +28,13 @@ export function sheetQuality(effects: EffectsPreference, busy: boolean, pace: Re
 
 /** Hands the renderer what it must respect: the effects the user chose, and local inference, which comes first. */
 export function LightGovernor(): null {
-  const effects = useApp((s) => s.prefs.visualEffects);
+  const chosen = useApp((s) => s.prefs.visualEffects);
   const busy = useApp(localInferenceBusy);
+  const [still, setStill] = useState(false);
+  // Where even the lowest quality only stutters, holding still is what is left.
+  const effects = chosen === "auto" && still ? "calm" : chosen;
+
+  useEffect(() => renderScheduler.subscribeStill(setStill), []);
 
   useEffect(() => {
     setEffectsPreference(effects);

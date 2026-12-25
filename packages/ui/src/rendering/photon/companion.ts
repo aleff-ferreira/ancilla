@@ -469,6 +469,7 @@ interface Pixels {
 }
 
 const skins = new Map<string, Skin>();
+/** Kept once they are uploaded: a context that is lost takes its textures with it. */
 const decoded = new Map<string, Pixels>();
 const decoding = new Map<string, Promise<boolean>>();
 let clock = 0;
@@ -507,7 +508,7 @@ function packRelief(image: HTMLImageElement): Uint8Array {
 
 /** Reads a companion's art and surface maps; true once it can be drawn. Safe to ask for as often as you like. */
 export function prepareCompanion(id: string, art: string, relief: string): Promise<boolean> {
-  if (decoded.has(id) || skinReady(id)) return Promise.resolve(true);
+  if (decoded.has(id)) return Promise.resolve(true);
   const pending = decoding.get(id);
   if (pending) return pending;
   const work = Promise.all([decodeImage(art), decodeImage(relief)])
@@ -519,16 +520,6 @@ export function prepareCompanion(id: string, art: string, relief: string): Promi
     .finally(() => decoding.delete(id));
   decoding.set(id, work);
   return work;
-}
-
-function skinReady(id: string): boolean {
-  const skin = skins.get(id);
-  return Boolean(skin && skin.epoch === photonStage.epoch);
-}
-
-/** True when the next `paintCompanion` for it can draw. */
-export function companionReady(id: string): boolean {
-  return decoded.has(id) || skinReady(id);
 }
 
 function texture(gl: WebGL2RenderingContext, upload: () => void): WebGLTexture | null {
@@ -565,7 +556,6 @@ function skinOf(stage: PhotonStage, id: string): Skin | null {
   const skin: Skin = { art, relief, epoch: stage.epoch, used: ++clock };
   skins.set(id, skin);
   stage.account(BYTES);
-  decoded.delete(id);
   if (skins.size > KEEP) {
     let oldest: string | null = null;
     for (const [key, s] of skins) if (key !== id && (oldest === null || s.used < (skins.get(oldest) as Skin).used)) oldest = key;
@@ -587,7 +577,7 @@ const bandScratch = new Float32Array(8);
 
 /** Draws a companion on `target`. False when the GPU cannot take it now, or its maps are still being read. */
 export function paintCompanion(target: CanvasRenderingContext2D, frame: CompanionFrame): boolean {
-  if (!companionReady(frame.id)) return false;
+  if (!decoded.has(frame.id)) return false;
   const side = Math.round(frame.backing);
   return photonStage.paint(target, side, side, (stage) => {
     const program = stage.program(PROGRAM);

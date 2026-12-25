@@ -117,18 +117,6 @@ interface MovableSpot {
   hasCustomSpot: boolean;
 }
 
-const OPTICAL_GLASS_STYLE: CSSProperties = {
-  backgroundColor: "var(--glass-bg, color-mix(in oklab, var(--bg-raised) 94%, transparent))",
-  boxShadow:
-    "var(--rim-top, inset 0 1px 0 oklch(1 0 0 / 0.08)), var(--ao-contact, 0 16px 36px -12px oklch(0 0 0 / 0.36))",
-};
-
-const OPTICAL_PILL_STYLE: CSSProperties = {
-  backgroundColor: "var(--glass-bg, color-mix(in oklab, var(--bg-raised) 94%, transparent))",
-  boxShadow:
-    "var(--rim-top, inset 0 1px 0 oklch(1 0 0 / 0.08)), var(--ao-contact, 0 10px 24px -8px oklch(0 0 0 / 0.32))",
-};
-
 function useMovableSpot(estimatedWidth: number, estimatedHeight: number): MovableSpot {
   const controller = useController();
   const anchor = useApp((s) => s.prefs.assistantPosition);
@@ -431,7 +419,6 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
       {showBubble && view ? (
         <div
           style={{
-            ...OPTICAL_GLASS_STYLE,
             width: maxBubbleW,
             ...(narrowViewport ? { left: clampedNarrowLeft } : {}),
           }}
@@ -512,7 +499,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
                 <div
                   key={t.id}
                   title={t.note ? `${t.title} — ${t.note}` : t.title}
-                  className="flex items-center gap-1.5 truncate rounded-lg border border-line/70 bg-sunken/70 px-2 py-1 text-2xs text-muted shadow-well"
+                  className="flex items-center gap-1.5 truncate rounded-lg border border-transparent bg-sunken/70 px-2 py-1 text-2xs text-muted shadow-well"
                 >
                   <span className="size-1.5 shrink-0 rounded-full bg-accent" />
                   <span className="truncate">
@@ -530,7 +517,7 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
       {sizeOpen ? (
         <div
           data-no-drag
-          style={{ ...OPTICAL_GLASS_STYLE, width: Math.min(284, Math.max(200, spot.viewport.width - 28)) }}
+          style={{ width: Math.min(284, Math.max(200, spot.viewport.width - 28)) }}
           className="floats ancilla-surface-glass pointer-events-auto mb-2 rounded-2xl p-3"
         >
           <AvatarSizeControls
@@ -606,7 +593,6 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
       {live && typingOpen && session ? (
         <form
           data-no-drag
-          style={OPTICAL_PILL_STYLE}
           className="floats ancilla-surface-glass pointer-events-auto mt-1 mb-1 flex w-[min(276px,calc(100vw-28px))] items-center gap-1.5 rounded-xl p-1.5"
           onSubmit={(event) => {
             event.preventDefault();
@@ -647,7 +633,6 @@ function FloatingAssistant(props: { session: CallSession | null; view: CallView 
         ) : (
           <div
             data-no-drag
-            style={OPTICAL_PILL_STYLE}
             className="floats ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] items-center gap-1.5 rounded-full px-3 py-1 text-xs"
           >
             <span className="max-w-[160px] truncate text-muted">
@@ -711,7 +696,6 @@ function FloatingCallPill(props: {
   return (
     <div
       data-no-drag
-      style={OPTICAL_PILL_STYLE}
       className="floats ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] flex-wrap items-center justify-center gap-1 rounded-full px-2 py-1"
     >
       <span
@@ -839,7 +823,6 @@ function FloatingIdlePill(props: {
   return (
     <div
       data-no-drag
-      style={OPTICAL_PILL_STYLE}
       className={cn(
         "floats ancilla-surface-glass pointer-events-auto mt-1 flex max-w-[calc(100vw-24px)] items-center gap-1 rounded-full px-2.5 py-1 transition-opacity duration-150 ease-[var(--ease-out)]",
         props.sizeOpen || needs ? "opacity-100" : "opacity-85 group-hover/float:opacity-100",
@@ -931,7 +914,7 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
       ref={spot.boxRef}
       aria-label={`Call with ${name}`}
       onClickCapture={spot.onClickCapture}
-      style={{ ...OPTICAL_GLASS_STYLE, left: spot.coords.left, top: spot.coords.top }}
+      style={{ left: spot.coords.left, top: spot.coords.top }}
       className={cn(
         "floats ancilla-surface-glass fixed z-[var(--z-toast)] flex flex-col overflow-hidden rounded-2xl",
         expanded
@@ -1110,7 +1093,7 @@ function MovableCard(props: { session: CallSession; view: CallView }) {
             <li
               key={t.id}
               title={t.note ? `${t.title} — ${t.note}` : t.title}
-              className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-line/70 bg-sunken/70 px-2 py-0.5 text-2xs text-muted shadow-tag"
+              className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-transparent bg-sunken/70 px-2 py-0.5 text-2xs text-muted shadow-tag"
             >
               <span
                 className={cn(

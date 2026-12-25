@@ -65,6 +65,8 @@ export const MIN_LLAMA_FIT_FREE_VRAM_MIB = 6_144;
 const MIN_SINGLE_GPU_MOE_FREE_MIB = 16_384;
 export const GPU_THERMAL_THRESHOLD_C = 80;
 const HARDWARE_CACHE_TTL_MS = 1_750;
+/** An agent asks again after each tool call: a model that was quiet for less than this is still at the same work. */
+const ANSWERING_QUIET_MS = 1_500;
 
 const execFileAsync = promisify(execFile);
 const defaultRuntimeFleetExec: FleetExecFn = (file, args, options) => execFileAsync(file, args, options);
@@ -208,6 +210,8 @@ export interface LocalRuntimeStatusSnapshot {
   config: LocalRuntimeConfig;
   models: DiscoveredLocalModel[];
   instances: ResidentInstanceSnapshot[];
+  /** Whether a model is at work for somebody. Unlike the requests in `instances`, it holds through the pauses of one piece of work. */
+  answering: boolean;
   queueDepth?: number;
   updatedAt: number;
   sampledAt?: number;
@@ -306,6 +310,8 @@ export interface LocalRuntimeManagerOptions {
   loadTimeoutMs?: number;
   log?: (line: string) => void;
   onStateChange?: () => void;
+  /** `answering` changed, and nothing else: no model came or went. */
+  onAnsweringChange?: () => void;
   hostRegistryPath?: string;
   disableHostRegistry?: boolean;
   maxWaiters?: number;
@@ -1183,12 +1189,15 @@ export class LocalRuntimeManager {
   private readonly pendingRegistryOps = new Set<Promise<unknown>>();
   private readonly hostRegistry: HostRuntimeRegistry | null;
   private readonly onStateChange?: () => void;
+  private readonly onAnsweringChange?: () => void;
   private readonly maxWaiters: number;
   private readonly defaultWaitTimeoutMs: number;
   private readonly maxLeaseAgeMs: number;
   private ownerPort: number | null;
   private placementChain: Promise<void> = Promise.resolve();
   private idleTimer: ReturnType<typeof setInterval> | null = null;
+  private answering = false;
+  private quietTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
 
   setOwnerPort(port: number | null): void {
@@ -1200,11 +1209,43 @@ export class LocalRuntimeManager {
   }
 
   private emitStateChange(): void {
+    this.requestEnded();
     try {
       this.onStateChange?.();
     } catch {
       /* ignore listener failure */
     }
+  }
+
+  private setAnswering(answering: boolean): void {
+    this.answering = answering;
+    try {
+      this.onAnsweringChange?.();
+    } catch {
+      /* ignore listener failure */
+    }
+  }
+
+  /** Somebody is being answered from now on. */
+  private requestBegan(): void {
+    this.cancelQuiet();
+    if (!this.answering) this.setAnswering(true);
+  }
+
+  /** A request is over, or the model that had it is gone. The answering ends once none has followed for a moment. */
+  private requestEnded(): void {
+    if (!this.answering || this.quietTimer || this.closed) return;
+    if (this.borrowedLeases.size > 0 || [...this.instances.values()].some((inst) => inst.leases.size > 0)) return;
+    this.quietTimer = setTimeout(() => {
+      this.quietTimer = null;
+      this.setAnswering(false);
+    }, ANSWERING_QUIET_MS);
+    this.quietTimer.unref?.();
+  }
+
+  private cancelQuiet(): void {
+    if (this.quietTimer) clearTimeout(this.quietTimer);
+    this.quietTimer = null;
   }
 
   private trackRegistryOp<T>(p: Promise<T>): Promise<T> {
@@ -1908,6 +1949,7 @@ export class LocalRuntimeManager {
     inst.leases.set(leaseId, now);
     inst.activeRequests = inst.leases.size;
     inst.lastUsedAt = now;
+    this.requestBegan();
     let released = false;
     return () => {
       if (released) return;
@@ -1915,10 +1957,12 @@ export class LocalRuntimeManager {
       inst.leases.delete(leaseId);
       inst.activeRequests = inst.leases.size;
       inst.lastUsedAt = Date.now();
+      this.requestEnded();
       this.wakeWaiters();
     };
   }
 
+  /** Holds a model for a question about it (its slots, a token count). Nobody is being answered by that. */
   private tryAcquireInlineLease(inst: ResidentInstanceInternal): (() => void) | null {
     if (this.closed || inst.status !== "ready" || this.instances.get(inst.instanceId) !== inst) {
       return null;
@@ -1935,6 +1979,7 @@ export class LocalRuntimeManager {
       inst.leases.delete(leaseId);
       inst.activeRequests = inst.leases.size;
       inst.lastUsedAt = Date.now();
+      this.requestEnded();
       this.wakeWaiters();
     };
   }
@@ -1995,6 +2040,7 @@ export class LocalRuntimeManager {
     this.loadTimeoutMs = opts.loadTimeoutMs ?? DEFAULT_LOAD_TIMEOUT_MS;
     this.log = opts.log ?? (() => undefined);
     this.onStateChange = opts.onStateChange;
+    this.onAnsweringChange = opts.onAnsweringChange;
     this.maxWaiters =
       typeof opts.maxWaiters === "number" && Number.isFinite(opts.maxWaiters) && opts.maxWaiters >= 1
         ? Math.trunc(opts.maxWaiters)
@@ -3189,11 +3235,13 @@ export class LocalRuntimeManager {
         if (!leased) continue;
         const { leaseId, entry } = leased;
         this.borrowedLeases.set(leaseId, { instanceKey: entry.instanceKey, leaseId });
+        this.requestBegan();
         let released = false;
         const releaseFn = () => {
           if (released) return;
           released = true;
           this.borrowedLeases.delete(leaseId);
+          this.requestEnded();
           if (this.hostRegistry) {
             void this.trackRegistryOp(
               this.hostRegistry.releaseBorrowerLease(entry.instanceKey, leaseId).catch(() => false),
@@ -3219,6 +3267,7 @@ export class LocalRuntimeManager {
       let released = false;
       let resolvedLeaseId: string | null = null;
       this.borrowedLeases.set(localToken, { instanceKey: entry.instanceKey, leaseId: localToken });
+      this.requestBegan();
       if (registry) {
         void this.trackRegistryOp(
           registry.acquireBorrowerLease(entry.instanceKey, process.pid).then((res) => {
@@ -3246,6 +3295,7 @@ export class LocalRuntimeManager {
         if (released) return;
         released = true;
         this.borrowedLeases.delete(localToken);
+        this.requestEnded();
         if (registry && resolvedLeaseId) {
           const lid = resolvedLeaseId;
           void this.trackRegistryOp(registry.releaseBorrowerLease(entry.instanceKey, lid).catch(() => false)).then(() => {
@@ -4467,6 +4517,18 @@ export class LocalRuntimeManager {
     if (!hardwareStale && this.hardwareCache && this.hardwareCache.raw === rawHardware && hardware !== rawHardware) {
       this.hardwareCache = { ...this.hardwareCache, value: hardware };
     }
+    return this.describe(hardware, models);
+  }
+
+  /**
+   * The status as far as it is known, for telling it around an answer: it waits for no load, does not look for models again,
+   * and asks the graphics card only when nothing is known of it.
+   */
+  async knownStatus(): Promise<LocalRuntimeStatusSnapshot> {
+    return this.describe(this.hardwareCache?.value ?? (await this.getHardwareSummary()), this.catalog);
+  }
+
+  private describe(hardware: FleetHardwareSummary, models: DiscoveredLocalModel[]): LocalRuntimeStatusSnapshot {
     return {
       enabled: this.enabled,
       hfCacheDir: resolveHfHubCacheDir(this.config.hfCacheDir),
@@ -4488,6 +4550,7 @@ export class LocalRuntimeManager {
       config: this.getConfig(),
       models,
       instances: this.listInstances(),
+      answering: this.answering,
       queueDepth: this.waitQueue.length,
       updatedAt: Date.now(),
       sampledAt: hardware.sampledAt ?? Date.now(),
@@ -4627,6 +4690,7 @@ export class LocalRuntimeManager {
       clearInterval(this.idleTimer);
       this.idleTimer = null;
     }
+    this.cancelQuiet();
     this.wakeWaiters(true);
     if (this.pendingRegistryOps.size > 0) {
       await Promise.allSettled([...this.pendingRegistryOps]);

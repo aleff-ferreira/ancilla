@@ -1,6 +1,6 @@
 import { useEffect, useRef, type RefObject } from "react";
 import { useReducedMotionPreference } from "./capabilities.js";
-import { controlPoints, pointAt, sampleConduit } from "./photon/dynamics.js";
+import { controlPoints, pointAt, recombined, sampleConduit } from "./photon/dynamics.js";
 import { renderScheduler } from "./scheduler.js";
 import { hueToSigilPalette, oklchToCss, type SdfMood } from "./shaders.js";
 
@@ -197,7 +197,7 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
     const weight = conduit.weight ?? 1;
     const lift = clamp01(conduit.burstEnergy ?? 0);
     const grown = clamp01(conduit.grown ?? 1);
-    const settled = tone === "ok" || tone === "brand";
+    const settled = conduit.level === undefined ? tone === "ok" || tone === "brand" : conduit.level > 0.3;
     const trace = () => {
       ctx.beginPath();
       ctx.moveTo(conduit.from.x, conduit.from.y);
@@ -205,7 +205,7 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
         ctx.bezierCurveTo(c1.x, c1.y, c2.x, c2.y, conduit.to.x, conduit.to.y);
         return;
       }
-      const steps = sampled ? 48 : 20;
+      const steps = sampled ? sampled.points.length / 2 - 1 : 20;
       for (let k = 1; k <= steps; k++) {
         const p = at((grown * k) / steps);
         ctx.lineTo(p.x, p.y);
@@ -241,7 +241,8 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
       const grad = ctx.createLinearGradient(conduit.from.x, conduit.from.y, conduit.to.x, conduit.to.y);
       const brandRgb = toneRgb(conduit.sourceTone ?? "brand", dark);
       const near = (active ? 0.7 : settled ? 0.42 : 0.28) + lift * 0.25;
-      const far = (active ? 0.86 : settled ? 0.5 : 0.32) + lift * 0.14;
+      // What is left of a check at its far end says how it came out.
+      const far = ((active ? 0.86 : settled ? 0.5 : 0.32) + lift * 0.14) * (active ? 1 : recombined(kind, conduit.phase));
       grad.addColorStop(0, rgba(brandRgb, near));
       grad.addColorStop(0.5, rgba(rgb, (near + far) / 2));
       grad.addColorStop(1, rgba(rgb, far));
@@ -332,6 +333,7 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
     if (!reduced && !aborted && conduit.spikes) {
       for (const spike of conduit.spikes) {
         const head = spike.reverse ? 1 - spike.t : spike.t;
+        ctx.globalAlpha = head > 0.74 ? Math.min(1, recombined(kind, conduit.phase)) : 1;
         const wake = 0.3;
         const steps = 9;
         ctx.lineCap = "round";
@@ -361,6 +363,7 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
         ctx.arc(pt.x, pt.y, haloR, 0, Math.PI * 2);
         ctx.fill();
       }
+      ctx.globalAlpha = 1;
     }
   }
 
@@ -506,6 +509,8 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
     const pulse = reduced ? 0.72 : 0.55 + 0.3 * Math.sin(timeSec * 4.0);
     const pad = 3;
     const arm = 10;
+    const right = width - 2 * (state.origin?.x ?? 0) - pad;
+    const bottom = height - 2 * (state.origin?.y ?? 0) - pad;
     ctx.strokeStyle = rgba(alertRgb, pulse);
     ctx.lineWidth = 1.75;
     ctx.lineCap = "round";
@@ -515,17 +520,17 @@ export function drawSynapticField2D(ctx: CanvasRenderingContext2D, state: Synapt
     ctx.lineTo(pad, pad);
     ctx.lineTo(pad + arm, pad);
     // Top-right bracket
-    ctx.moveTo(width - pad - arm, pad);
-    ctx.lineTo(width - pad, pad);
-    ctx.lineTo(width - pad, pad + arm);
+    ctx.moveTo(right - arm, pad);
+    ctx.lineTo(right, pad);
+    ctx.lineTo(right, pad + arm);
     // Bottom-left bracket
-    ctx.moveTo(pad, height - pad - arm);
-    ctx.lineTo(pad, height - pad);
-    ctx.lineTo(pad + arm, height - pad);
+    ctx.moveTo(pad, bottom - arm);
+    ctx.lineTo(pad, bottom);
+    ctx.lineTo(pad + arm, bottom);
     // Bottom-right bracket
-    ctx.moveTo(width - pad - arm, height - pad);
-    ctx.lineTo(width - pad, height - pad);
-    ctx.lineTo(width - pad, height - pad - arm);
+    ctx.moveTo(right - arm, bottom);
+    ctx.lineTo(right, bottom);
+    ctx.lineTo(right, bottom - arm);
     ctx.stroke();
   }
 

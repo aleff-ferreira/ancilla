@@ -281,7 +281,7 @@ function Report(props: { run: ResearchRunView; sessionId: string; latest: boolea
       ) : null}
       {view === "report" && run.report ? (
         <div
-          className={cn("relative", long && !expanded && "max-h-[300px] overflow-hidden")}
+          className={cn("relative", long && !expanded && "fades-out max-h-[300px] overflow-hidden")}
           onClickCapture={(event) => {
             // Following a citation into the folded part of the report unfolds it first.
             const anchor = (event.target as HTMLElement).closest("a");
@@ -289,7 +289,6 @@ function Report(props: { run: ResearchRunView; sessionId: string; latest: boolea
           }}
         >
           <Markdown text={run.report} footnotePrefix={`research-${run.runId}-`} />
-          {long && !expanded ? <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-raised to-transparent" /> : null}
         </div>
       ) : view === "reading" ? (
         <p className="flex items-center gap-1.5 text-xs text-subtle">

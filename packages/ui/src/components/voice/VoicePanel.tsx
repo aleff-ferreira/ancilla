@@ -149,10 +149,10 @@ export function VoicePanel(props: { changed?: () => void; status?: VoiceStatusVi
             <span className="text-sm text-muted">no calls yet</span>
           ) : (
             <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs tabular-nums">
-              <span className="rounded-md border border-line/75 bg-sunken/80 px-2 py-0.5 text-fg shadow-tag">
+              <span className="rounded-md border border-transparent bg-sunken/80 px-2 py-0.5 text-fg shadow-tag">
                 p50 {(currentStatus.latency.firstAudio.p50 / 1000).toFixed(1)} s
               </span>
-              <span className="rounded-md border border-line/75 bg-sunken/80 px-2 py-0.5 text-muted shadow-tag">
+              <span className="rounded-md border border-transparent bg-sunken/80 px-2 py-0.5 text-muted shadow-tag">
                 p95 {((currentStatus.latency.firstAudio.p95 ?? currentStatus.latency.firstAudio.p50) / 1000).toFixed(1)} s
               </span>
             </div>
@@ -997,7 +997,7 @@ function Conversations(props: { settings: VoiceSettingsView; save: (patch: Recor
             </div>
           </Row>
           {expandedId === c.id ? (
-            <div className="mx-3 mb-2 max-h-56 space-y-1.5 overflow-y-auto rounded-xl border border-line/70 bg-sunken/80 px-3 py-2 text-xs text-muted shadow-well">
+            <div className="mx-3 mb-2 max-h-56 space-y-1.5 overflow-y-auto rounded-xl border border-transparent bg-sunken/80 px-3 py-2 text-xs text-muted shadow-well">
               {utterances.length === 0 ? (
                 <div>No turns recorded in this conversation.</div>
               ) : (

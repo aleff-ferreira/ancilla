@@ -798,7 +798,7 @@ export function GoogleDriveStep({
 
       <section className="h-[min(22rem,55vh)] overflow-y-auto p-2.5">
         {connected === false ? (
-          <div className="mb-3 rounded-xl border border-line bg-sunken/70 p-4 shadow-well">
+          <div className="mb-3 rounded-xl border border-transparent bg-sunken/70 p-4 shadow-well">
             <p className="text-sm font-medium text-fg">Connect Google Drive to browse and sync folders</p>
             <p className="mt-1 text-xs leading-relaxed text-muted">
               {error ?? "Sign in with Google Drive in Assistant → Connectors so Ancilla can list and download your Drive folders directly."}
@@ -812,7 +812,7 @@ export function GoogleDriveStep({
         ) : null}
 
         {isUrlInput && directFolderId ? (
-          <div className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-line bg-sunken/70 px-3 py-2 text-xs shadow-well">
+          <div className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-transparent bg-sunken/70 px-3 py-2 text-xs shadow-well">
             <span className="truncate text-fg">
               Ready to sync Google Drive folder <strong className="font-mono">{directFolderId}</strong>
             </span>
@@ -1089,7 +1089,7 @@ function RemoteRepositoryStep({
                 })}
               </GlideList>
             ) : githubConnected === false ? (
-              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-sunken/60 px-3 py-2.5 text-xs text-muted shadow-well">
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-transparent bg-sunken/60 px-3 py-2.5 text-xs text-muted shadow-well">
                 <span>Connect GitHub in Connectors to browse your repositories directly.</span>
                 <Button size="sm" variant="ghost" onClick={() => ctrl.openConnectors()}>
                   <PlugsIcon size={13} /> Connect GitHub

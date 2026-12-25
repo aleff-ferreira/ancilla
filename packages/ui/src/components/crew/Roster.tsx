@@ -397,8 +397,8 @@ function VirtualizedNoticeBanner({ loadedCount }: { loadedCount: number }) {
   );
 }
 
-function RosterNoMatches() {
-  return <p className="px-4 py-6 text-center text-sm text-muted">No agent matches.</p>;
+function RosterNoMatches({ run }: { run: RunVM | null }) {
+  return <p className="px-4 py-6 text-center text-sm text-muted">{run?.agents.length === 0 ? "No agents." : "No agent matches."}</p>;
 }
 
 export function Roster(props: RosterProps) {
@@ -518,7 +518,7 @@ export function Roster(props: RosterProps) {
       >
         {stickyHeaderElement}
         {entries.length === 0 ? (
-          <RosterNoMatches />
+          <RosterNoMatches run={props.run} />
         ) : isVirtualActive ? (
           <div className="relative" style={{ height: totalPixelHeight }}>
             {entries.slice(startIndex, endIndex).map((entry, offset) =>

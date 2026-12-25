@@ -1,5 +1,8 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { getRenderCapabilities } from "../src/rendering/capabilities.js";
 import { setEffectsPreference } from "../src/rendering/effects.js";
 import { COPIES_JUDGED, CopyJudge, PhotonStage, READ_BACK_MS } from "../src/rendering/photon/stage.js";
@@ -16,6 +19,14 @@ describe("A browser that puts its pages together on the CPU", () => {
     assert.equal(run((n) => (n % 3 === 0 ? 40 : 0.1)), false, "a third of them late");
     assert.equal(run(() => READ_BACK_MS + 4), true);
     assert.equal(run(() => 0), false, "each run is judged by itself");
+  });
+
+  it("has every companion drawn again when the solid versions come or go, a resting one too", () => {
+    // Its flat picture is shown at once; a canvas left as it was would hold the solid one behind it.
+    let dir = path.dirname(fileURLToPath(import.meta.url));
+    while (!fs.existsSync(path.join(dir, "packages/ui/src"))) dir = path.dirname(dir);
+    const avatar = fs.readFileSync(path.join(dir, "packages/ui/src/components/assistant/companion/Avatar.tsx"), "utf8");
+    assert.match(avatar.match(/redrawKey=\{`[^`]+`\}/)?.[0] ?? "", /\$\{solidStudio \? 1 : 0\}/);
   });
 
   it("gets the 2D versions from then on, and the solid ones back when everything is asked for", (t) => {

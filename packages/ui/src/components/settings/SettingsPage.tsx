@@ -84,7 +84,7 @@ const GROUP_OPTIONS: readonly { value: GroupBy; label: string }[] = [
 ];
 
 const DIALOG_INPUT_CLASS =
-  "h-9 w-full rounded-lg border border-line bg-sunken px-3 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well";
+  "h-9 w-full rounded-lg border border-transparent bg-sunken px-3 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus shadow-well";
 
 import {
   ModelPick,

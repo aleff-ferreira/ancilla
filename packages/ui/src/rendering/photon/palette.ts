@@ -122,6 +122,8 @@ export function readPalette(): PhotonPalette {
   const probe = document.createElement("span");
   if (!probe.style) return base;
   probe.style.display = "none";
+  // A contrast theme would give one colour for them all, and that would stay after it is switched off.
+  probe.style.forcedColorAdjust = "none";
   document.body.append(probe);
   const tones = { ...base.tones } as Record<PhotonTone, LinearRgb>;
   let read = 0;

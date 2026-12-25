@@ -305,7 +305,7 @@ export function AssistantChatPanel(props: {
             aria-label="Conversation"
             value={activeId}
             onChange={(e) => handleSelectConversation(e.currentTarget.value)}
-            className="h-7 min-w-0 max-w-full rounded-lg border border-line bg-sunken px-2 text-xs text-fg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus sm:max-w-[240px] shadow-well"
+            className="h-7 min-w-0 max-w-full rounded-lg border border-transparent bg-sunken px-2 text-xs text-fg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus sm:max-w-[240px] shadow-well"
           >
             {!persistedIds.has(activeId) ? (
               <option value={activeId}>New conversation</option>
@@ -323,7 +323,7 @@ export function AssistantChatPanel(props: {
             aria-label="Project scope"
             value={selectedProject}
             onChange={(e) => setSelectedProject(e.currentTarget.value)}
-            className="h-7 min-w-0 max-w-full rounded-lg border border-line bg-sunken px-2 text-xs text-muted outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus sm:max-w-[200px] shadow-well"
+            className="h-7 min-w-0 max-w-full rounded-lg border border-transparent bg-sunken px-2 text-xs text-muted outline-none transition-colors focus-visible:ring-2 focus-visible:ring-focus sm:max-w-[200px] shadow-well"
           >
             <option value="">General (no project)</option>
             {projects.map((proj) => (
@@ -458,7 +458,7 @@ export function AssistantChatPanel(props: {
                         ? receipt.activeWindow
                         : null;
                       return (
-                        <div key={`${tr.tool}-${idx}`} className="rounded-lg border border-line bg-sunken/80 px-2.5 py-1.5 text-xs shadow-well">
+                        <div key={`${tr.tool}-${idx}`} className="rounded-lg border border-transparent bg-sunken/80 px-2.5 py-1.5 text-xs shadow-well">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="font-mono font-medium text-fg">{tr.tool}</span>
                             {tier ? <Chip tone="accent">{tier}</Chip> : null}
@@ -532,7 +532,7 @@ export function AssistantChatPanel(props: {
           placeholder={props.profile.enabled ? `Message ${props.profile.name}… (Enter to send, Shift+Enter for newline)` : "Switch the assistant on to send messages"}
           onChange={(e) => setDraft(e.currentTarget.value)}
           onKeyDown={handleKeyDown}
-          className="w-full resize-none rounded-xl border border-line/75 bg-sunken px-3 py-2 text-sm text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50 shadow-well"
+          className="w-full resize-none rounded-xl border border-transparent bg-sunken px-3 py-2 text-sm text-fg outline-none transition-colors placeholder:text-subtle focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-50 shadow-well"
         />
         <div className="flex items-center justify-between gap-2">
           <span className="text-2xs text-subtle">

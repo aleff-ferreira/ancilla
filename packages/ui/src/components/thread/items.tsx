@@ -349,7 +349,7 @@ export function MachineToolBody({
       ) : null}
 
       {timingsEntries.length > 0 ? (
-        <details className="rounded-lg border border-line/70 bg-sunken/70 px-2.5 py-1.5 text-2xs shadow-well">
+        <details className="rounded-lg border border-transparent bg-sunken/70 px-2.5 py-1.5 text-2xs shadow-well">
           <summary className="cursor-pointer font-medium text-muted select-none">
             Timings ({timingsEntries.length} clocks)
           </summary>
@@ -374,7 +374,7 @@ export function MachineToolBody({
       ) : null}
 
       {summaryText ? (
-        <pre className="max-h-52 overflow-x-hidden overflow-y-auto rounded-xl border border-line/80 bg-sunken/90 px-3 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap text-fg/90 [overflow-wrap:anywhere] shadow-well">
+        <pre className="max-h-52 overflow-x-hidden overflow-y-auto rounded-xl border border-transparent bg-sunken/90 px-3 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap text-fg/90 [overflow-wrap:anywhere] shadow-well">
           {summaryText}
         </pre>
       ) : null}
@@ -393,7 +393,7 @@ export function MachineToolBody({
               return (
                 <span
                   key={idx}
-                  className="inline-flex items-center gap-1 rounded-md border border-line bg-sunken px-2 py-0.5 font-mono text-2xs text-muted shadow-tag"
+                  className="inline-flex items-center gap-1 rounded-md border border-transparent bg-sunken px-2 py-0.5 font-mono text-2xs text-muted shadow-tag"
                 >
                   <FileImageIcon size={11} />
                   <span>{dims}</span>
@@ -404,7 +404,7 @@ export function MachineToolBody({
               );
             })}
             {images.length === 0 && imagesCount > 0 ? (
-              <span className="inline-flex items-center gap-1 rounded-md border border-line bg-sunken px-2 py-0.5 font-mono text-2xs text-muted shadow-tag">
+              <span className="inline-flex items-center gap-1 rounded-md border border-transparent bg-sunken px-2 py-0.5 font-mono text-2xs text-muted shadow-tag">
                 <FileImageIcon size={11} />
                 {imagesCount} capture{imagesCount === 1 ? "" : "s"}
               </span>
@@ -436,7 +436,7 @@ export function MachineToolBody({
         </div>
       ) : null}
 
-      <details className="rounded-lg border border-line/60 bg-sunken/50 px-2.5 py-1.5 text-2xs shadow-well">
+      <details className="rounded-lg border border-transparent bg-sunken/50 px-2.5 py-1.5 text-2xs shadow-well">
         <summary className="cursor-pointer font-medium text-subtle select-none">
           Raw payload
         </summary>
