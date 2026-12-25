@@ -17,13 +17,16 @@ import {
 import {
   ORCHESTRATOR_CLAIM_JUDGMENT_JSON_SCHEMA,
   ORCHESTRATOR_VERDICT_JSON_SCHEMA,
+  ORCHESTRATOR_VERDICT_READING_JSON_SCHEMA,
   buildBlackboardArtifact,
   buildOrchestratorWaveJsonSchema,
+  classifyVerificationVerdict,
   containsJsonAnswer,
   isActionableVerificationIssue,
   isIndependentVerification,
   isPureVisualUpscaler,
   parseClaimJudgment,
+  parseVerdictReading,
   parseWaveDecision,
   sanitizeToolTraceLocator,
   stripThinkBlocks,
@@ -43,6 +46,7 @@ import {
   buildSettleVersionsPrompt,
   GIT_HISTORY_WORDS,
   buildSynthesisPrompt,
+  buildVerdictReadingPrompt,
   correctsReport,
   extractSalientExcerpts,
   WAVE_RETRY_NUDGE,
@@ -83,6 +87,7 @@ import type {
   OrchestratorAgentSelection,
   OrchestratorArtifact,
   OrchestratorChangeEvent,
+  OrchestratorControlRequest,
   OrchestratorControlResponse,
   OrchestratorConvergenceMetrics,
   OrchestratorCostCategory,
@@ -103,6 +108,7 @@ import type {
   PlacementLeaseRequest,
   PlannedDispatch,
   SynthesisCoherenceReport,
+  VerdictReading,
 } from "./types.js";
 import type { OrchestratorBudgetLedger } from "./txnTypes.js";
 import { compareVersions, describeDifferences, type ChangedFiles } from "./versions.js";
@@ -1780,8 +1786,8 @@ const WHOLE_REQUEST_TIMEOUT_FLOOR_MS = 20 * 60_000;
 /** Longest patch quoted in the answer when it could not be applied to the project. */
 const MAX_QUOTED_PATCH_CHARS = 30_000;
 
-/** Longest a claim judgment may run before findings are matched by wording instead. */
-const CLAIM_JUDGE_TIMEOUT_MS = 120_000;
+/** Longest a short question to the Lead may take, before wording decides instead. */
+const LEAD_QUESTION_TIMEOUT_MS = 120_000;
 
 /** Identifies a conflict by who disagrees: fault-line IDs are positional and shift as claims are regrouped. */
 function faultLineKey(fault: FaultLineRecord): string {
@@ -2893,6 +2899,50 @@ export async function runOrchestratorEngine(
       ),
     };
   };
+  /** A short structured question to the Lead, paid from the run's budget. */
+  const askLead = async (
+    ask: NonNullable<OrchestratorEngineDeps["judgeClaims"]>,
+    question: Pick<OrchestratorControlRequest, "kind" | "prompt" | "signal"> & { jsonSchema: object },
+  ): Promise<string> => {
+    const res = await ask({
+      ...question,
+      orchestrator: blueprint.orchestrator,
+      jsonSchema: question.jsonSchema as Record<string, unknown>,
+      expectJsonSchema: true,
+      timeoutMs: Math.min(config.orchestratorTimeoutMs, LEAD_QUESTION_TIMEOUT_MS),
+    });
+    if (res.usage) {
+      view.usage = addUsage(view.usage, res.usage);
+      recordBudgetUsage(budgetLedger, {
+        usage: res.usage,
+        locality: blueprint.orchestrator.locality,
+        isLocalWeight: blueprint.orchestrator.profile.isLocalWeight,
+        family: blueprint.orchestrator.profile.family,
+      });
+    }
+    tm.recordCost("coordination", res.usage?.totalTokens ?? 0, 1);
+    return res.text;
+  };
+  /** What a check concludes that did not state its verdict, or null if it did or if nobody can say. */
+  const readVerdict = async (report: string, taskTitle: string, stop: AbortSignal): Promise<VerdictReading | null> => {
+    if (!deps.readVerdict || !classifyVerificationVerdict(report, true).fallback || stop.aborted || budgetLedger.exceeded) return null;
+    try {
+      const reading = parseVerdictReading(
+        await askLead(deps.readVerdict, {
+          kind: "read-verdict",
+          prompt: buildVerdictReadingPrompt(report, { taskTitle }),
+          jsonSchema: ORCHESTRATOR_VERDICT_READING_JSON_SCHEMA,
+          signal: stop,
+        }),
+      );
+      if (!reading) deps.log?.("orchestrator: the Lead's reading of a verdict was unusable; going by the words of the check.");
+      else deps.onEvent?.("verdict_read", { verdict: reading });
+      return reading;
+    } catch (err) {
+      deps.log?.(`orchestrator: a verdict could not be read (${err instanceof Error ? err.message : String(err)}); going by the words of the check.`);
+      return null;
+    }
+  };
   const refreshClaimJudgment = async (): Promise<void> => {
     // Only the coordinated team has agents to compare; the single and handoff regimes avoid extra Lead calls.
     // A converging run reconciles differences in its final answer, so it does not pay for a judgment.
@@ -2912,26 +2962,13 @@ export async function runOrchestratorEngine(
     if (new Set(claims.map((c) => c.artifactId)).size < 2 || signature === judgedClaimsSignature) return;
     judgedClaimsSignature = signature;
     try {
-      const res = await deps.judgeClaims({
+      const reply = await askLead(deps.judgeClaims, {
         kind: "judge-claims",
         prompt: buildClaimJudgePrompt(input.prompt, claims, view.blackboard),
-        orchestrator: blueprint.orchestrator,
-        jsonSchema: ORCHESTRATOR_CLAIM_JUDGMENT_JSON_SCHEMA as unknown as Record<string, unknown>,
-        expectJsonSchema: true,
-        timeoutMs: Math.min(config.orchestratorTimeoutMs, CLAIM_JUDGE_TIMEOUT_MS),
+        jsonSchema: ORCHESTRATOR_CLAIM_JUDGMENT_JSON_SCHEMA,
         signal,
       });
-      if (res.usage) {
-        view.usage = addUsage(view.usage, res.usage);
-        recordBudgetUsage(budgetLedger, {
-          usage: res.usage,
-          locality: blueprint.orchestrator.locality,
-          isLocalWeight: blueprint.orchestrator.profile.isLocalWeight,
-          family: blueprint.orchestrator.profile.family,
-        });
-      }
-      tm.recordCost("coordination", res.usage?.totalTokens ?? 0, 1);
-      const parsed = parseClaimJudgment(res.text, claims);
+      const parsed = parseClaimJudgment(reply, claims);
       if (!parsed) {
         deps.log?.("orchestrator: claim judgment was unusable; matching findings by wording.");
         return;
@@ -6322,6 +6359,12 @@ export async function runOrchestratorEngine(
               candidateBundle = await deps.txnManager.extractCandidatePatch(txnRun, wtLease, signal).catch(() => candidateBundle);
             }
 
+            // Before anything goes by the verdict, and while this dispatch still holds its lease.
+            const verdictReading =
+              rec.verifyArtifactId && result.status === "completed" && result.text.trim()
+                ? await readVerdict(result.text, rec.taskTitle, dispatchSignal)
+                : null;
+
             activeLeases.delete(rec.dispatchId);
             drainPendingChanges();
 
@@ -6495,6 +6538,7 @@ export async function runOrchestratorEngine(
                 taintTags: combinedTaintTags,
                 isolationTier: effectiveIsolationTier,
                 hostEscapeDetected,
+                verdictReading,
                 createdAt: rec.endedAt,
               });
               // What the copy shows is certain; what the report says of its files is not.
@@ -7884,71 +7928,17 @@ export async function runOrchestratorEngine(
                   if (acceptRepaired) {
                     finalSynthesis = repairedText;
                     view.synthesisCoherence = repairedCoherence;
-                  } else if (
-                    containsJsonAnswer(finalSynthesis) ||
-                    (initialCoherence.fragmentationRiskScore < 0.45 &&
-                      initialCoherence.unsharedEvidenceRecall >= 0.5 &&
-                      initialCoherence.unresolvedFaultLinesCount === 0)
-                  ) {
-                    view.synthesisCoherence = { ...initialCoherence, repaired: true };
                   } else {
-                    finalSynthesis = buildExtractiveProblemSpaceFallback({
-                      objective: input.prompt,
-                      blackboard: activeForCoherence,
-                      claimPool: synthClaimPool,
-                      reason: "coherence repair did not resolve fragmentation",
-                    });
-                    view.synthesisCoherence = {
-                      ...evaluateSynthesisCoherence({
-                        synthesisText: finalSynthesis,
-                        claimPool: synthClaimPool,
-                        blackboard: activeForCoherence,
-                        blueprint,
-                      }),
-                      repaired: true,
-                    };
+                    // The draft stays the answer, whatever this check misses in it: it was written to be read. A list
+                    // made of the claims, which took its place here before, was not.
+                    view.synthesisCoherence = { ...initialCoherence, repaired: true };
                   }
-                } else if (initialCoherence.fragmentationRiskScore >= 0.45 && !containsJsonAnswer(finalSynthesis)) {
-                  finalSynthesis = buildExtractiveProblemSpaceFallback({
-                    objective: input.prompt,
-                    blackboard: activeForCoherence,
-                    claimPool: synthClaimPool,
-                    reason: "coherence repair returned empty output",
-                  });
-                  view.synthesisCoherence = {
-                    ...evaluateSynthesisCoherence({
-                      synthesisText: finalSynthesis,
-                      claimPool: synthClaimPool,
-                      blackboard: activeForCoherence,
-                      blueprint,
-                    }),
-                    repaired: true,
-                  };
                 }
               } catch (repairErr) {
                 if (hardStopSignal.aborted && !input.stopWritesSynthesis) {
                   throw repairErr;
                 }
-                // Hardening Note #7d: deterministic fallback if bounded repair call fails.
-                if (initialCoherence.fragmentationRiskScore >= 0.45 && !containsJsonAnswer(finalSynthesis)) {
-                  finalSynthesis = buildExtractiveProblemSpaceFallback({
-                    objective: input.prompt,
-                    blackboard: activeForCoherence,
-                    claimPool: synthClaimPool,
-                    reason: "coherence repair failed; deterministic problem-space fallback",
-                  });
-                  view.synthesisCoherence = {
-                    ...evaluateSynthesisCoherence({
-                      synthesisText: finalSynthesis,
-                      claimPool: synthClaimPool,
-                      blackboard: activeForCoherence,
-                      blueprint,
-                    }),
-                    repaired: true,
-                  };
-                } else {
-                  view.synthesisCoherence = { ...initialCoherence, repaired: false };
-                }
+                deps.log?.(`orchestrator: the answer could not be revised (${repairErr instanceof Error ? repairErr.message : String(repairErr)}); it stays as it was written.`);
               }
             }
           }

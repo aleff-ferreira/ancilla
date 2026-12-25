@@ -892,7 +892,7 @@ describe("M2 Collective-Intelligence Orchestration Engine & Coherent Synthesis",
     assert.ok(fragmentedReport.fragmentationRiskScore >= 0.55);
     assert.ok(fragmentedReport.unsharedEvidenceRecall < 0.7);
 
-    // Bounded 1-call repair + deterministic fallback when Lead emits fragmented synthesis twice
+    // Bounded 1-call repair. What the Lead wrote stays the answer, also when neither draft passes.
     let synthCalls = 0;
     let planCount = 0;
     const repairFallbackRun = await runOrchestratorEngine(
@@ -915,10 +915,7 @@ describe("M2 Collective-Intelligence Orchestration Engine & Coherent Synthesis",
         callOrchestrator: async (req) => {
           if (req.kind === "synthesize") {
             synthCalls += 1;
-            return {
-              text: "### A1 (MEDGEMMA)\n- Summary 1.\n### A2 (QWEN4)\n- Summary 2.",
-              usage: null,
-            };
+            return { text: `### A1 (MEDGEMMA)\n- Summary 1.\n### A2 (QWEN4)\n- Summary 2, draft ${synthCalls}.`, usage: null };
           }
           planCount += 1;
           if (planCount === 1) {
@@ -962,10 +959,8 @@ describe("M2 Collective-Intelligence Orchestration Engine & Coherent Synthesis",
     );
     assert.equal(synthCalls, 2, "must execute at most 1 bounded repair synthesize call (1 initial + 1 repair)");
     assert.equal(repairFallbackRun.view.synthesisCoherence?.repaired, true);
-    assert.ok(
-      repairFallbackRun.synthesis?.includes("analysis/atac.bed:44"),
-      "failed repair must fall back deterministically to extractive problem-space synthesis retaining grounded unshared evidence",
-    );
+    assert.equal(repairFallbackRun.view.synthesisCoherence?.passed, false, "and the run says what the check misses in it");
+    assert.equal(repairFallbackRun.synthesis, "### A1 (MEDGEMMA)\n- Summary 1.\n### A2 (QWEN4)\n- Summary 2, draft 1.");
 
     // peer-handoff bypass guard: open fault line blocks Lead bypass even under peer-handoff
     const { cfg: phCfg, blueprint: phBp } = buildTestBlueprint(["medgemma", "qwen4"], {

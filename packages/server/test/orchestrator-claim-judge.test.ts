@@ -60,7 +60,8 @@ function team() {
 }
 
 describe("Lead turns on the server", () => {
-  it("sends a judgment as a schema-bound turn without long reasoning and records its usage", async () => {
+  for (const [kind, reply] of [["judge-claims", '{"same":[],"conflicts":[]}'], ["read-verdict", '{"objection":"","verdict":"verified"}']] as const)
+  it(`sends a short question (${kind}) as a schema-bound turn without long reasoning and records its usage`, async () => {
     const bodies: Array<Record<string, unknown>> = [];
     const recorded: string[] = [];
     const runner = new MultiProviderOrchestratorRunner({
@@ -74,18 +75,18 @@ describe("Lead turns on the server", () => {
         bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
         return new Response(
           JSON.stringify({
-            choices: [{ index: 0, message: { role: "assistant", content: '{"same":[],"conflicts":[]}' }, finish_reason: "stop" }],
+            choices: [{ index: 0, message: { role: "assistant", content: reply }, finish_reason: "stop" }],
             usage: { prompt_tokens: 40, completion_tokens: 8, total_tokens: 48 },
           }),
           { status: 200 },
         );
       }) as typeof fetch,
     });
-    const schema = { type: "object", required: ["same", "conflicts"] };
+    const schema = { type: "object", required: Object.keys(JSON.parse(reply) as object) };
 
     const res = await runner.callOrchestrator({
-      kind: "judge-claims",
-      prompt: "Compare the findings",
+      kind,
+      prompt: "A short question",
       orchestrator: team().blueprint.orchestrator,
       jsonSchema: schema,
       expectJsonSchema: true,
@@ -93,13 +94,13 @@ describe("Lead turns on the server", () => {
       signal: new AbortController().signal,
     });
 
-    assert.equal(res.text, '{"same":[],"conflicts":[]}');
+    assert.equal(res.text, reply);
     assert.deepEqual((bodies[0]?.["response_format"] as { json_schema: { schema: unknown } }).json_schema.schema, schema);
     assert.deepEqual(bodies[0]?.["chat_template_kwargs"], { enable_thinking: false });
-    assert.deepEqual(recorded, ["judge-claims"]);
+    assert.deepEqual(recorded, [kind]);
   });
 
-  it("gives the engine a claim judge when it runs a job", async () => {
+  it("gives the engine a Lead that judges claims and reads verdicts when it runs a job", async () => {
     const dir = await mkdtemp(join(tmpdir(), "ancilla-claim-judge-"));
     const store = new AncillaStore(join(dir, "db.sqlite"));
     try {
@@ -148,6 +149,7 @@ describe("Lead turns on the server", () => {
             callOrchestrator: async (req: { kind: string }) => {
               kinds.push(req.kind);
               if (req.kind === "judge-claims") return { text: '{"same":[],"conflicts":[]}', usage: null };
+              if (req.kind === "read-verdict") return { text: '{"verdict":"verified"}', usage: null };
               if (req.kind === "synthesize") return { text: "Answer.", usage: null };
               const first = kinds.filter((k) => k === "plan").length === 1;
               return {
@@ -179,6 +181,7 @@ describe("Lead turns on the server", () => {
       await finished;
       await manager.close();
       assert.ok(kinds.includes("judge-claims"), `Lead calls: ${kinds.join(", ")}`);
+      assert.ok(kinds.includes("read-verdict"), `no check here states its verdict; Lead calls: ${kinds.join(", ")}`);
     } finally {
       store.close();
       await rm(dir, { recursive: true, force: true });

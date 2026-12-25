@@ -403,6 +403,7 @@ export class OrchestratorJobManager {
           {
             callOrchestrator: (req) => runner.callOrchestrator(req),
             judgeClaims: (req) => runner.callOrchestrator(req),
+            readVerdict: (req) => runner.callOrchestrator(req),
             runExecutor: (req) => runner.runExecutor(req),
             onUpdate: (view) => {
               // Defer broadcasting terminal snapshots until synthesisPath (if any) and learned
