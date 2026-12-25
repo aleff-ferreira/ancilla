@@ -1,0 +1,16 @@
+# The page's commands for the companion HUD and voice calls (see close-to-tray.toml for why each needs a permission).
+
+[[permission]]
+identifier = "allow-toggle-companion-hud"
+description = "Show or hide the companion HUD."
+commands.allow = ["toggle_companion_hud"]
+
+[[permission]]
+identifier = "allow-open-main-workspace"
+description = "Bring the main window to the front, opening it again if it was unloaded."
+commands.allow = ["open_main_workspace"]
+
+[[permission]]
+identifier = "allow-set-voice-call-active"
+description = "Say whether a voice call is on, so that a hidden window is not unloaded during it."
+commands.allow = ["set_voice_call_active"]

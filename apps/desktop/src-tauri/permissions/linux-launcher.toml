@@ -1,0 +1,17 @@
+# The page's commands that put Ancilla in the Linux application menu (see close-to-tray.toml for why each needs a
+# permission). Only the Linux shell registers them.
+
+[[permission]]
+identifier = "allow-linux-installation-status"
+description = "Read whether this copy of Ancilla is in the application menu."
+commands.allow = ["linux_installation_status"]
+
+[[permission]]
+identifier = "allow-install-linux-launcher"
+description = "Add Ancilla to this user's application menu, with a desktop shortcut if asked."
+commands.allow = ["install_linux_launcher"]
+
+[[permission]]
+identifier = "allow-relaunch-installed-linux"
+description = "Reopen Ancilla from the installed copy."
+commands.allow = ["relaunch_installed_linux"]
