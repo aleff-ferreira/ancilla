@@ -1,6 +1,7 @@
 import { Dialog as RDialog, DropdownMenu, Tooltip as RTooltip } from "radix-ui";
 import { CaretRightIcon, CheckIcon, XIcon } from "./icons.js";
-import { forwardRef, type ReactElement, type ReactNode } from "react";
+import { forwardRef, useRef, type PointerEvent, type ReactElement, type ReactNode } from "react";
+import { focusIsOutside, useFocusReturn } from "./focusReturn.js";
 import { useGlide } from "./glide.js";
 import { Shortcut, cn } from "./primitives.js";
 
@@ -35,14 +36,15 @@ const MENU_ROW_ON = '[data-highlighted],[aria-haspopup="menu"][data-state="open"
 const MENU_BOX_STYLE = "pop ancilla-surface-glass glide-rows quick menu z-[var(--z-dropdown)] max-h-[var(--radix-dropdown-menu-content-available-height)] max-w-[min(420px,calc(100dvw-24px))] min-w-[208px] overflow-y-auto rounded-2xl p-1.5 text-sm text-fg shadow-pop outline-none";
 const MENU_ROW_STYLE = "relative flex min-h-8 cursor-default items-center gap-2.5 rounded-lg px-2.5 py-1.5 outline-none select-none transition-[background-color,color] duration-120 ease-[var(--ease-out)] data-[highlighted]:bg-hover data-[disabled]:pointer-events-none data-[disabled]:opacity-40";
 
+/** A menu that fades still answers the mouse, and would take the focus from the thread, the dialog or the field it opened. */
+function ignoreWhileFading(evt: PointerEvent<HTMLElement>) {
+  if (evt.currentTarget.closest('[role="menu"][data-state="closed"]')) evt.preventDefault();
+}
+const MENU_ROW_POINTER = { onPointerMove: ignoreWhileFading, onPointerLeave: ignoreWhileFading };
+
+/** A menu that has gone gives the focus back to its button, unless what it opened has it. */
 function guardCloseAutoFocus(evt: Event) {
-  if (typeof document === "undefined") return;
-  const active = document.activeElement;
-  if (!(active instanceof HTMLInputElement) && !(active instanceof HTMLTextAreaElement)) return;
-  const currentContent = evt.currentTarget instanceof Node ? evt.currentTarget : null;
-  if (!currentContent || !currentContent.contains(active)) {
-    evt.preventDefault();
-  }
+  if (focusIsOutside(evt.currentTarget as Element)) evt.preventDefault();
 }
 
 export type MenuContentProps = { children: ReactNode; align?: "start" | "center" | "end"; side?: "top" | "right" | "bottom" | "left"; className?: string; sideOffset?: number };
@@ -60,10 +62,16 @@ export function MenuItem({ icon, children, hint, tone, disabled, keepOpen, onSel
   const hintSpan = hint ? <span className="shrink-0 text-xs text-subtle">{hint}</span> : null;
 
   return <DropdownMenu.Item
+      {...MENU_ROW_POINTER}
       disabled={disabled}
       onSelect={(evt) => {
-        if (keepOpen) evt.preventDefault();
-        onSelect?.();
+        if (keepOpen) {
+          evt.preventDefault();
+          onSelect?.();
+          return;
+        }
+        // The menu closes first: while it is open, it takes the focus back from a thread or a dialog that this opens.
+        queueMicrotask(() => onSelect?.());
       }}
       className={cn(MENU_ROW_STYLE, isDestructive && "text-danger-text")}
     >
@@ -79,7 +87,7 @@ export function MenuOption({ value, icon, label, description, badge, disabled }:
   const iconNode = icon ? <span className="mt-px flex size-4 shrink-0 items-center justify-center text-muted">{icon}</span> : null;
   const descNode = description ? <span className="mt-0.5 block text-xs leading-snug text-pretty text-muted [overflow-wrap:anywhere]">{description}</span> : null;
 
-  return <DropdownMenu.RadioItem value={value} disabled={disabled} className={cn(MENU_ROW_STYLE, "items-start py-2")}>
+  return <DropdownMenu.RadioItem {...MENU_ROW_POINTER} value={value} disabled={disabled} className={cn(MENU_ROW_STYLE, "items-start py-2")}>
       {iconNode}
       <div className="min-w-0 flex-1">
         <span className="flex items-center gap-2"><span className="truncate font-medium">{label}</span>{badge}</span>
@@ -95,6 +103,7 @@ export function MenuCheck({ checked, onChange, children, description }: MenuChec
   const descElement = description ? <span className="mt-0.5 block text-xs leading-snug text-muted">{description}</span> : null;
 
   return <DropdownMenu.CheckboxItem
+      {...MENU_ROW_POINTER}
       checked={checked}
       onCheckedChange={(val) => onChange(val === true)}
       onSelect={(evt) => evt.preventDefault()}
@@ -118,7 +127,7 @@ export function MenuSubTrigger({ icon, children, hint, disabled }: MenuSubTrigge
   const iconBox = icon ? <span className="flex size-4 shrink-0 items-center justify-center text-muted">{icon}</span> : null;
   const hintBox = hint ? <span className="shrink-0 text-xs text-subtle">{hint}</span> : null;
 
-  return <DropdownMenu.SubTrigger disabled={disabled} className={cn(MENU_ROW_STYLE, "data-[state=open]:bg-hover")}>
+  return <DropdownMenu.SubTrigger {...MENU_ROW_POINTER} disabled={disabled} className={cn(MENU_ROW_STYLE, "data-[state=open]:bg-hover")}>
       {iconBox}
       <span className="min-w-0 flex-1 truncate">{children}</span>
       {hintBox}
@@ -144,6 +153,8 @@ const ScrimOverlay = forwardRef<HTMLDivElement>(function ScrimOverlay(props, ref
 export type SheetProps = { open: boolean; onOpenChange: (open: boolean) => void; title: string; description?: ReactNode; children: ReactNode; className?: string };
 
 export function Sheet({ open, onOpenChange, title, description, children, className }: SheetProps) {
+  const content = useRef<HTMLDivElement>(null);
+  const focusReturn = useFocusReturn(open, content);
   const sheetContainerClass = cn("sheet-in ancilla-surface-elevated fixed inset-y-0 right-0 z-[var(--z-modal)] flex w-[min(560px,100vw)] flex-col border-0 border-l border-[var(--rim-border)] text-fg shadow-pop outline-none", className);
   const descMarkup = description ? (
     <RDialog.Description className="mt-0.5 text-xs text-pretty text-muted">{description}</RDialog.Description>
@@ -154,7 +165,7 @@ export function Sheet({ open, onOpenChange, title, description, children, classN
   return <RDialog.Root open={open} onOpenChange={onOpenChange}>
       <RDialog.Portal>
         <ScrimOverlay />
-        <RDialog.Content className={sheetContainerClass}>
+        <RDialog.Content ref={content} {...focusReturn} className={sheetContainerClass}>
           <header className={cn("flex shrink-0 items-start gap-3 groove-b px-5 py-4")}>
             <div className="min-w-0 flex-1">
               <RDialog.Title className="text-base font-semibold tracking-[-0.01em]">{title}</RDialog.Title>
@@ -173,6 +184,9 @@ export type ModalProps = { open: boolean; onOpenChange: (open: boolean) => void;
 const MODAL_BASE_CLASS = "modal-pop ancilla-surface-glass fixed left-1/2 z-[var(--z-modal)] -translate-x-1/2 rounded-2xl text-fg shadow-pop outline-none";
 
 export function Modal({ open, onOpenChange, title, description, children, className, hideTitle, bare }: ModalProps) {
+  const content = useRef<HTMLDivElement>(null);
+  const focusReturn = useFocusReturn(open, content);
+
   function guardAutoFocus(evt: Event) {
     const targetEl = evt.target instanceof HTMLElement ? evt.target : null;
     const ancillaRoot = targetEl?.closest(".ancilla-app");
@@ -202,7 +216,7 @@ export function Modal({ open, onOpenChange, title, description, children, classN
   return <RDialog.Root open={open} onOpenChange={onOpenChange}>
       <RDialog.Portal>
         <ScrimOverlay />
-        <RDialog.Content onOpenAutoFocus={guardAutoFocus} onCloseAutoFocus={guardCloseAutoFocus} onFocusOutside={guardFocusOutside} className={modalClasses}>
+        <RDialog.Content ref={content} {...focusReturn} onOpenAutoFocus={guardAutoFocus} onFocusOutside={guardFocusOutside} className={modalClasses}>
           <RDialog.Title className={cn("text-lg font-semibold tracking-[-0.01em]", hideTitle && "sr-only")}>{title}</RDialog.Title>
           {descElement}
           {children}

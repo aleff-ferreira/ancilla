@@ -41,13 +41,15 @@ export function isImeComposingKeyEvent(evt: {
   );
 }
 
+/** An Escape that is held down was meant for the dialog it closed, before the composer had the focus back. */
 export function shouldEscapeStopTurn(opts: {
   key: string;
+  repeat?: boolean;
   running: boolean;
   sessionId: string | null;
   menuOpen: boolean;
 }): boolean {
-  return opts.key === "Escape" && !opts.menuOpen && opts.running && Boolean(opts.sessionId);
+  return opts.key === "Escape" && !opts.repeat && !opts.menuOpen && opts.running && Boolean(opts.sessionId);
 }
 
 const useClientLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
@@ -614,7 +616,7 @@ export function Composer(props: ComposerProps) {
       evt.preventDefault();
       if (evt.repeat) return;
       void handleSendDispatch(props.running && (evt.metaKey || evt.ctrlKey));
-    } else if (shouldEscapeStopTurn({ key: evt.key, running: props.running, sessionId: props.sessionId, menuOpen: false })) {
+    } else if (shouldEscapeStopTurn({ key: evt.key, repeat: evt.repeat, running: props.running, sessionId: props.sessionId, menuOpen: false })) {
       evt.preventDefault();
       evt.stopPropagation();
       void controller.stop(props.sessionId as string);

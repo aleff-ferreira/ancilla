@@ -5,6 +5,7 @@ import { useApp, useController, useNow } from "../../app/context.js";
 import type { AncillaController } from "../../model/controller.js";
 import type { AppState } from "../../model/store.js";
 import { activityView, runLive, summaryLine, crewView, type ActivityItemVM, type ActivityVM } from "../../model/crew.js";
+import { useFocusReturn } from "../ui/focusReturn.js";
 import { IconButton, MOD, Shortcut, cn } from "../ui/primitives.js";
 import { CaptionSpacer } from "../../app/frame.js";
 import { ActivityItem, XS_GHOST, XS_SECONDARY, activityKey, stoppable, type ActivityRunExtra } from "./ActivityItem.js";
@@ -271,6 +272,7 @@ export function ActivityDrawer(props: ActivityDrawerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const rowElementsMap = useRef(new Map<string, HTMLDivElement>());
   const focusRequested = useRef(false);
+  const focusReturn = useFocusReturn(open, containerRef);
 
   const resolvedIndex = Math.max(0, keysList.indexOf(activeKey ?? ""));
   const currentItem = flatItems[resolvedIndex] ?? null;
@@ -347,7 +349,9 @@ export function ActivityDrawer(props: ActivityDrawerProps) {
           const targetRow = currentRowKey ? rowElementsMap.current.get(currentRowKey) : undefined;
           (targetRow ?? containerRef.current)?.focus({ preventScroll: true });
         }}
+        onCloseAutoFocus={focusReturn.onCloseAutoFocus}
         onEscapeKeyDown={(e) => {
+          focusReturn.onEscapeKeyDown(e);
           if (haltingKey !== null || confirmingAll) {
             e.preventDefault();
             setHaltingKey(null);
