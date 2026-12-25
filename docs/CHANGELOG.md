@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- **The desktop app's companion controls and Linux application-menu setup work (`apps/desktop/src-tauri/{capabilities,permissions}/`).** The interface comes from the local server, so Tauri refused it each of the app's own commands that had no permission. On Linux, Settings showed `Command linux_installation_status not allowed by ACL`, the AppImage could not add itself to the application menu, and the keyboard shortcut for the companion HUD did nothing. The HUD's Workspace button did nothing either, and a window hidden in the tray was unloaded after a minute even during a voice call. These commands are now allowed. The camera stays off, and so do the two commands that read your idle time and your active window.
 - **Closing the window leaves Ancilla in the tray instead of quitting it (`apps/web/src/{updater.ts,main.tsx}`, `apps/desktop/src-tauri/`).** On the AppImage, with a tray to bring the window back, the close button quit the app and installed a downloaded update on the way: the page closed the window that the app had just hidden. A close that hides the window now does only that. A downloaded update is installed by a close that quits, such as *Quit Ancilla* in the tray, and the hidden window is not unloaded to save memory while one is waiting. Closing the companion HUD also installed the update, while Ancilla kept running; it now only hides the HUD, which no longer downloads updates of its own. macOS shares this code and was not tried.
 
 ## 1.2.0
