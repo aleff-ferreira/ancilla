@@ -10,8 +10,7 @@ import { fileURLToPath } from "node:url";
 /** Commands the page is deliberately not granted, and why. */
 const LEFT_OUT: Record<string, string> = {
   set_linux_camera_consent: "Nothing calls it, and it would let the page turn the camera on.",
-  desktop_activity_snapshot: "Reads how long the user has been idle. Ask the user before granting it.",
-  capture_active_window_context: "Reads what window the user is in. Ask the user before granting it.",
+  capture_active_window_context: "Reads the focused window, which from the HUD is the HUD itself. Ask the user before granting it.",
 };
 
 const path = (relative: string) => fileURLToPath(new URL(`../../${relative}`, import.meta.url));
