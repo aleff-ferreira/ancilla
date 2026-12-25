@@ -184,6 +184,15 @@ describe("While a local model needs the machine", () => {
     const scrim = (quality: string) => style(`:root[data-quality="${quality}"] > .blurred.backdrop-blur-6`, "backdrop-filter", "none", [...THEME, ...utility]);
     assert.deepEqual([scrim("high"), scrim("low")], ["blur(6px)", "none"]);
   });
+
+  it("keeps the marks of what waits for you lit, without a pulse that never ends", () => {
+    for (const mark of [".attention-pulse", '.av[data-mood="attention"] > .av-bang']) {
+      const says = (quality: string, property: string) => style(`:root[data-quality="${quality}"] > ${mark}`, property);
+      assert.match(says("high", "animation")!, /^ancilla-pulse .* infinite$/);
+      assert.equal(says("low", "animation"), "none");
+      assert.equal(says("low", "opacity") ?? "1", "1", mark);
+    }
+  });
 });
 
 // ---------------------------------------------------------------- a contrast theme

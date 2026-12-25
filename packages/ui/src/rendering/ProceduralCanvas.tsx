@@ -29,7 +29,10 @@ export interface ProceduralCanvasFrame {
   readonly reducedMotion: boolean;
   readonly forcedColors: boolean;
   readonly tier: RenderTier;
-  /** The canvas is empty: it is new, has another size, or was given back by the browser. A frame left out now shows as a gap. */
+  /**
+   * This frame must be drawn, whatever the pace: the canvas is empty (it is new, has another size, or was given back by the
+   * browser), or what is drawn now stays, for no other frame is on its way.
+   */
   readonly fresh: boolean;
 }
 
@@ -375,7 +378,7 @@ export function ProceduralCanvas({
     const canvas = canvasRef.current;
     if (!canvas || desiredTier === "static") return undefined;
 
-    const renderFrame = (dt: number, now: number, dprScale: number, quality: QualityTier): void | boolean => {
+    const renderFrame = (dt: number, now: number, dprScale: number, quality: QualityTier, stays = false): void | boolean => {
       const state = gpuRef.current;
       const { cssW, cssH, bw, bh, effectiveDpr, fresh } = syncCanvasBacking(canvas, dprScale);
       const frame: ProceduralCanvasFrame = {
@@ -391,7 +394,7 @@ export function ProceduralCanvas({
         reducedMotion: capabilities.reducedMotion,
         forcedColors: capabilities.forcedColors,
         tier: state.tier,
-        fresh,
+        fresh: fresh || stays,
       };
 
       if (state.tier === "webgpu" && state.webgpu && drawGPURef.current) {
@@ -432,7 +435,7 @@ export function ProceduralCanvas({
     let retry: ReturnType<typeof setTimeout> | null = null;
     const drawStatic = (): void | boolean => {
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-      const going = renderFrame(16.6, now, capabilities.dpr, "high");
+      const going = renderFrame(16.6, now, capabilities.dpr, "high", true);
       // No frame comes after this one for a surface that holds still, so it waits for its shaders by itself.
       if (!runs && going !== false && photonStage.compiling && retry === null) {
         retry = setTimeout(() => {

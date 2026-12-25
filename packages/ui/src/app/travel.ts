@@ -5,9 +5,13 @@ import type { Route } from "../model/store.js";
 
 type Travels = (update: () => void) => { readonly finished: Promise<unknown>; readonly ready: Promise<unknown>; readonly updateCallbackDone: Promise<unknown> };
 
-/** Whether this platform can carry a surface from one view to the next, and the user has not asked for stillness. */
+/**
+ * Whether this platform can carry a surface from one view to the next, and the user has not asked for stillness. A machine that
+ * is behind with its frames would show a pause instead of a journey.
+ */
 function travels(): Travels | null {
   if (typeof document === "undefined" || document.visibilityState !== "visible") return null;
+  if (document.documentElement?.dataset["quality"] === "low") return null;
   const start = (document as Document & { startViewTransition?: Travels }).startViewTransition;
   return typeof start === "function" && !getRenderCapabilities().reducedMotion ? start.bind(document) : null;
 }
@@ -42,8 +46,8 @@ const isSend = (from: Route, to: Route): boolean =>
 /**
  * The route to show. A message sent from Home opens its thread, and the composer it was written in goes there with it:
  * the slab moves from the middle of the page to the dock, because it is the same slab. Every other change of route (a thread
- * picked from the sidebar, a page opened at an address), and every platform without view transitions, shows the new view
- * at once.
+ * picked from the sidebar, a page opened at an address), and every platform without view transitions or without the time for
+ * one, shows the new view at once.
  */
 export function useTravel(route: Route): Route {
   const shown = useRef(route);

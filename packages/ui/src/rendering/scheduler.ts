@@ -75,7 +75,7 @@ const LONGEST_RECOVERY = 60 * 60;
 /** A display's own pace is read from this many frames. Below 45 a second it looks no different from a machine that is slow. */
 const PACE_FRAMES = 120;
 const SLOWEST_DISPLAY_MS = 1000 / 45;
-/** How long nothing must be drawn before a level of quality is given back untested. */
+/** How long nothing must be drawn before a level of quality is given back untested. Each time that proves too much, it is longer. */
 const REST_RECOVERY_MS = 30_000;
 /** Longer than this is no frame but a pause: the machine slept, or the window was out of sight. */
 const PAUSE_MS = 2_000;
@@ -412,7 +412,10 @@ class RenderScheduler {
     }
   }
 
-  /** Nothing is drawn now, so no frame can show that the machine keeps up again: it is taken on trust, a level at a time. */
+  /**
+   * Nothing is drawn now, so no frame can show that the machine keeps up again: it is taken on trust, a level at a time. The
+   * stylesheet may move more with it, so a look follows soon.
+   */
   private rest(): void {
     this.lookLater();
     if (this.still || this.qualityLevel === 0 || this.restTimer !== null) return;
@@ -421,8 +424,11 @@ class RenderScheduler {
       this.qualityLevel -= 1;
       this.onTrial = 0;
       this.tellQuality();
+      if (this.lookTimer !== null) clearTimeout(this.lookTimer);
+      this.lookTimer = null;
+      this.lookMs = FIRST_LOOK_MS;
       this.rest();
-    }, REST_RECOVERY_MS);
+    }, REST_RECOVERY_MS * (this.recovery / FAST_STREAK_RECOVERY));
     (this.restTimer as unknown as { unref?: () => void }).unref?.();
   }
 
@@ -472,19 +478,24 @@ class RenderScheduler {
         this.stillMs = STILL_MS;
       }
       // A very long frame counts for several, or the slowest machines would be the last to be helped.
-      const late = Math.max(1, Math.min(4, Math.floor(rawDt / 40)));
+      const weight = Math.max(1, Math.min(4, Math.floor(rawDt / 40)));
+      const late = rawDt > SLOW_FRAME_THRESHOLD_MS * stretch;
       const crawls = rawDt > STANDSTILL_FRAME_MS;
-      this.crawlStreak = crawls && this.qualityLevel === DPR_SCALES.length - 1 ? this.crawlStreak + late : 0;
-      if (this.looking > 0) this.looking = crawls ? LOOK_FRAMES : this.looking - 1;
-      if (rawDt > SLOW_FRAME_THRESHOLD_MS * stretch) {
+      const lowest = this.qualityLevel === DPR_SCALES.length - 1;
+      this.crawlStreak = crawls && lowest ? this.crawlStreak + weight : 0;
+      // A look goes on for as long as what it sees may still lead to something.
+      if (this.looking > 0) this.looking = crawls || (late && !lowest) ? LOOK_FRAMES : this.looking - 1;
+      if (late) {
         this.droppedFrames += 1;
-        this.slowStreak += late;
+        this.slowStreak += weight;
         this.fastStreak = 0;
-        if (this.slowStreak >= SLOW_STREAK_LIMIT && this.qualityLevel < DPR_SCALES.length - 1) {
+        if (this.slowStreak >= SLOW_STREAK_LIMIT && !lowest) {
           this.qualityLevel += 1;
           this.slowStreak = 0;
           if (this.onTrial !== null) this.recovery = Math.min(this.recovery * 2, LONGEST_RECOVERY);
           this.onTrial = null;
+          // A wait that has begun before knows nothing of this.
+          this.stopResting();
         }
       } else {
         this.slowStreak = 0;

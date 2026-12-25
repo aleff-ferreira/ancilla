@@ -6661,6 +6661,10 @@
   animation: none;
   opacity: 0;
 }
+/* What waits for the user stays lit, and holds still: one small pulse without end has the whole window put together for every frame. */
+:root[data-quality="low"] :is(.attention-pulse, .av-bang) {
+  animation: none;
+}
 /* A blur that the markup asks for is a utility, which a rule in the layers above could not undo. */
 :root[data-quality="low"] [class*="backdrop-blur"] {
   backdrop-filter: none;
