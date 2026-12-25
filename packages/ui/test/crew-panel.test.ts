@@ -52,12 +52,12 @@ const SAMPLE_BACKGROUND_TASK: ViewEvent = {
 describe("CrewPanel layout, docking geometry, and overlay presentation", () => {
   it("mounts docked aside at designated 520px narrow default width", () => {
     const markup = renderPanel();
-    assert.match(markup, /^<aside id="crew-panel" aria-label="Run Monitor" aria-modal="false" tabindex="-1" data-mode="roster" data-layout="narrow" style="--pane-bg:var\(--bg\);width:520px" class="[^"]*relative border-l border-line bg-bg narrow"/);
+    assert.match(markup, /^<aside id="crew-panel" aria-label="Run Monitor" aria-modal="false" tabindex="-1" data-mode="roster" data-layout="narrow" style="--pane-bg:var\(--pane\);width:520px" class="[^"]*relative border-l border-line bg-bg narrow"/);
     assert.match(markup, /aria-label="Resize Run Monitor"/);
     assert.doesNotMatch(markup, /data-overlay/);
 
     const widePane = renderPanel({ prefs: { crewWidth: 800, sidebarCollapsed: true } });
-    assert.match(widePane, /data-layout="split"[^>]*style="--pane-bg:var\(--bg\);width:800px" class="[^"]*split"/);
+    assert.match(widePane, /data-layout="split"[^>]*style="--pane-bg:var\(--pane\);width:800px" class="[^"]*split"/);
     assert.doesNotMatch(widePane, /narrow/);
   });
 

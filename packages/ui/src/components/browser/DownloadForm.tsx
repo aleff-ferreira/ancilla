@@ -93,7 +93,7 @@ export function DownloadForm(props: DownloadFormProps) {
       ) : null}
       <p className="text-muted">Save in a folder on the computer that runs Ancilla:</p>
       <div className="flex items-center gap-1.5">
-        <span title={folder} className="min-w-0 flex-1 truncate rounded-lg border border-line bg-sunken px-2.5 py-1.5 font-mono text-[11px] text-fg shadow-well">
+        <span title={folder} className="min-w-0 flex-1 truncate rounded-lg border border-transparent bg-sunken px-2.5 py-1.5 font-mono text-[11px] text-fg shadow-well">
           {folder}
         </span>
         {props.onPickNative && !nativeUnsupported ? (
@@ -295,7 +295,7 @@ export function UploadForm(props: UploadFormProps) {
       <div className="flex items-center gap-1.5">
         <span
           title={files.length > 0 ? files.join(", ") : "No file chosen"}
-          className="min-w-0 flex-1 truncate rounded-lg border border-line bg-sunken px-2.5 py-1.5 font-mono text-[11px] text-fg shadow-well"
+          className="min-w-0 flex-1 truncate rounded-lg border border-transparent bg-sunken px-2.5 py-1.5 font-mono text-[11px] text-fg shadow-well"
         >
           {files.length === 0 ? "No file chosen" : files.map((f) => f.split(/[\\/]/).pop() ?? f).join(", ")}
         </span>
@@ -431,7 +431,7 @@ export function FilePicker(props: {
               setManual("");
             }
           }}
-          className="h-7 min-w-0 flex-1 rounded border border-line bg-sunken px-2 text-xs text-fg outline-none focus:border-focus shadow-well"
+          className="h-7 min-w-0 flex-1 rounded border border-transparent bg-sunken px-2 text-xs text-fg outline-none focus:border-focus shadow-well"
         />
         <Button
           size="xs"

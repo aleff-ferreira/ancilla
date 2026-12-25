@@ -1,0 +1,7 @@
+# How long the user has been idle, which the companion HUD reports so that the assistant knows when an alert may
+# interrupt (see close-to-tray.toml for why it needs a permission). It reads no window titles.
+
+[[permission]]
+identifier = "allow-desktop-activity-snapshot"
+description = "Read how long the user has been idle."
+commands.allow = ["desktop_activity_snapshot"]

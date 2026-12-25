@@ -77,6 +77,8 @@ interface ProgramEntry {
   readonly fs: WebGLShader;
   program: PhotonProgram | null;
   failed: boolean;
+  /** When a surface last asked for it in vain. */
+  asked: number;
 }
 
 interface ParallelCompile {
@@ -90,6 +92,8 @@ export const PHOTON_MAX_PIXELS = 3_600_000;
 const GRID = 64;
 const RELEASE_TARGETS_MS = 4_000;
 const RELEASE_CANVAS_MS = 30_000;
+/** Whoever waits for a program asks for it many times a second: after this long its surface is gone, or draws in 2D by now. */
+const WAITED_FOR_MS = 1_000;
 
 const DOWN_FS = `${GLSL_HEAD}
 in vec2 vUv;
@@ -304,13 +308,16 @@ export class PhotonStage {
       gl.attachShader(handle, vs);
       gl.attachShader(handle, fs);
       gl.linkProgram(handle);
-      entry = { handle, vs, fs, program: null, failed: false };
+      entry = { handle, vs, fs, program: null, failed: false, asked: performance.now() };
       this.programs.set(source.key, entry);
       if (this.parallel) return null;
     }
     if (entry.failed) return null;
     if (entry.program) return entry.program;
-    if (this.parallel && !gl.getProgramParameter(entry.handle, this.parallel.COMPLETION_STATUS_KHR)) return null;
+    if (this.parallel && !gl.getProgramParameter(entry.handle, this.parallel.COMPLETION_STATUS_KHR)) {
+      entry.asked = performance.now();
+      return null;
+    }
     if (!gl.getProgramParameter(entry.handle, gl.LINK_STATUS)) {
       if (!gl.isContextLost()) {
         entry.failed = true;
@@ -325,10 +332,10 @@ export class PhotonStage {
     return entry.program;
   }
 
-  /** True while a program asked for is still being compiled, so asking again soon is worth it. */
+  /** True while a program that is waited for is still being compiled, so asking again soon is worth it. */
   get compiling(): boolean {
-    if (!this.context) return false;
-    for (const entry of this.programs.values()) if (!entry.program && !entry.failed) return true;
+    const now = performance.now();
+    for (const entry of this.programs.values()) if (!entry.program && !entry.failed && now - entry.asked < WAITED_FOR_MS) return true;
     return false;
   }
 
@@ -350,7 +357,8 @@ export class PhotonStage {
    */
   paint(target: CanvasRenderingContext2D, bw: number, bh: number, draw: (stage: PhotonStage) => boolean): boolean {
     if (bw < 1 || bh < 1 || bw > PHOTON_MAX_DIM || bh > PHOTON_MAX_DIM || bw * bh > PHOTON_MAX_PIXELS) return false;
-    if (!this.available()) return false;
+    // A canvas that the browser has taken away keeps nothing of what is copied to it.
+    if (target.isContextLost?.() || !this.available()) return false;
     const gl = this.gl;
     const canvas = this.canvas as HTMLCanvasElement;
     const needW = Math.ceil(bw / GRID) * GRID;

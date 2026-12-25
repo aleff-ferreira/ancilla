@@ -1,5 +1,5 @@
 import type { SynapticConvergenceSpec, SynapticFaultLineItem, SynapticEdgeKind } from "../opticalField.js";
-import { SPIKE_SLOTS, hashSeed, sampleConduit, type SynapticDynamics } from "./dynamics.js";
+import { SPIKE_SLOTS, hashSeed, recombined, sampleConduit, type SynapticDynamics } from "./dynamics.js";
 import { GLSL_COMMON, GLSL_HEAD, GLSL_SDF2 } from "./glsl.js";
 import type { LinearRgb, PhotonPalette } from "./palette.js";
 import { photonStage, type PhotonStage } from "./stage.js";
@@ -59,7 +59,8 @@ export interface SynapticFieldFrame {
   readonly origin?: { readonly x: number; readonly y: number };
 }
 
-const MAX_ROWS = 64;
+/** Eight agents over three waves, each given all of the wave before, make some 160 conduits. */
+export const MAX_ROWS = 256;
 const ROW_TEXELS = 12;
 const HALF = 17;
 const VERTEX_FLOATS = 7;
@@ -685,8 +686,10 @@ export function paintSynapticField(target: CanvasRenderingContext2D, frame: Syna
       for (const c of dynamics.conduits.values()) {
         for (const spike of c.spikes) {
           if (spike.at < 0 || spike.at > c.length || spike.energy <= 0.02) continue;
-          const at = alongPolyline(c.points, (spike.reverse ? c.length - spike.at : spike.at) / c.length);
-          pushQuad(at.x, at.y, 13, 13, at.angle, HEAD, Math.min(1.3, spike.energy) * c.fade, 0, tones.crest, 1);
+          const x = (spike.reverse ? c.length - spike.at : spike.at) / c.length;
+          const at = alongPolyline(c.points, x);
+          const kept = x > 0.74 ? recombined(c.item.kind, c.phase) : 1;
+          pushQuad(at.x, at.y, 13, 13, at.angle, HEAD, Math.min(1.3, spike.energy * kept) * c.fade, 0, tones.crest, 1);
         }
       }
       const heads = flushQuads(stage, b);

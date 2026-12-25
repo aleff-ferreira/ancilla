@@ -5,9 +5,11 @@ import {
   buildClaimJudgePrompt,
   buildConvergencePrompt,
   buildExecutorTaskPrompt,
+  buildVerdictReadingPrompt,
   compileTeamBlueprint,
   evaluateSynthesisCoherence,
   inferAgentCapabilityProfile,
+  isActionableVerificationIssue,
   makeModelRefKey,
   normalizeOrchestratorConfig,
   parseClaimJudgment,
@@ -125,6 +127,7 @@ async function run(params: {
   threadContext?: string | null;
   reply: (agentKey: string, isVerify: boolean, prompt: string) => string;
   judgeClaims?: OrchestratorEngineDeps["judgeClaims"];
+  readVerdict?: OrchestratorEngineDeps["readVerdict"];
   config?: Partial<OrchestratorConfig>;
   certainty?: (agentKey: string) => ExecutorRunResult["certainty"];
   lead?: (prompt: string, call: number) => string;
@@ -155,6 +158,7 @@ async function run(params: {
       onUpdate: () => {},
       onCheckpoint: async () => {},
       ...(params.judgeClaims ? { judgeClaims: params.judgeClaims } : {}),
+      ...(params.readVerdict ? { readVerdict: params.readVerdict } : {}),
       ...(params.runProgram ? { runProgram: params.runProgram } : {}),
       callOrchestrator: async (req) => {
         if (req.kind === "synthesize") {
@@ -740,6 +744,77 @@ describe("Orchestrator collective reasoning", () => {
     assert.equal(failed.outcome.view.claimPool?.clusters.length, 3);
   });
 
+  // The words of a check say nothing: whoever confirms a repair writes about the fault that it removed.
+  const CONFIRMS_A_REPAIR = [
+    "**Before (incorrect):** the chain began with the second stone, which was used twice.",
+    "**After:** every stone is used once, and all seven cases pass.",
+    "**Verdict:** The repair is verified. It removes the original bug.",
+  ].join("\n\n");
+  const repairAndCheck = {
+    prompt: "Repair the chain builder.",
+    config: TEAM_DAG,
+    reply: (agent: string, isVerify: boolean) => (isVerify ? CONFIRMS_A_REPAIR : finding(`The chain now begins with the first stone (${agent}).`)),
+  };
+  const checksOf = (outcome: { view: { blackboard: OrchestratorArtifact[] } }) => outcome.view.blackboard.filter((a) => a.verifiedArtifactId !== null);
+
+  it("has the Lead read a check that does not state its verdict", async () => {
+    const asked: OrchestratorControlRequest[] = [];
+    const { outcome } = await run({
+      ...repairAndCheck,
+      readVerdict: async (req) => {
+        asked.push(req);
+        return { text: '{"objection":"","verdict":"verified"}', usage };
+      },
+    });
+    const checks = checksOf(outcome);
+    assert.ok(checks.length > 0);
+    assert.ok(checks.every((a) => a.verdict === "verified" && !a.verdictParseFallback), checks.map((a) => a.verdict).join(", "));
+    assert.equal(asked.length, checks.length, "once for each check");
+    assert.equal(asked[0]!.kind, "read-verdict");
+    assert.match(asked[0]!.prompt, /The repair is verified\. It removes the original bug\./);
+    assert.ok(outcome.view.waves.every((w) => w.kind !== "debate" && w.kind !== "refine"), "and no round goes to an objection that nobody raised");
+    assert.equal(outcome.status, "completed");
+  });
+
+  it("goes by the words of a check only if the Lead cannot say what it concludes", async () => {
+    const unusable: Array<OrchestratorEngineDeps["readVerdict"]> = [
+      undefined,
+      async () => ({ text: "Hard to say.", usage: null }),
+      async () => {
+        throw new Error("provider down");
+      },
+    ];
+    for (const readVerdict of unusable) {
+      const { outcome } = await run({ ...repairAndCheck, ...(readVerdict ? { readVerdict } : {}) });
+      assert.equal(checksOf(outcome)[0]!.verdict, "contradicted");
+      assert.ok(outcome.synthesis);
+    }
+    const broken = await run({ ...repairAndCheck, readVerdict: async () => ({ text: '{"verdict":"none"}', usage }) });
+    const check = checksOf(broken.outcome)[0]!;
+    assert.deepEqual([check.verdict, check.verdictParseAmbiguous], ["issues-found", true], "a check without a conclusion confirms nothing");
+    assert.equal(isActionableVerificationIssue(check), false, "and objects to nothing");
+  });
+
+  it("does not ask the Lead about a check that states its verdict", async () => {
+    let asked = 0;
+    const { outcome } = await run({
+      ...repairAndCheck,
+      reply: (agent, isVerify) => (isVerify ? "Verdict: verified" : finding(`The chain now begins with the first stone (${agent}).`)),
+      readVerdict: async () => {
+        asked += 1;
+        return { text: '{"verdict":"contradicted"}', usage };
+      },
+    });
+    assert.ok(checksOf(outcome).every((a) => a.verdict === "verified"));
+    assert.equal(asked, 0);
+  });
+
+  it("shows the Lead how a long check begins and ends", () => {
+    const prompt = buildVerdictReadingPrompt(`FIRST LINE\n${"x".repeat(40_000)}\nLAST LINE`, { taskTitle: "Check the repair" });
+    assert.ok(prompt.length < 15_000);
+    assert.match(prompt, /Check the repair[\s\S]*FIRST LINE[\s\S]*\[\.\.\.\][\s\S]*LAST LINE/);
+  });
+
   it("debates an unsettled contradiction once and reports it as open", async () => {
     const { outcome, synthesisPrompt } = await run({
       prompt: "Is the session store safe to share between threads?",
@@ -758,6 +833,8 @@ describe("Orchestrator collective reasoning", () => {
     assert.equal(outcome.view.waves.filter((w) => w.kind === "debate").length, 1);
     assert.match(synthesisPrompt, /\[HIGH · open\]/);
     assert.equal(outcome.status, "partial");
+    assert.equal(outcome.view.synthesisCoherence?.passed, false, "the answer says nothing of it");
+    assert.equal(outcome.synthesis, "## Answer\nSee the findings.", "but the user gets what the Lead wrote, not a list of claims");
     assert.match(outcome.failure ?? "", /open high-severity fault line/);
   });
 
@@ -867,6 +944,8 @@ describe("Orchestrator collective reasoning", () => {
     assert.deepEqual(outcome.view.waves.map((w) => w.kind), ["dispatch", "verify"]);
     assert.match(synthesisPrompt, /## Independent audit of Analyst 2: issues-found[\s\S]*AUDIT-NOTE/);
     assert.equal(outcome.status, "completed", "the audit was settled in the final answer");
+    const { convergence } = outcome.view;
+    assert.deepEqual([convergence?.status, convergence?.unresolvedContradictions], ["converged", 0], "so nothing of it is left open");
   });
 
   it("repairs a fragmented report from the whole draft and never loses its answer", async () => {

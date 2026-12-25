@@ -627,6 +627,8 @@ export type OrchestratorDispatchStatus =
   | "cancelled";
 
 export type VerificationVerdict = "verified" | "issues-found" | "contradicted";
+/** What the Lead reads in a check that did not state its verdict. */
+export type VerdictReading = VerificationVerdict | "none";
 
 export interface OrchestratorCertaintyMetrics {
   tokenCount: number;
@@ -941,7 +943,7 @@ export interface OrchestratorWaveDecision {
 }
 
 export interface OrchestratorControlRequest {
-  kind: "plan" | "synthesize" | "judge-claims";
+  kind: "plan" | "synthesize" | "judge-claims" | "read-verdict";
   prompt: string;
   orchestrator: CompiledOrchestratorSpec;
   timeoutMs: number;
@@ -1098,6 +1100,8 @@ export interface OrchestratorEngineDeps {
   callOrchestrator(req: OrchestratorControlRequest): Promise<OrchestratorControlResponse>;
   /** Lead call that matches findings by meaning; without it, or when it fails, they are matched by wording. */
   judgeClaims?(req: OrchestratorControlRequest): Promise<OrchestratorControlResponse>;
+  /** Lead call that reads what a check concludes which did not state its verdict; without it, the words in it decide. */
+  readVerdict?(req: OrchestratorControlRequest): Promise<OrchestratorControlResponse>;
   runExecutor(req: ExecutorRunRequest): Promise<ExecutorRunResult>;
   /**
    * Runs a program an agent wrote as its answer, cut off from files, network and processes. Without it, agents are

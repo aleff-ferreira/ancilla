@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef } from "react";
+import { forwardRef, useCallback, useImperativeHandle, useRef } from "react";
 import { getRenderCapabilities } from "./capabilities.js";
 import { drawSynapticField2D, type SynapticConduitItem, type SynapticConvergenceSpec, type SynapticFaultLineItem, type SynapticNodeItem } from "./opticalField.js";
 import { ProceduralCanvas, type ProceduralCanvasControl, type ProceduralCanvasFrame } from "./ProceduralCanvas.js";
@@ -85,17 +85,6 @@ export const SynapticField = forwardRef<SynapticFieldHandle, SynapticFieldProps>
     [grow],
   );
 
-  // The theme's light is different light: read it again and draw once.
-  useEffect(() => {
-    if (typeof MutationObserver === "undefined") return undefined;
-    const observer = new MutationObserver(() => {
-      dirty.current = true;
-      control.current?.wake();
-    });
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-    return () => observer.disconnect();
-  }, []);
-
   const draw = useCallback(
     (ctx: CanvasRenderingContext2D, frame: ProceduralCanvasFrame): boolean => {
       const d = field();
@@ -104,7 +93,7 @@ export const SynapticField = forwardRef<SynapticFieldHandle, SynapticFieldProps>
       d.setPalette(palette);
       const reduced = frame.reducedMotion;
       if (reduced) d.settle();
-      else if (!dirty.current && !d.busy && frame.now - lastDraw.current < DRIFT_INTERVAL_MS) return true;
+      else if (!frame.fresh && !dirty.current && !d.busy && frame.now - lastDraw.current < DRIFT_INTERVAL_MS) return true;
       else d.step(lastDraw.current > 0 ? Math.min(64, frame.now - lastDraw.current) : frame.dt);
       lastDraw.current = frame.now;
       dirty.current = false;

@@ -2198,6 +2198,10 @@ export interface OrchestratorArtifactView {
   uncertainties: string[];
   confidence: "high" | "medium" | "low" | null;
   certainty?: OrchestratorCertaintyView | null;
+  /** The program that computed this answer; `content` is what it returned. */
+  program?: string;
+  /** Checks of its own that the program reported as failed. */
+  programNotes?: string[];
   verdict: "verified" | "issues-found" | "contradicted" | null;
   verifiedArtifactId: string | null;
   perspective?: string | null;
@@ -2214,6 +2218,8 @@ export interface OrchestratorArtifactView {
 }
 
 export interface OrchestratorDispatchView {
+  /** The agent does the whole request by itself, and nobody planned its part. */
+  independent?: boolean;
   dispatchId: string;
   wave: number;
   agentKey: string;
@@ -2227,6 +2233,8 @@ export interface OrchestratorDispatchView {
   taskTitle: string;
   instructions: string;
   dependsOnArtifacts: string[];
+  /** Dispatches of the same wave that this one waits for, to build on what they make. */
+  dependsOnDispatchIds?: string[];
   verifyArtifactId: string | null;
   expectedOutput: string | null;
   perspective?: string | null;
@@ -2287,6 +2295,14 @@ export interface OrchestratorRunView {
   hypotheses?: OrchestratorHypothesisView[];
   claimPool?: ClaimPoolSummary | null;
   synthesisCoherence?: SynthesisCoherenceReport | null;
+  /** Callsign of the member whose words the final answer is, in place of the Lead's. */
+  finalAnswerAuthor?: string;
+  /** How an independent team came to one result: several reached it, one agent settled it, or a model wrote it. */
+  settledBy?: "agreement" | "agent" | "writer";
+  /** How many agents reached the same result separately, when that settled the answer. */
+  agreeingAgents?: number;
+  /** The wave in which every agent made a version of the project, and the artifact applied to it, if one was yet. */
+  versions?: { wave: number; appliedArtifactId: string | null };
   synthesis: string | null;
   synthesisPath: string | null;
   failure: string | null;
@@ -2337,6 +2353,7 @@ export interface ServerProvidersChangedEvent {
 export interface ServerLocalRuntimeChangedEvent {
   readonly type: "local-runtime-changed";
   readonly status?: unknown;
+  /** False when no model came or went: one began to answer, or is done. */
   readonly fleetInvalidated?: boolean;
 }
 

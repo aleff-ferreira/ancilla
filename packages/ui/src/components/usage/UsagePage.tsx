@@ -192,7 +192,7 @@ export function UsagePage() {
                     role="group"
                     aria-label="Usage metric"
                     ref={metricRow}
-                    className="glide-row flex shrink-0 items-center gap-1 rounded-lg border border-line/70 bg-sunken/85 p-0.5 shadow-well"
+                    className="glide-row flex shrink-0 items-center gap-1 rounded-lg border border-transparent bg-sunken/85 p-0.5 shadow-well"
                   >
                     {(["cost", "tokens"] as const).map((kind) => {
                       const active = activeMetric === kind;
@@ -211,7 +211,7 @@ export function UsagePage() {
                     })}
                   </div>
                 )}
-                <div ref={rangeRow} className="glide-row flex min-w-0 max-w-full items-center gap-1 overflow-x-auto rounded-lg border border-line/70 bg-sunken/85 p-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden shadow-well">
+                <div ref={rangeRow} className="glide-row flex min-w-0 max-w-full items-center gap-1 overflow-x-auto rounded-lg border border-transparent bg-sunken/85 p-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden shadow-well">
                   {USAGE_RANGES.map((span) => (
                     <button
                       key={span.days}
@@ -500,7 +500,7 @@ export function Models(props: { view: UsageView }) {
                       : costBound(modelRecord.cost, view.currency, modelRecord.unpricedCalls, modelRecord.calls)}
                 </span>
               </div>
-              <div className="h-1.5 overflow-hidden rounded-full bg-sunken ring-1 ring-inset ring-line/60 shadow-well">
+              <div className="h-1.5 overflow-hidden rounded-full bg-sunken shadow-well">
                 <div className="h-full rounded-full transition-[width] duration-[var(--dur-fill)] ease-[var(--ease-out)]" style={{ width: `${barFraction}%`, background: barHue }} />
               </div>
               <p className="text-2xs text-subtle tabular-nums">
@@ -751,7 +751,7 @@ function QuotaWindowBar(props: { row: PlanRow }) {
           {usedVal}% used · {remainingVal}% left
         </span>
       </div>
-      <div className="h-1.5 w-full overflow-hidden rounded-full bg-sunken ring-1 ring-inset ring-line/60 shadow-well">
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-sunken shadow-well">
         <div
           className={cn(
             "h-full rounded-full transition-[width] duration-[var(--dur-fill)] ease-[var(--ease-out)]",

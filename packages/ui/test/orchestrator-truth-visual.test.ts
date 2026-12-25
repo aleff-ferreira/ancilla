@@ -425,10 +425,12 @@ describe("Orchestrator & Crew §2.3 runtime-event truthfulness", () => {
               status: "running",
               dependsOnArtifacts: ["A1"],
               verifyArtifactId: null,
+              artifactId: "A2",
             },
           ],
         },
       ],
+      blackboard: [makeRun().blackboard[0]!, { ...makeRun().blackboard[0]!, artifactId: "A2", wave: 2, dispatchId: "d2" }],
       claimPool: {
         clusters: [],
         unsharedEvidence: [],
@@ -437,7 +439,7 @@ describe("Orchestrator & Crew §2.3 runtime-event truthfulness", () => {
             faultLineId: "fl-1",
             topic: "Conflicting latency measurement",
             claimIds: ["c1"],
-            opposingArtifactIds: ["A1"],
+            opposingArtifactIds: ["A1", "A2"],
             opposingFamilies: ["qwen"],
             severity: "high",
             status: "open",
@@ -455,7 +457,7 @@ describe("Orchestrator & Crew §2.3 runtime-event truthfulness", () => {
         effectiveIndependentFamilies: 2,
       },
       hypotheses: [
-        { id: "h1", statement: "Memory leak in worker", status: "contested", supportingArtifacts: ["A1"] },
+        { id: "h1", statement: "Memory leak in worker", status: "contested", supportingArtifacts: ["A1"], challengingArtifacts: ["A2"] },
         { id: "h2", statement: "Disproved cache bug", status: "falsified", challengingArtifacts: ["A1"] },
         { id: "h3", statement: "Confirmed fix", status: "corroborated", supportingArtifacts: ["A1"] },
       ],
@@ -499,10 +501,9 @@ describe("Orchestrator & Crew §2.3 runtime-event truthfulness", () => {
     });
 
     const activeFaults = extractActiveFaultLines(run);
-    assert.equal(activeFaults.length, 3, "resolved faultLines and corroborated hypotheses must be excluded");
+    assert.equal(activeFaults.length, 2, "resolved faultLines and hypotheses that are decided either way must be excluded");
     assert.equal(activeFaults[0]!.severity, "falsified");
     assert.equal(activeFaults[1]!.severity, "contested");
-    assert.equal(activeFaults[2]!.severity, "falsified");
 
     const artifactsById = new Map<string, OrchestratorArtifactView>(run.blackboard.map((a) => [a.artifactId, a]));
     const dispatchBoxes = new Map<string, FlowDispatchGeometry>([
@@ -528,7 +529,7 @@ describe("Orchestrator & Crew §2.3 runtime-event truthfulness", () => {
     });
 
     assert.equal(spec.harborAlert, true);
-    assert.equal(spec.faultLines.length, 3);
+    assert.equal(spec.faultLines.length, 2);
     assert.equal(spec.convergence?.score, 0.994);
     assert.equal(spec.convergence?.repaired, true);
     assert.equal(spec.convergence?.fragmentationRiskScore, 0.18);
@@ -539,7 +540,7 @@ describe("Orchestrator & Crew §2.3 runtime-event truthfulness", () => {
     assert.match(html, /data-wave-restart="true"[^>]*>RESET</);
     assert.match(html, /data-harbor-alert="true"/);
     assert.match(html, /1 tampered/);
-    assert.match(html, /data-fault-lines-count="3"/);
+    assert.match(html, /data-fault-lines-count="2"/);
     assert.match(html, /data-synthesis-convergence="true"[^>]*>99\.4%</);
     assert.match(html, /data-synthesis-coherence="true"[^>]*>Repaired</);
   });

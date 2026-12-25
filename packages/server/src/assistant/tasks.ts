@@ -943,9 +943,12 @@ export interface FileRead {
   size: number;
 }
 
+/** How long output may keep arriving once a verification command has exited, while something else holds its pipes. */
+const VERIFY_DRAIN_GRACE_MS = 250;
+
 export function runVerifyExec(program: string, args: readonly string[], cwd: string): Promise<{ exitCode: number; output: string }> {
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       program,
       [...args],
       { cwd, env: scrubbedCheckEnv(), timeout: 60_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true },
@@ -959,6 +962,20 @@ export function runVerifyExec(program: string, args: readonly string[], cwd: str
         resolve({ exitCode: code === 0 ? 1 : code, output: combined || err.message });
       },
     );
+    // execFile answers once both pipes have closed, and whatever the command left running holds them too. So they are
+    // closed here, shortly after the command's own exit. What it left running is not stopped.
+    child.on("exit", () => {
+      const drain = setTimeout(
+        () =>
+          // The immediate lets output still in a pipe be read first, after a stall too.
+          setImmediate(() => {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+          }),
+        VERIFY_DRAIN_GRACE_MS,
+      );
+      child.once("close", () => clearTimeout(drain));
+    });
   });
 }
 

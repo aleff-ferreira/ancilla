@@ -238,7 +238,7 @@ function SidebarHeader({
         <Logo size={22} />
         <span className="text-[14px] font-semibold tracking-[-0.015em] text-fg">Ancilla</span>
         {version ? (
-          <span className="rounded-md border border-line/75 bg-sunken/80 px-1.5 py-px font-mono text-[10px] font-medium tracking-[0.02em] text-subtle shadow-tag">
+          <span className="rounded-md border border-transparent bg-sunken/80 px-1.5 py-px font-mono text-[10px] font-medium tracking-[0.02em] text-subtle shadow-tag">
             {`v${version}`}
           </span>
         ) : null}
@@ -1800,7 +1800,7 @@ function SidebarResizeGrip() {
       onPointerDown={onStartResize}
       onDoubleClick={() => ctrl.setSidebarWidth(DEFAULT_SIDEBAR_WIDTH)}
       onKeyDown={onKeyAdjustWidth}
-      className="absolute top-0 right-[-3px] z-[var(--z-resize)] h-full w-1.5 cursor-col-resize transition-colors duration-150 hover:bg-brand/35 focus-visible:bg-focus focus-visible:outline-none"
+      className="absolute top-0 right-[-2px] z-[var(--z-resize)] h-full w-1.5 cursor-col-resize transition-colors duration-150 hover:bg-brand/35 focus-visible:bg-focus focus-visible:outline-none"
     />
   );
 }

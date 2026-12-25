@@ -1231,6 +1231,7 @@ describe("PeSTO P0–P3 & Rosalva Acceptance & Regression Tests", () => {
 
       assert.equal(outcome.status, "partial");
       const synth = outcome.synthesis ?? "";
+      assert.match(synth, /^> \*Problem-space extractive synthesis/, "by this line the interface knows that no model wrote it");
       assert.match(synth, /### Fault Lines & Open Uncertainties/);
       assert.match(synth, /0 fault line\(s\), and 2 open uncertainties/);
     });

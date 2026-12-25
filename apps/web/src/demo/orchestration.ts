@@ -107,7 +107,7 @@ const convergence = (score: number, coverage: number, open: number): NonNullable
   missionCoverage: 1,
   unresolvedContradictions: open,
   openUncertainties: open,
-  status: open > 0 ? "diverging" : "converging",
+  status: open > 0 ? "diverging" : score >= 0.82 ? "converged" : "converging",
   recommendation: open > 0 ? "refine-contradictions" : "ready-to-synthesize",
   rationale: open > 0 ? "Two findings cannot both hold." : "The findings agree.",
 });

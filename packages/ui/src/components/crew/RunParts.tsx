@@ -172,7 +172,7 @@ export function Spine({ segs, label, className }: SpineProps) {
   const done = segs.filter((seg) => seg.tone === "done").length;
   return (
     <div
-      className={cn("run-spine shadow-[inset_0_1px_1px_oklch(0_0_0/0.12)]", className)}
+      className={cn("run-spine", className)}
       role="progressbar"
       aria-label={label}
       aria-valuemin={0}

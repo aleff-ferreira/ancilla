@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, type CSSProperties, type MouseEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from "react";
 import { useNow } from "../../app/context.js";
 import { CaretDownIcon, CaretRightIcon, ShieldWarningIcon } from "../ui/icons.js";
 import { durationText, runLive, type AgentVM, type RunVM } from "../../model/crew.js";
@@ -19,6 +19,8 @@ const END_LABEL_CHARS = "now 41m 16s".length;
 const CHAR_PX = 6;
 const AXIS_TEXT = 14;
 const GUTTER_CHARS = 11;
+/** A live run is laid out anew every 15 s at the latest, and until then the present must not run out of the plot. */
+const HEAD_ROOM_MS = 16_000;
 
 export type LaneFill = "done" | "work" | "fail" | "quiet" | "neutral" | "stale";
 
@@ -185,7 +187,7 @@ export function timelineLayout(run: RunVM, width: number, options: LayoutOptions
   const anchorClock = isComplete ? (run.endedAt ?? run.clockAt) : run.clockAt;
   const executionDelta = Math.max(1000, anchorClock - originTimestamp);
   const plotWidth = Math.max(40, width - GUTTER);
-  const horizontalScale = plotWidth / (executionDelta * (isComplete ? 1.02 : 1.1));
+  const horizontalScale = plotWidth / (isComplete ? executionDelta * 1.02 : Math.max(executionDelta * 1.1, executionDelta + HEAD_ROOM_MS));
 
   const projectToX = (ms: number): number => {
     const timeDelta = Math.max(0, ms - originTimestamp);
@@ -569,6 +571,11 @@ function TimelineLegendView({ layout }: { layout: TimelineLayout }) {
   );
 }
 
+/** Tells one reported event from the next. An Orchestrator's agents say how many calls they made, but not when. */
+export function laneBeat(agent: Pick<AgentVM, "lastEventAt" | "toolCalls">): string {
+  return `${agent.lastEventAt}:${agent.toolCalls}`;
+}
+
 /** Past this many pixels a second the present moves visibly, so it glides from one tick of the clock to the next. */
 const GLIDE_PX_PER_S = 0.6;
 
@@ -584,10 +591,12 @@ interface PaintIds {
 /**
  * The present: a sheet of light standing on the plot. Work in flight is lit from it, so a lane is brightest where it is
  * being written and settles towards its past. Each working lane ends in a bright front that flares once for every event
- * the agent reports (`beats` holds the time of the last one) and is dark while the agent is silent.
+ * the agent reports (`beats` tells one from the next) and is dark while the agent is silent or waits for the user.
  */
-function EndLineMarker(props: { layout: TimelineLayout; live: boolean; lanes: Lane[]; ids: PaintIds; beats: ReadonlyMap<string, number | null> }) {
+function EndLineMarker(props: { layout: TimelineLayout; live: boolean; lanes: Lane[]; ids: PaintIds; beats: ReadonlyMap<string, string> }) {
   const { layout, live, lanes, ids, beats } = props;
+  // What had been reported before the timeline was opened is no news.
+  const [old] = useState(beats);
   const currentTickTime = useNow(1000, live);
   const drift = live ? Math.max(0, currentTickTime - layout.clock) * layout.scale : 0;
   const x = layout.endX;
@@ -595,11 +604,19 @@ function EndLineMarker(props: { layout: TimelineLayout; live: boolean; lanes: La
   const displayElapsed = live ? `now ${durationText(currentTickTime - layout.start)}` : layout.endLabel;
   const strokeColor = layout.finished ? "var(--ok)" : layout.stale ? "var(--border-strong)" : "var(--cyber)";
   const textColor = layout.finished ? "var(--ok-text)" : layout.stale ? "var(--fg-subtle)" : "var(--cyber-text)";
-  const glide = live && layout.scale * 1000 > GLIDE_PX_PER_S ? "transform 1000ms linear" : undefined;
+  // It glides within one scale. At a new one it is in its place at once, or it would set out from where it was before.
+  // Reading that place settles it, also when the next tick comes before the next frame.
+  const markRef = useRef<SVGGElement>(null);
+  const shownScale = useRef(layout.scale);
+  useEffect(() => {
+    markRef.current?.getBoundingClientRect();
+    shownScale.current = layout.scale;
+  }, [layout.scale]);
+  const glide = live && shownScale.current === layout.scale && layout.scale * 1000 > GLIDE_PX_PER_S ? "transform 1000ms linear" : undefined;
   const top = layout.axisHeight - 4;
 
   return (
-    <g data-end-line="">
+    <g ref={markRef} data-end-line="">
       {live && drift > 0 && (
         <g style={{ transform: `scaleX(${(drift + 1).toFixed(3)})`, transformOrigin: `${x - 1}px 0px`, transition: glide }}>
           {lanes.map((lane) => {
@@ -620,23 +637,26 @@ function EndLineMarker(props: { layout: TimelineLayout; live: boolean; lanes: La
         ) : (
           <rect x={x - 0.6} y={top} width={1.2} height={layout.height - top} fill={strokeColor} />
         )}
-        {live && lanes.filter((lane) => lane.quiet === null).map((lane) => {
+        {live && lanes.filter((lane) => lane.quiet === null && lane.state !== "waiting-on-you").map((lane) => {
           const box = laneBox(layout.laneHeight, lane);
           const cy = box.y + box.h / 2;
+          const beat = beats.get(lane.id);
           return (
             <g key={lane.id} data-lane-front={lane.id}>
               <ellipse cx={x} cy={cy} rx={9} ry={box.h * 0.95} fill={`url(#${ids.front})`} opacity={0.62} />
               <rect x={x - 1.1} y={box.y + 0.5} width={1.8} height={box.h - 1} rx={0.9} fill="var(--orbit-crest)" />
-              <ellipse
-                key={beats.get(lane.id) ?? 0}
-                className="crew-lane-beat"
-                style={{ transformOrigin: `${x}px ${cy}px` }}
-                cx={x}
-                cy={cy}
-                rx={15}
-                ry={box.h * 1.3}
-                fill={`url(#${ids.front})`}
-              />
+              {beat !== old.get(lane.id) && (
+                <ellipse
+                  key={beat}
+                  className="crew-lane-beat"
+                  style={{ transformOrigin: `${x}px ${cy}px` }}
+                  cx={x}
+                  cy={cy}
+                  rx={15}
+                  ry={box.h * 1.3}
+                  fill={`url(#${ids.front})`}
+                />
+              )}
             </g>
           );
         })}
@@ -662,7 +682,7 @@ function TimelineSvg(props: { run: RunVM; layout: TimelineLayout; selectedId: st
   const horizontalPlotArea = layout.width - layout.gutter;
   // Light falls off with distance from the present, so a long run does not wash every lane to the same tone.
   const litFrom = layout.endX - Math.max(150, horizontalPlotArea * 0.42);
-  const beats = useMemo(() => new Map(run.agents.map((agent) => [agent.id, agent.lastEventAt])), [run.agents]);
+  const beats = useMemo(() => new Map(run.agents.map((agent) => [agent.id, laneBeat(agent)])), [run.agents]);
 
   const resolveFillUrl = (fill: LaneFill): string => {
     if (fill === "fail") return `url(#${failPatternId})`;
@@ -992,6 +1012,7 @@ function TimelineCanvas(props: { run: RunVM; layout: TimelineLayout; selectedId:
     const palette = {
       done: readCssToken("--lane-done", "#6a6"),
       work: readCssToken("--cyber", "#18c8d8"),
+      workText: readCssToken("--cyber-text", "#18c8d8"),
       danger: readCssToken("--danger", "#d44"),
       hatchFail: readCssToken("--hatch-fail", "#844"),
       neutral: readCssToken("--bar-fill", "#888"),
@@ -1004,6 +1025,7 @@ function TimelineCanvas(props: { run: RunVM; layout: TimelineLayout; selectedId:
       bg: readCssToken("--bg", "#111"),
       warn: readCssToken("--warn", "#da3"),
       ok: readCssToken("--ok", "#4a4"),
+      okText: readCssToken("--ok-text", "#4a4"),
     };
 
     renderingContext.clearRect(0, 0, layout.width, layout.height);
@@ -1161,7 +1183,7 @@ function TimelineCanvas(props: { run: RunVM; layout: TimelineLayout; selectedId:
     renderingContext.setLineDash([]);
 
     renderingContext.font = "500 10px sans-serif";
-    renderingContext.fillStyle = layout.finished ? palette.ok : layout.stale ? palette.subtle : palette.work;
+    renderingContext.fillStyle = layout.finished ? palette.okText : layout.stale ? palette.subtle : palette.workText;
     renderingContext.textAlign = "end";
     renderingContext.fillText(layout.endLabel, layout.endX - 7, AXIS_TEXT);
   }, [layout, selectedId]);
@@ -1225,7 +1247,7 @@ function TimelineBodyContent(props: {
       {layout.lanes > CANVAS_AT ? (
         <TimelineCanvas run={run} layout={layout} selectedId={selectedId} onLane={onLane} />
       ) : (
-        <TimelineSvg run={run} layout={layout} selectedId={selectedId} onLane={onLane} />
+        <TimelineSvg key={run.itemId} run={run} layout={layout} selectedId={selectedId} onLane={onLane} />
       )}
     </div>
   );

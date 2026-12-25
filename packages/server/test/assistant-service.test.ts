@@ -231,6 +231,17 @@ describe("the assistant's routes", () => {
     assert.equal(refused?.status, 503, "a write with nowhere to go says so");
   });
 
+  it("drops an idle-time sample rather than creating the assistant for it, and keeps one for an assistant in use", async () => {
+    let created = 0;
+    const r = rig();
+    const sample = { ...request("POST", "/api/assistant/focus"), body: async () => ({ idleSeconds: 5 }) };
+    const unused = { get: (create: boolean) => (create ? (created += 1, r.service) : null), unavailable: () => null };
+    assert.equal((await handleAssistant(unused, sample))?.status, 200);
+    assert.equal(created, 0, "the sample made no file");
+    assert.equal((await handleAssistant({ get: () => r.service, unavailable: () => null }, sample))?.status, 200);
+    assert.equal(r.service.getFocus().focus.idleSeconds, 5);
+  });
+
   it("reads and changes the settings, checking every field and refusing a stale view", async () => {
     const r = rig(false);
     const status = (await call(r, "GET", "/api/assistant")).body as { profile: { enabled: boolean; updatedAt: number }; stats: { items: { active: number } } };

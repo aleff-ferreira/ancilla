@@ -10,11 +10,16 @@ import { agentNumbers, type AgentNumbers } from "./agents.js";
 import { uuidTime, type ChildTrace, type RequestTrace, type RunTrace, type TaskTrace, type ThreadFold, type TurnInfo } from "./fold.js";
 import { describeApproval, describeTool, formatClock, formatTokens, lastLine, parseArgs, type ToolDescription } from "./format.js";
 import {
-  ORCHESTRATOR_PHASE_LABEL,
+  answerAssembled,
+  hasHarborIntegrityAlert,
+  leadPlans,
   orchestratorEnded,
   orchestratorLive,
+  orchestratorPhaseLabel,
   orderDispatchesByBlueprint,
+  projectChangedMeanwhile,
   summarizeRunParticipation,
+  writerAsked,
 } from "./orchestrator.js";
 import { costOf, formatCost, priceOf } from "./pricing.js";
 import { interruptedLine, phaseLine, researchEnded, researchLive, researchThreadTitle, sourcesLine } from "./research.js";
@@ -73,6 +78,8 @@ export interface OrchestratorRunInfo {
   runId: string;
   status: OrchestratorRunStatus;
   phase: OrchestratorRunPhase;
+  /** What the run is doing now, in words. */
+  phaseLabel: string;
   wave: number;
   maxWaves: number;
   topologyName: string;
@@ -91,6 +98,8 @@ export interface OrchestratorRunInfo {
   estimatedCostUsd: number;
   txnMode: string | null;
   harbor: OrchestratorHarborSummaryView | null;
+  harborAlert: boolean;
+  projectChanged: boolean;
   synthesisAvailable: boolean;
 }
 
@@ -2141,8 +2150,9 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
     sig: string;
   }
   const facts: OrchestratorFact[] = [];
+  const phaseLabel = orchestratorPhaseLabel(run);
 
-  if (run.waves.length === 0) {
+  if (run.waves.length === 0 && leadPlans(run)) {
     const planState: AgentState =
       run.status === "queued"
         ? "scheduled"
@@ -2157,7 +2167,7 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
     const pEnd = LIVE_STATES.has(planState) || planState === "scheduled" ? null : endEpoch;
     const pDur = pStart !== null && pEnd !== null ? Math.max(0, pEnd - pStart) : null;
     const leadLabel = run.blueprint.orchestrator.displayLabel;
-    const phaseTask = ORCHESTRATOR_PHASE_LABEL[run.phase] ?? "Planning first execution wave";
+    const phaseTask = phaseLabel ?? "Planning first execution wave";
     facts.push({
       id: orchestratorAgentId(run.runId, "lead-plan"),
       name: `${leadLabel} · Plan`,
@@ -2224,7 +2234,7 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
           tokens: null,
           toolCalls: null,
           failureText: waveState === "failed" ? run.failure : null,
-          taskText: wave.goal || ORCHESTRATOR_PHASE_LABEL[run.phase],
+          taskText: wave.goal || phaseLabel,
           actor: leadActor,
           info: {
             kind: "lead",
@@ -2237,7 +2247,7 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
             waveKind: wave.kind,
             mode: null,
             wireState: waveState === "done" ? "completed" : waveState === "failed" ? "failed" : waveState === "skipped" ? "stopped" : "running",
-            activity: wave.goal || ORCHESTRATOR_PHASE_LABEL[run.phase],
+            activity: wave.goal || phaseLabel,
             preview: wave.orchestratorThought || null,
             verdict: null,
             confidence: null,
@@ -2254,9 +2264,11 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
       for (const d of orderDispatchesByBlueprint(wave.dispatches, run.blueprint.executors)) {
         totalDispatchCount += 1;
         if (d.retried) retriedCount += 1;
-        const dState = orchestratorDispatchAgentState(d.status);
+        // A run that was cut off, as by closing Ancilla, keeps its agents as they were, so that it can be resumed. None is at work.
+        const cutOff = isConcluded && (d.status === "queued" || d.status === "running");
+        const dState = cutOff ? "skipped" : orchestratorDispatchAgentState(d.status);
         const isDispatchLive = LIVE_STATES.has(dState);
-        const dStart = dState === "scheduled" ? null : (isoMs(d.startedAt) ?? wStart);
+        const dStart = d.status === "queued" ? null : (isoMs(d.startedAt) ?? wStart);
         const dEnd = isDispatchLive ? null : (isoMs(d.endedAt) ?? wEnd ?? endEpoch);
         const dDur = typeof d.durationMs === "number" && Number.isFinite(d.durationMs)
           ? Math.max(0, d.durationMs)
@@ -2306,8 +2318,8 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
             wave: wave.wave,
             waveKind: wave.kind,
             mode: d.mode,
-            wireState: d.status,
-            activity: d.activity,
+            wireState: cutOff ? "stopped" : d.status,
+            activity: cutOff ? null : d.activity,
             preview: d.preview,
             verdict: art?.verdict ?? null,
             confidence: art?.confidence ?? null,
@@ -2316,12 +2328,12 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
             isolationTier: d.isolationTier ?? art?.isolationTier ?? null,
             harborStatus: art?.harbor?.status ?? null,
           },
-          sig: `${d.status}|${dStart ?? ""}|${dEnd ?? ""}|${d.toolCalls}|${dUsage?.inputTokens ?? 0}|${dUsage?.outputTokens ?? 0}|${d.activity ?? ""}|${d.preview ?? ""}|${art?.verdict ?? ""}|${filesMod.length}`,
+          sig: `${d.status}|${dState}|${dStart ?? ""}|${dEnd ?? ""}|${d.toolCalls}|${dUsage?.inputTokens ?? 0}|${dUsage?.outputTokens ?? 0}|${d.activity ?? ""}|${d.preview ?? ""}|${art?.verdict ?? ""}|${filesMod.length}`,
         });
       }
     }
 
-    if (run.phase === "synthesizing" || run.synthesis !== null) {
+    if (run.phase === "synthesizing" || writerAsked(run)) {
       let synStart = startEpoch;
       for (const f of facts) {
         const candidate = f.endedAt ?? f.startedAt;
@@ -2332,8 +2344,9 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
       if (synStart !== null && endEpoch !== null && synStart > endEpoch) {
         synStart = endEpoch;
       }
+      const assembled = answerAssembled(run);
       const synState: AgentState =
-        run.synthesis !== null
+        run.synthesis !== null && !assembled
           ? "done"
           : run.status === "running"
             ? "working"
@@ -2342,12 +2355,14 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
               : "failed";
       const synEnd = LIVE_STATES.has(synState) ? null : endEpoch;
       const synDur = synStart !== null && synEnd !== null ? Math.max(0, synEnd - synStart) : null;
-      const leadLabel = run.blueprint.orchestrator.displayLabel;
-      const synTask = run.synthesis !== null ? "Final synthesis published" : ORCHESTRATOR_PHASE_LABEL.synthesizing;
+      // A member that wrote the answer in place of the Lead is named once the answer is there.
+      const member = run.blueprint.executors.find((ex) => ex.callsign === run.finalAnswerAuthor);
+      const writer = member ?? run.blueprint.orchestrator;
+      const synTask = run.synthesis === null ? phaseLabel : assembled ? "Could not write the answer" : "Final synthesis published";
       facts.push({
         id: orchestratorAgentId(run.runId, "lead-synthesis"),
-        name: `${leadLabel} · Synthesis`,
-        display: { prefix: leadLabel, short: "Synthesis" },
+        name: `${writer.displayLabel} · Synthesis`,
+        display: { prefix: writer.displayLabel, short: "Synthesis" },
         phase: "Synthesis",
         state: synState,
         startedAt: synStart,
@@ -2357,20 +2372,20 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
         toolCalls: null,
         failureText: synState === "failed" ? run.failure : null,
         taskText: synTask,
-        actor: leadActor,
+        actor: providerActorName(writer.providerId, ctx.providers),
         info: {
           kind: "synthesis",
-          callsign: "LEAD",
+          callsign: member?.callsign ?? "LEAD",
           role: "Synthesizer",
-          model: run.blueprint.orchestrator.modelId,
-          displayLabel: leadLabel,
-          providerId: run.blueprint.orchestrator.providerId,
+          model: writer.modelId,
+          displayLabel: writer.displayLabel,
+          providerId: writer.providerId,
           wave: run.wave,
           waveKind: "synthesis",
           mode: null,
           wireState: synState === "done" ? "completed" : synState === "failed" ? "failed" : synState === "skipped" ? "stopped" : "running",
           activity: synTask,
-          preview: firstLines(run.synthesis, 3, 240),
+          preview: assembled ? null : firstLines(run.synthesis, 3, 240),
           verdict: null,
           confidence: null,
           filesModified: [],
@@ -2378,7 +2393,7 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
           isolationTier: null,
           harborStatus: run.harborSummary?.status ?? null,
         },
-        sig: `syn|${synState}|${synStart ?? ""}|${synEnd ?? ""}|${run.synthesis ? run.synthesis.length : 0}`,
+        sig: `syn|${writer.modelId}|${synState}|${synStart ?? ""}|${synEnd ?? ""}|${run.synthesis ? run.synthesis.length : 0}`,
       });
     }
   }
@@ -2520,6 +2535,7 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
       runId: run.runId,
       status: run.status,
       phase: run.phase,
+      phaseLabel,
       wave: run.wave,
       maxWaves: run.maxWaves,
       topologyName: run.blueprint.topologyName,
@@ -2538,6 +2554,8 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
       estimatedCostUsd: estimatedCost,
       txnMode: run.txnMode ?? null,
       harbor: run.harborSummary ?? null,
+      harborAlert: hasHarborIntegrityAlert(run.harborSummary, Boolean(run.versions)),
+      projectChanged: projectChangedMeanwhile(run),
       synthesisAvailable: Boolean(run.synthesis),
     },
     status: orchestratorRunStatus(run, agentsList.length),
@@ -2552,7 +2570,7 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
     counts,
     attention: attentionOrder(agentsList),
     runNeeds: [],
-    currentPhase: livePhase?.name ?? ORCHESTRATOR_PHASE_LABEL[run.phase] ?? null,
+    currentPhase: livePhase?.name ?? phaseLabel ?? null,
     plannedKnown: false,
     tokens:
       runTotalTokens > 0
@@ -3100,7 +3118,7 @@ export function summaryLine(run: RunVM): { progress: string; chips: SummaryChip[
       progressDescription = `${phaseLine(run.research)} · ${counts.done} done · ${inFlight} working`;
     } else if (run.orchestrator) {
       const inFlight = counts.working + counts.finishing + counts.noUpdate;
-      progressDescription = `${ORCHESTRATOR_PHASE_LABEL[run.orchestrator.phase]} · ${counts.done} done · ${inFlight} working`;
+      progressDescription = `${run.orchestrator.phaseLabel} · ${counts.done} done · ${inFlight} working`;
     } else if (run.plannedKnown) {
       progressDescription = `${run.currentPhase ?? "Finishing"} · ${counts.done} of ${totalCount}`;
     } else {

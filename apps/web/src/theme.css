@@ -640,38 +640,17 @@
       scale var(--t-snap) var(--spring-snap);
   }
   .plate-press:hover {
-    --ea: color-mix(in oklab, var(--brand) 70%, white);
-    --eb: color-mix(in oklab, var(--brand) 40%, var(--edge-b));
-    --ed: color-mix(in oklab, var(--brand) 34%, var(--edge-d));
+    --ea: color-mix(in oklab, var(--tone, var(--brand)) 70%, white);
+    --eb: color-mix(in oklab, var(--tone, var(--brand)) 40%, var(--edge-b));
+    --ed: color-mix(in oklab, var(--tone, var(--brand)) 34%, var(--edge-d));
     translate: 0 -1px;
-    box-shadow: var(--plate-shadow), 0 16px 26px -20px color-mix(in oklab, var(--brand) 40%, transparent);
+    box-shadow: var(--plate-shadow), 0 16px 26px -20px color-mix(in oklab, var(--tone, var(--brand)) 40%, transparent);
   }
   .plate-press:active {
     translate: 0 0.5px;
     scale: 0.988;
     transition-duration: 60ms;
     transition-timing-function: ease-out;
-  }
-
-  /*
-   * What parts two rows of one plate: a groove cut in it. Under a light from above its upper wall is dark and its lower lip
-   * catches the light, so it is two pixels, one of each.
-   */
-  .groove-t {
-    border-top: 1px solid var(--groove);
-    box-shadow: inset 0 1px 0 var(--groove-lip);
-  }
-  .groove-b {
-    border-bottom: 1px solid var(--groove-lip);
-    box-shadow: inset 0 -1px 0 var(--groove);
-  }
-  .groove-line {
-    height: 2px;
-    background: linear-gradient(180deg, var(--groove) 0 1px, var(--groove-lip) 1px 2px);
-  }
-  .grooves > * + * {
-    border-top: 1px solid var(--groove);
-    box-shadow: inset 0 1px 0 var(--groove-lip);
   }
 
   /* One of several: cut into the surface until it is chosen, then raised out of it and lit from below. */
@@ -876,19 +855,17 @@
     box-shadow: 0 1px 2px oklch(0.04 0.01 185 / 0.42), 0 0 0 0.5px oklch(0.04 0.01 185 / 0.14);
     transition: translate var(--t-snap) var(--spring-snap), scale 160ms var(--ease-out);
   }
-  .toggle-track:active .toggle-thumb {
+  .toggle-track:active:not(:disabled) .toggle-thumb {
     scale: 1.16 0.94;
   }
 
-  /* An instrument panel: tiles set in one tray, told apart by the grooves between them. */
+  /* An instrument panel: tiles of the surface it lies on, told apart by grooves, of which each tile draws its half. */
   .kpi-panel {
-    background: var(--groove);
     box-shadow: var(--well-lip), 0 0 0 1px var(--border), var(--shadow-contact);
   }
   .kpi-cell {
-    background-color: var(--pane-bg);
     background-image: var(--sheen);
-    box-shadow: inset 0 1px 0 var(--edge-hi), inset 1px 0 0 var(--edge-side);
+    box-shadow: inset 0 1px 0 var(--edge-hi), inset 1px 0 0 var(--edge-side), 0 0 0 0.5px var(--groove);
   }
 
   .ancilla-surface-elevated {
@@ -900,13 +877,13 @@
   }
   .ancilla-surface-sunken {
     background-color: var(--bg-sunken);
-    border: 1px solid var(--border);
+    border: 1px solid transparent;
     box-shadow: var(--well), var(--well-lip);
   }
   /*
-   * Glass, with the same light along its edge as everything solid. It blurs what is behind it only where something can be
-   * behind it: a menu or a notice floats over the page, a header does not, and a blur is paid for on every frame that
-   * anything near it moves.
+   * Glass thick enough to be read on: menus, notices and headers. The light that runs along its edge tints the body too,
+   * and that is all that comes through. What is behind it is not blurred: at this thickness nobody would see it, and a blur
+   * is paid for on every frame that anything near it moves.
    */
   .ancilla-surface-glass {
     --ea: var(--edge-a);
@@ -922,32 +899,33 @@
       linear-gradient(var(--plate-rim) 0 0) border-box;
     box-shadow: var(--shadow-pane);
   }
-  .ancilla-surface-glass:is(.pop, .notice-card, .floats) {
-    backdrop-filter: blur(22px) saturate(1.45);
-    -webkit-backdrop-filter: blur(22px) saturate(1.45);
-  }
-  :root[data-quality="low"] .ancilla-surface-glass,
-  [data-quality="low"] .ancilla-surface-glass,
-  :root[data-quality="low"] .glass-surface,
-  [data-quality="low"] .glass-surface,
-  :root[data-quality="low"] .composer-surface,
-  [data-quality="low"] .composer-surface {
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-    background-color: var(--bg-raised);
-  }
-  /*
-   * A window is a slab, not a pane: solid, a shade below the plates that lie on it, with the light along its edge. What is
-   * behind it is already dimmed by the scrim, so it has nothing to blur and costs nothing to move.
-   */
+  /* A window is a slab, not a pane: solid, a shade below the plates that lie on it, with the light along its edge. */
   .modal-pop.ancilla-surface-glass {
     background:
       var(--sheen) padding-box,
       linear-gradient(color-mix(in oklab, var(--bg-raised) 46%, var(--bg)) 0 0) padding-box,
       linear-gradient(146deg, var(--ea) 0%, var(--eb) 22%, var(--ec) 60%, var(--ed) 100%) border-box,
       linear-gradient(var(--plate-rim) 0 0) border-box;
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
+  }
+  /*
+   * What parts two rows of one plate: a groove cut in it. Under a light from above its upper wall is dark and its lower lip
+   * catches the light, so it is two pixels, one of each.
+   */
+  .groove-t {
+    border-top: 1px solid var(--groove);
+    box-shadow: inset 0 1px 0 var(--groove-lip);
+  }
+  .groove-b {
+    border-bottom: 1px solid var(--groove-lip);
+    box-shadow: inset 0 -1px 0 var(--groove);
+  }
+  .groove-line {
+    height: 2px;
+    background: linear-gradient(180deg, var(--groove) 0 1px, var(--groove-lip) 1px 2px);
+  }
+  .grooves > * + * {
+    border-top: 1px solid var(--groove);
+    box-shadow: inset 0 1px 0 var(--groove-lip);
   }
   /* What stays while the page moves under it stands higher than the page, and its shadow falls on what passes. */
   .pinned > * {
@@ -961,13 +939,8 @@
       1px 0 0 var(--groove),
       18px 0 44px -20px oklch(0.03 0.01 185 / 0.6);
   }
-  .glass-surface {
-    background-color: var(--glass-bg);
-    backdrop-filter: blur(18px) saturate(1.35);
-    -webkit-backdrop-filter: blur(18px) saturate(1.35);
-  }
   .voice-hud-frame {
-    border: 1px solid var(--rim-border);
+    border: 1px solid transparent;
     background: color-mix(in oklab, var(--bg-sunken) 84%, var(--bg-raised));
     box-shadow: var(--well), var(--well-lip);
     transition: border-color var(--dur-fill) var(--ease-out), box-shadow var(--dur-fill) var(--ease-out);
@@ -1052,6 +1025,10 @@
     background: none !important;
     box-shadow: none !important;
   }
+  /* The plate is not part of the button, so it does not fade with it by itself. */
+  .glide-row[data-glide]:has(> .selected-control:disabled)::before {
+    opacity: 0.4;
+  }
   .glide-rows::before {
     border-radius: 8px;
     background-color: var(--selection-bg);
@@ -1091,7 +1068,8 @@
   .glide-rows.menu::after {
     display: none;
   }
-  .glide-rows.menu > * {
+  .glide-rows.menu > *,
+  .glide-rows [role="option"] {
     position: relative;
   }
   .glide-rows[data-glide] .selection-row:is([aria-current="page"], [data-selected="true"]) {
@@ -1108,11 +1086,16 @@
    */
   @supports (animation-timeline: scroll()) {
     .scroll-depth {
-      -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 var(--sink-top), #000 calc(100% - var(--sink-end)), transparent 100%);
-      mask-image: linear-gradient(180deg, transparent 0, #000 var(--sink-top), #000 calc(100% - var(--sink-end)), transparent 100%);
+      -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 min(30px, 20%, var(--sink-top)), #000 calc(100% - min(30px, 20%, var(--sink-end))), transparent 100%);
+      mask-image: linear-gradient(180deg, transparent 0, #000 min(30px, 20%, var(--sink-top)), #000 calc(100% - min(30px, 20%, var(--sink-end))), transparent 100%);
       animation: ancilla-sink-top linear both, ancilla-sink-end linear both;
       animation-timeline: scroll(self), scroll(self);
-      animation-range: 0 48px, calc(100% - 48px) 100%;
+      /* Longer than any list. An animation that had run its course would hold the fade when the list comes to fit. */
+      animation-range: 0 1000000px, calc(100% - 1000000px) 100%;
+    }
+    /* A row that has the focus may stand right at the edge, and would sink with its outline. */
+    .scroll-depth:has(:focus-visible) {
+      mask-image: none;
     }
   }
   .command-palette [cmdk-group] + [cmdk-group] {
@@ -1147,6 +1130,18 @@
     left: 0;
     z-index: -1;
     pointer-events: none;
+  }
+  /*
+   * WebKit, the engine of the desktop app on Linux and the Mac. When a wave starts it lifts what lies over the canvas into a
+   * layer, and shows nothing there until that is painted: the page went blank as a message set out. With a layer that is
+   * always there, nothing is lifted.
+   */
+  @supports (-webkit-hyphens: none) {
+    .substrate-field {
+      width: 100%;
+      height: 100%;
+      will-change: transform;
+    }
   }
   .telemetry-dot {
     background-image: radial-gradient(circle at 36% 30%, color-mix(in oklab, currentColor 0%, oklch(1 0 0 / 0.75)) 0%, transparent 46%);
@@ -1230,13 +1225,12 @@
   .composer-prompt-well {
     margin: 10px 10px 8px;
     border-radius: 13px;
-    border: 1px solid color-mix(in oklab, var(--border) 80%, var(--border-strong));
+    border: 1px solid transparent;
     background: color-mix(in oklab, var(--bg-raised) 72%, var(--bg-sunken));
     box-shadow: var(--well), var(--well-lip);
     transition: border-color 220ms var(--ease-out), background-color 220ms var(--ease-out), box-shadow 220ms var(--ease-out);
   }
   :root[data-theme="dark"] .composer-prompt-well {
-    border-color: oklch(0.04 0.01 185 / 0.55);
     background: linear-gradient(180deg, oklch(0.112 0.011 185) 0%, oklch(0.137 0.0125 183) 100%);
   }
   .composer-prompt-well:hover {
@@ -1419,6 +1413,10 @@
     --eb: var(--cyber);
     --ec: color-mix(in oklab, var(--cyber) 70%, transparent);
     --ed: var(--cyber);
+  }
+  /* One that has not started has no lit edge to turn, only its outline. */
+  .nucleus[data-node="queued"][data-selected="true"] {
+    border: 1px solid var(--cyber);
   }
 
   .orch-parallel-stage {
@@ -1700,6 +1698,10 @@
   .sheet-in[data-state="closed"] {
     animation: ancilla-sheet-out 160ms ease-in forwards;
   }
+  /* The end of a shortened text dissolves into what it stands on. A colour laid over it would show on a card that carries light. */
+  .fades-out {
+    mask-image: linear-gradient(to top, transparent, #000 72px);
+  }
   .overlay-fade {
     animation: ancilla-fade-in 220ms var(--ease-out);
   }
@@ -1744,14 +1746,19 @@
     -webkit-mask: var(--die-edge) center / 100% 100% no-repeat;
     mask: var(--die-edge) center / 100% 100% no-repeat;
   }
-  .pixel-loader-net {
+  /*
+   * In WebKit, light that reaches the very edge of a masked box shows there as a hairline. So this box is larger than the die by
+   * as much as its light spreads, and the light on the die's outline ends just past its corners.
+   */
+  .pixel-loader > .pixel-loader-net {
+    inset: -21%;
     overflow: hidden;
-    -webkit-mask: var(--die-net) center / 100% 100% no-repeat;
-    mask: var(--die-net) center / 100% 100% no-repeat;
+    -webkit-mask: var(--die-net) center / calc(100% / 1.42) calc(100% / 1.42) no-repeat;
+    mask: var(--die-net) center / calc(100% / 1.42) calc(100% / 1.42) no-repeat;
   }
   .pixel-loader-light {
     position: absolute;
-    inset: -8%;
+    inset: 6%;
     border-radius: 9999px;
   }
   .pixel-loader-light.a {
@@ -1765,7 +1772,7 @@
   }
   .pixel-loader-front {
     position: absolute;
-    inset: -20%;
+    inset: 0;
     border-radius: 9999px;
     background: radial-gradient(closest-side, transparent 56%, color-mix(in oklab, var(--cyber) 80%, transparent) 74%, var(--orbit-crest) 86%, transparent 97%);
     animation: ancilla-soma-fire 2.3s cubic-bezier(0.3, 0.1, 0.5, 1) infinite;
@@ -1973,7 +1980,9 @@
     color: var(--fg-muted);
   }
 
+  /* The outline lies outside the block, so it gets a pixel of room: a tool's row is cut off where the block would end. */
   .code-surface {
+    margin-inline: 1px;
     box-shadow: var(--rim-top), 0 0 0 1px var(--border-strong), var(--shadow-contact);
   }
   .code-surface pre {
@@ -2243,7 +2252,10 @@
       linear-gradient(180deg, oklch(1 0 0 / 0.3) 0%, oklch(1 0 0 / 0.04) 46%, oklch(0.04 0.01 185 / 0.2) 100%),
       linear-gradient(90deg, color-mix(in oklab, var(--brand) 82%, var(--bg-raised)) 0%, color-mix(in oklab, var(--ok) 88%, var(--cyber) 12%) 100%);
   }
-  /* What is in flight, by its share of the agents: a dim guide with a pulse turning about in it. */
+  /*
+   * What is in flight, by its share of the agents: a dim guide with a pulse turning about in it. The transform a pulse has
+   * of its own, here and below, is where it rests when nothing may move: mid-guide, so what is at work still looks lit.
+   */
   .monitor-progress-live {
     position: relative;
     overflow: hidden;
@@ -2258,6 +2270,7 @@
     width: 46%;
     border-radius: inherit;
     background: linear-gradient(90deg, transparent 0%, color-mix(in oklab, var(--cyber) 70%, transparent) 34%, var(--orbit-crest) 50%, color-mix(in oklab, var(--cyber) 70%, transparent) 66%, transparent 100%);
+    transform: translateX(58%);
     animation: ancilla-cavity 2.7s var(--ease-in-out) infinite alternate;
   }
   .monitor-progress-spark {
@@ -2283,6 +2296,7 @@
     left: 0;
     width: 44%;
     background: linear-gradient(90deg, transparent 0%, color-mix(in oklab, var(--cyber) 74%, transparent) 34%, var(--orbit-crest) 50%, color-mix(in oklab, var(--cyber) 74%, transparent) 66%, transparent 100%);
+    transform: translateX(64%);
     animation: ancilla-cavity 2.5s var(--ease-in-out) infinite alternate;
   }
   .monitor-share-done {
@@ -2312,6 +2326,10 @@
     background: color-mix(in oklab, var(--bg-sunken) 88%, var(--border));
     box-shadow: var(--well);
   }
+  .crew-strip.rail .crew-cell.unknown {
+    background: repeating-linear-gradient(135deg, var(--border-strong) 0 1px, transparent 1px 3px);
+    box-shadow: inset 0 0 0 1px var(--border-strong);
+  }
   /* Done: a rod of settled emerald, round because it is shaded as one. */
   .crew-strip.rail .crew-cell.done {
     background:
@@ -2326,7 +2344,8 @@
   }
   /*
    * Working: how far along an agent is cannot be known, so the guide is hollow and two pulses turn about in it. Their
-   * periods share no beat, and each agent has its own, so no two guides ever move together.
+   * periods share no beat, and each agent has its own, so no two guides ever move together. At rest only the first is in
+   * sight.
    */
   .crew-strip.rail .crew-cell.work,
   .crew-strip.rail .crew-cell.finishing {
@@ -2351,6 +2370,7 @@
   .crew-strip.rail .crew-cell.finishing::before {
     width: 42%;
     background: linear-gradient(90deg, transparent 0%, color-mix(in oklab, var(--brand) 52%, transparent) 20%, var(--cyber) 44%, var(--orbit-crest) 50%, var(--cyber) 56%, color-mix(in oklab, var(--brand) 52%, transparent) 80%, transparent 100%);
+    transform: translateX(69%);
     animation: ancilla-cavity var(--cavity-a, 2.9s) var(--ease-in-out) infinite alternate;
   }
   .crew-strip.rail .crew-cell.work::after,
@@ -2359,6 +2379,7 @@
     width: 24%;
     opacity: 0.6;
     background: linear-gradient(90deg, transparent, color-mix(in oklab, var(--brand) 80%, transparent) 50%, transparent);
+    transform: translateX(-100%);
     animation: ancilla-cavity var(--cavity-b, 4.7s) var(--ease-in-out) infinite alternate-reverse;
   }
   .crew-strip.rail .crew-cell:nth-child(3n + 2) {
@@ -3202,7 +3223,8 @@
 
   /*
    * The spine: a row of light guides, one per step. A finished step is a rod of settled emerald; the active one is hollow
-   * and carries two pulses that turn about inside it, at periods that share no beat; the rest are grooves cut in the card.
+   * and carries two pulses that turn about inside it, at periods that share no beat; the others are grooves cut in the
+   * card. At rest only the first pulse is in sight.
    */
   .run-spine {
     display: flex;
@@ -3263,11 +3285,13 @@
   }
   .run-spine > i > .lv::before {
     width: 46%;
+    transform: translateX(58%);
     background: linear-gradient(90deg, transparent 0%, color-mix(in oklab, var(--wave-edge) 60%, transparent) 20%, var(--wave) 44%, var(--orbit-crest) 50%, var(--wave) 56%, color-mix(in oklab, var(--wave-edge) 60%, transparent) 80%, transparent 100%);
   }
   .run-spine > i > .lv::after {
     --cavity: 330%;
     width: 25%;
+    transform: translateX(-100%);
     opacity: 0.62;
     background: linear-gradient(90deg, transparent, var(--wave-edge) 50%, transparent);
   }
@@ -3327,6 +3351,7 @@
     border-radius: inherit;
     pointer-events: none;
     background: linear-gradient(90deg, transparent 0%, color-mix(in oklab, var(--wave-edge) 34%, transparent) 50%, transparent 100%);
+    transform: translateX(-100%);
     animation: run-undercurrent 7.3s var(--ease-in-out) infinite alternate;
     transition: opacity 320ms var(--ease-out);
   }
@@ -3375,8 +3400,11 @@
   }
   /*
    * A feed that is not live, or a run that waits on you: the light stops exactly where it was and turns to the state's
-   * colour. Nothing in the card moves until the feed or you do.
+   * colour, its crest included. Nothing in the card moves until the feed or you do.
    */
+  .run-card:is([data-stale="true"], [data-wait="true"]) :is(.run-spine, .run-trail) {
+    --orbit-crest: var(--wave);
+  }
   .run-card[data-stale="true"] .run-spine > i::before,
   .run-card[data-stale="true"] .run-spine > i > .lv::before,
   .run-card[data-stale="true"] .run-spine > i > .lv::after,
@@ -3389,7 +3417,7 @@
     height: 5px;
     box-shadow: var(--well);
   }
-  .run-card[data-stale="true"] .run-spine > i > .lv {
+  .run-card[data-stale="true"] .run-spine:not(.done) > i:is(.live, .hold) > .lv {
     opacity: 0.5;
   }
   .run-card[data-stale="true"] .run-spine > i.hold > .lv {
@@ -4659,18 +4687,19 @@
   }
 }
 
+/* How far a list has been scrolled, and how far it still can be. */
 @keyframes ancilla-sink-top {
   from {
     --sink-top: 0px;
   }
   to {
-    --sink-top: 30px;
+    --sink-top: 1000000px;
   }
 }
 
 @keyframes ancilla-sink-end {
   from {
-    --sink-end: 30px;
+    --sink-end: 1000000px;
   }
   to {
     --sink-end: 0px;
@@ -4679,28 +4708,41 @@
 
 /*
  * A message sent from Home takes the composer with it to the thread's dock (`app/travel.ts`). The slab is one object in
- * both views, so it moves between them; everything else gives way under it.
+ * both views, so it moves between them. Everything else is there at once, and can be pressed while the slab is on its way.
  */
+:root[data-travel="send"] {
+  view-transition-name: none;
+}
 :root[data-travel="send"] main .composer-surface {
   view-transition-name: composer;
+}
+::view-transition {
+  pointer-events: none;
 }
 ::view-transition-group(composer) {
   z-index: 1;
   animation-duration: 560ms;
   animation-timing-function: var(--spring-glide);
 }
-/* Each picture of it keeps its own proportions: the old one hangs from the top edge and goes, the new one sits on the lower. */
+/*
+ * Each picture of it keeps its own proportions. The new one sits on the lower edge and is there from the start; the old one
+ * lies over it, hangs from the top edge and goes. Were both to fade, the slab would be glass halfway.
+ */
 ::view-transition-old(composer) {
-  animation-duration: 140ms;
+  z-index: 1;
+  mix-blend-mode: normal;
+  animation: ancilla-slab-hands-over 160ms var(--ease-out) both;
 }
 ::view-transition-new(composer) {
   inset-block-start: auto;
   inset-block-end: 0;
-  animation-duration: 200ms;
+  mix-blend-mode: normal;
+  animation: none;
 }
-::view-transition-old(root),
-::view-transition-new(root) {
-  animation-duration: 240ms;
+@keyframes ancilla-slab-hands-over {
+  to {
+    opacity: 0;
+  }
 }
 
 @keyframes ancilla-spin {
@@ -6490,12 +6532,6 @@
   *::after {
     animation-iteration-count: 1 !important;
   }
-  /* A pulse that no longer travels rests in the middle of its guide, so what is at work still looks lit. */
-  .monitor-progress-live::before,
-  .monitor-share-live::before {
-    animation: none;
-    transform: translateX(58%);
-  }
   .spin-ring,
   .attention-pulse,
   .telemetry-dot,
@@ -6517,9 +6553,9 @@
   .crew-strip.rail .crew-cell.finishing::before,
   .crew-strip.rail .crew-cell.work::after,
   .crew-strip.rail .crew-cell.finishing::after,
-  .monitor-progress-live,
+  .monitor-progress-live::before,
   .monitor-progress-spark,
-  .monitor-share-live,
+  .monitor-share-live::before,
   .monitor-share-sweep,
   .sheet-in,
   /* The exit rule carries an attribute, so it outranks a bare .sheet-in here. */
@@ -6534,9 +6570,6 @@
   .enter-up,
   .prose-ancilla.streaming .tok {
     animation: none;
-  }
-  .monitor-share-sweep {
-    transform: none;
   }
   .pixel-loader-front {
     display: none;
@@ -6580,6 +6613,7 @@
   .run-spine > i.live > .lv::before,
   .run-spine > i.live > .lv::after,
   .run-spine > i.fresh > .dn::after,
+  .run-spine.rhythm > i::before,
   .run-spine.rhythm > i > .pulse,
   .run-trail > i,
   .run-trail > i.work,
@@ -6591,16 +6625,6 @@
     animation: none;
     background: none;
     color: var(--fg);
-  }
-  .run-spine > i.live > .lv::before {
-    transform: translateX(58%);
-  }
-  .run-spine > i.live > .lv::after {
-    display: none;
-  }
-  .run-spine.rhythm > i::before {
-    opacity: 0;
-    animation: none;
   }
   .run-spine.rhythm > i > .pulse,
   .run-glyph[data-landed]::after {
@@ -6637,6 +6661,14 @@
   animation: none;
   opacity: 0;
 }
+/* What waits for the user stays lit, and holds still: one small pulse without end has the whole window put together for every frame. */
+:root[data-quality="low"] :is(.attention-pulse, .av-bang) {
+  animation: none;
+}
+/* A blur that the markup asks for is a utility, which a rule in the layers above could not undo. */
+:root[data-quality="low"] [class*="backdrop-blur"] {
+  backdrop-filter: none;
+}
 
 /*
  * Visual effects set to Calm: the stillness of the system's reduced-motion setting, for this app alone. Loops are cut to
@@ -6657,8 +6689,15 @@
 :root[data-effects="calm"] :is(.pixel-loader-front, .run-spine.rhythm > i > .pulse, .crew-lane-beat) {
   display: none;
 }
-:root[data-effects="calm"] .run-spine > i.live > .lv::before {
-  transform: translateX(58%);
+/* With no plan the light holds still at the start of its thread. One that waits is paused, and would never get to its end. */
+:root[data-effects="calm"] .run-spine.rhythm > i::before,
+:root[data-effects="calm"] .run-spine.rhythm > i > .lv::before,
+:root[data-effects="calm"] .run-spine.rhythm > i > .lv::after {
+  animation: none;
+}
+:root[data-effects="calm"] .run-spine.rhythm > i > .lv::before {
+  transform: none;
+  width: 12px;
 }
 :root[data-effects="calm"] .shimmer {
   background: none;
@@ -6668,7 +6707,14 @@
 /* Forced colours: cells are outlined shapes in the text colour, told apart by shape alone. */
 @media (forced-colors: active) {
   /* Light and shadow are gone here, so everything they told is said with a line: what is chosen, what can be pressed, what has focus. */
-  /* A body made of gradients would be taken away with them, and what is behind would show through. */
+  /*
+   * A body made of gradients would be taken away with them, and what is behind would show through. One that has the grain
+   * in it would stay as it is, in the app's own colours, because a background with a picture is left alone.
+   */
+  .ancilla-atmosphere,
+  .ancilla-recess,
+  .ancilla-dock,
+  .orchestrator-topology-stage,
   .plate,
   .run-card,
   .request-card,
@@ -6689,6 +6735,9 @@
     background: Highlight;
     forced-color-adjust: none;
   }
+  .scroll-depth {
+    mask-image: none;
+  }
   .glide-row:not([data-glide]) > .selected-control,
   .glide-rows:not([data-glide]) .selection-row:is([aria-current="page"], [data-selected="true"]),
   .selection-row[aria-current="page"] {
@@ -6700,8 +6749,10 @@
     outline: 1px solid ButtonBorder;
     outline-offset: -1px;
   }
+  /* What is chosen, except where a marker is on it already. */
   .key-on,
-  .choice[data-on="true"] {
+  .choice[data-on="true"],
+  :is([aria-pressed="true"], [aria-selected="true"], [role="radio"][aria-checked="true"], [role="checkbox"][aria-checked="true"]):not([data-glide] *) {
     outline: 2px solid Highlight;
     outline-offset: -2px;
   }
@@ -6729,6 +6780,7 @@
   .monitor-progress-track,
   .monitor-share-track {
     forced-color-adjust: none;
+    color: CanvasText;
     background: transparent;
     border: 1px solid currentColor;
     box-shadow: none;
@@ -6785,6 +6837,7 @@
   .run-spine > i,
   .run-trail > i {
     forced-color-adjust: none;
+    color: CanvasText;
     background: transparent;
     border: 1px solid currentColor;
   }
@@ -6800,5 +6853,42 @@
   .run-spine > i.hold,
   .run-trail > i.work {
     background: repeating-linear-gradient(135deg, currentColor 0 2px, transparent 2px 4px);
+  }
+  /* The timeline is a picture and paints its words and marks itself, so it is told what they stand on now. */
+  section[aria-label="Timeline"] {
+    --pane-bg: Canvas;
+    --fg-muted: CanvasText;
+    --fg-subtle: CanvasText;
+    --cyber-text: CanvasText;
+    --ok-text: CanvasText;
+    --warn-text: CanvasText;
+  }
+  /* The grey of a share bar is the app's own, and could sink into the system's ground. */
+  .monitor-share-track {
+    --bar-fill: currentColor;
+  }
+  /* The rows of a long card scroll under its footer. */
+  .run-card .run-foot {
+    background: Canvas;
+  }
+  .ancilla-recess {
+    border-inline-end: 1px solid CanvasText;
+  }
+  /* The gap is what shows it turning, and a forced border would close it. */
+  .spin-ring {
+    forced-color-adjust: none;
+    border: 1.5px solid CanvasText;
+    border-top-color: transparent;
+    background: none;
+    -webkit-mask: none;
+    mask: none;
+  }
+  .key-cap,
+  .kpi-panel {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+  .kpi-cell {
+    outline: 1px solid CanvasText;
   }
 }

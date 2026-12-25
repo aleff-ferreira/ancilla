@@ -42,7 +42,7 @@ export function WriteCardView(props: { card: AssistantWriteCard; busy?: boolean;
           ))}
         </ul>
       ) : null}
-      <dl aria-label="What will be sent" className="max-h-56 grooves overflow-y-auto rounded-lg border border-line bg-sunken/70 px-3 py-1 text-xs shadow-well">
+      <dl aria-label="What will be sent" className="max-h-56 grooves overflow-y-auto rounded-lg border border-transparent bg-sunken/70 px-3 py-1 text-xs shadow-well">
         {card.fields.map((field, i) => (
           <div key={`${i}-${field.name}`} className="grid grid-cols-[minmax(5.5rem,auto)_1fr] gap-x-3 py-1.5">
             <dt className="shrink-0 font-medium text-muted">{field.name}</dt>

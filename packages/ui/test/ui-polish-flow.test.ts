@@ -689,7 +689,7 @@ describe("UI aesthetic polish, infinite perimeter glow, photonic orb, wave rail,
 
     const fourWave = renderRow(makeRun("r4", "completed", 4));
     assert.match(fourWave, /\+1 prior wave/);
-    assert.match(fourWave, /CONVERGED/);
+    assert.match(fourWave, /FINISHED/, "the run is over, and does not report that it converged");
   });
 
   it("prevents Run Monitor name collisions, compacts wave gutter labels cleanly, and aligns PhaseHead onto ROSTER_COLUMNS", () => {

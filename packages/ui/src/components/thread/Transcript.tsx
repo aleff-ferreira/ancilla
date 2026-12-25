@@ -496,7 +496,8 @@ export function Transcript(props: { sessionId: string; thread: ThreadState }) {
 
   return (
     <FileLinksContext.Provider value={markdownFileHandlers}>
-      <div className="relative min-h-0 flex-1">
+      {/* The thread is a layer of its own. What an entry raises within itself, as a run's diagram does, stays under the way to the end. */}
+      <div className="relative isolate min-h-0 flex-1">
         <div ref={scrollRef} className="h-full overflow-y-auto [scrollbar-gutter:stable_both-edges]">
           {/* The outer element holds the height of the inner one (followEnd.ts). */}
           <div><div ref={contentRef} className="mx-auto flex w-full max-w-[800px] flex-col gap-9 px-4 pt-8 pb-10 @min-[520px]:px-6">
@@ -531,7 +532,7 @@ export function Transcript(props: { sessionId: string; thread: ThreadState }) {
             {isTranscriptBlank && thread.load === "ready" && <FreshThreadCleanSlate sessionId={sessionId} />}
           </div></div>
         </div>
-        {!isAtBottom && !isTranscriptBlank && (<div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center"><button type="button" onClick={() => void scrollToBottom()} className="enter-up floats ancilla-surface-glass pointer-events-auto inline-flex h-8 items-center gap-1.5 rounded-full border-brand-line/50 px-3 text-xs font-medium text-muted transition-[border-color,color,transform] duration-[var(--dur-micro)] ease-[var(--ease-out)] hover:border-brand-line hover:text-fg active:scale-[0.98]"><ArrowDownIcon size={13} /> Latest</button></div>)}
+        {!isAtBottom && !isTranscriptBlank && (<div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center"><button type="button" onClick={() => void scrollToBottom()} className="enter-up floats ancilla-surface-glass pointer-events-auto inline-flex h-8 items-center gap-1.5 rounded-full border-brand-line/50 px-3 text-xs font-medium text-muted transition-[border-color,color,transform] duration-[var(--dur-micro)] ease-[var(--ease-out)] hover:border-brand-line hover:text-fg active:scale-[0.98]"><ArrowDownIcon size={13} /> Latest</button></div>)}
       </div>
     </FileLinksContext.Provider>
   );

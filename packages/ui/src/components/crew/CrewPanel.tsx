@@ -40,7 +40,7 @@ import {
   type RunNeedVM,
   type RunVM,
 } from "../../model/crew.js";
-import { hasHarborIntegrityAlert, orchestratorParticipationBadgeText, shortExecutionModeLabel } from "../../model/orchestrator.js";
+import { PROJECT_CHANGED_NOTE, orchestratorParticipationBadgeText, shortExecutionModeLabel } from "../../model/orchestrator.js";
 import { isTyping } from "../requests/Requests.js";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, Modal, Tip } from "../ui/overlays.js";
 import { Button, IconButton, Kbd, Spinner, cn } from "../ui/primitives.js";
@@ -551,7 +551,7 @@ function RunProgressConduit({ runViewModel }: { readonly runViewModel: RunVM }):
       </div>
       <span className="shrink-0 font-mono text-[10.5px] font-medium text-subtle tabular-nums">
         {doneCount}/{total}
-        <span className="ml-1 opacity-70">{completedRatio}%</span>
+        <span className="ml-1">{completedRatio}%</span>
       </span>
     </div>
   );
@@ -567,7 +567,7 @@ function OrchestratorEnsembleStrip({
   if (meta.roster.length === 0) {
     return null;
   }
-  const harborAlert = hasHarborIntegrityAlert(meta.harbor);
+  const { harborAlert } = meta;
   const tamperedCount = meta.harbor?.tamperedPaths?.length ?? 0;
   const badgeText = orchestratorParticipationBadgeText({
     totalSelected: meta.executorCount,
@@ -600,7 +600,15 @@ function OrchestratorEnsembleStrip({
               }
             >
               <WarningCircleIcon size={10} />
-              {meta.harbor?.hostEscapeDetected ? "Host escape" : `${tamperedCount} tampered`}
+              {meta.harbor?.hostEscapeDetected && !meta.projectChanged ? "Host escape" : `${tamperedCount} tampered`}
+            </span>
+          ) : null}
+          {meta.projectChanged ? (
+            <span
+              className="inline-flex items-center rounded-full border border-warn-line/55 bg-warn-soft/80 px-1.5 py-px text-[9px] font-semibold text-warn-text"
+              title={PROJECT_CHANGED_NOTE}
+            >
+              Project changed meanwhile
             </span>
           ) : null}
           <span
@@ -725,7 +733,7 @@ function ShortcutFooterTray({
   const isNarrowInspector = isInspectorMode && !isSplitLayout;
 
   return (
-    <footer className="flex h-7 shrink-0 items-center gap-2 overflow-hidden groove-t bg-sunken/30 px-3 text-[10.5px] whitespace-nowrap text-subtle/80 transition-opacity hover:text-subtle">
+    <footer className="flex h-7 shrink-0 items-center gap-2 overflow-hidden groove-t bg-sunken/30 px-3 text-[10.5px] whitespace-nowrap text-subtle">
       {isNarrowInspector ? (
         <>
           <ShortcutKeyHint keys={["esc"]}>back to the run</ShortcutKeyHint>
@@ -1301,7 +1309,7 @@ export function CrewPanel(props: { sessionId: string }): ReactElement {
   const onPanelKeyDown = usePanelKeys(currentDisplayMode, handleKeyboardAction);
 
   const panelRootStyle = {
-    "--pane-bg": isOverlayMode ? "var(--bg-raised)" : "var(--bg)",
+    "--pane-bg": isOverlayMode ? "var(--bg-raised)" : "var(--pane)",
     width: panelRenderWidth,
   } as CSSProperties;
 
