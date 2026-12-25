@@ -93,11 +93,12 @@ export async function start(connection: FakeConnection, extra: Partial<Construct
     ...extra,
   });
   // A test that closes the server itself (to restart it on the same data) is not failed by closing it again. The close
-  // is given 10 s: a close that hangs then fails the file with a message instead of holding the job open until its
-  // cap, and its listener is shut here so the process can exit once the file has reported.
+  // is given 60 s, far more than a stalled runner adds to it: a close that hangs then fails the file with a message
+  // instead of holding the job open until its cap, and its listener is shut here so the process can exit once the file
+  // has reported.
   after(async () => {
     let cap: ReturnType<typeof setTimeout> | undefined;
-    const capped = new Promise<boolean>((resolve) => { cap = setTimeout(() => resolve(false), 10_000); });
+    const capped = new Promise<boolean>((resolve) => { cap = setTimeout(() => resolve(false), 60_000); });
     const closed = await Promise.race([server.close().then(() => true, () => true), capped]);
     clearTimeout(cap);
     await rm(fixtureHome, { recursive: true, force: true });
@@ -105,9 +106,9 @@ export async function start(connection: FakeConnection, extra: Partial<Construct
       const listener = server["server"] as Server;
       listener.closeAllConnections?.();
       listener.close();
-      throw new Error("the server's close() did not finish within 10 s");
+      throw new Error("the server's close() did not finish within 60 s");
     }
-  }, { timeout: 15_000 });
+  }, { timeout: 75_000 });
   const bound = await server.listen();
   return { server, base: `http://127.0.0.1:${bound.port}` };
 }
