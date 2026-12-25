@@ -286,6 +286,23 @@ describe("A surface that draws", () => {
     assert.deepEqual([canvas.width, drawn.at(-1)?.quality, drawing()], [100, "high", 0]);
   });
 
+  it("comes to rest on a slow machine whose screen is at 100% too, where every quality has the same pixels", async () => {
+    const at = (density: number) => { (window as { devicePixelRatio: number }).devicePixelRatio = density; windowEvents.tell("resize"); };
+    at(1);
+    try {
+      const { canvas, handle } = await field();
+      const other = renderScheduler.register({ onFrame() {} });
+      await frames(24, 40);
+      other.dispose();
+      await act(async () => handle.current?.pulse("a", 1));
+      assert.deepEqual([renderScheduler.getMetrics().quality, canvas.width, drawing()], ["low", 200, 1]);
+      await frames(120, 40);
+      assert.deepEqual([canvas.shows, drawing()], ["stage", 0]);
+    } finally {
+      at(2);
+    }
+  });
+
   it("needs more pixels where the page zooms itself, up to the two that a screen has", () => {
     const at = (screen: number, zoom: number) => { (window as { devicePixelRatio: number }).devicePixelRatio = screen; setPageZoom(zoom); return getRenderCapabilities().dpr; };
     try {
@@ -570,6 +587,24 @@ describe("The pace of the frames", () => {
     scheduler.dispose();
   });
 
+  it("takes back at once what it gave on trust where the stylesheet's motion is too much with it, and waits longer each time", async () => {
+    const { scheduler, surface, told } = loop();
+    await frames(24, 40);
+    surface.setActive(false);
+    let above = 0;
+    // Nothing draws. Above the lowest quality a pulse in the stylesheet makes every frame late.
+    for (let ms = 0; ms < 600_000; ) {
+      const low = told.at(-1) === "low";
+      const step = page.frames.size === 0 ? 500 : low ? 1000 / 60 : 37;
+      await frames(1, step);
+      ms += step;
+      if (!low) above += step;
+    }
+    assert.ok(told.length <= 3 + 2 * 5, `${told.length} changes in ten minutes`);
+    assert.ok(above < 20_000, `${Math.round(above / 1000)} s of them above what the machine can take`);
+    scheduler.dispose();
+  });
+
   it("gives quality back while nothing is drawn, a level for every half minute, and counts anew after a frame", async () => {
     const { scheduler, surface, told, works } = loop();
     await frames(24, 40);
@@ -590,8 +625,10 @@ describe("The pace of the frames", () => {
     await frames(12, 40);
     works.moving = false;
     await frames(1, 40);
-    await rest(30_000);
-    assert.deepEqual(told.slice(5), ["medium", "high"], "and when the surface itself said that it is done");
+    await rest(59_000);
+    assert.deepEqual(told.slice(5), ["medium"], "what was given back did not last, so it takes twice as long now");
+    await rest(1_000);
+    assert.deepEqual(told.slice(5), ["medium", "high"], "and it comes when the surface itself said that it is done");
     scheduler.dispose();
   });
 });
