@@ -60,6 +60,8 @@ const execFileAsync = promisify(execFile);
 const MAX_NONGIT_FILES = 10_000;
 const MAX_NONGIT_BYTES = 256 * 1024 * 1024;
 const DEFAULT_HARBOR_TIMEOUT_MS = 180_000;
+/** How long output may keep arriving once a test command has exited, while something else still holds its pipes. */
+const HARBOR_DRAIN_GRACE_MS = 250;
 const EBUSY_RETRY_DELAYS_MS = [50, 150, 400, 1000] as const;
 const PYTEST_FOUND_NO_TESTS = 5;
 
@@ -2498,6 +2500,7 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
         let timedOut = false;
         let started = true;
         let settled = false;
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
         const append = (chunk: Buffer): void => {
           if (output.length < 128_000) {
             output += chunk.toString("utf8");
@@ -2510,15 +2513,28 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          clearTimeout(drainTimer);
           spec.signal?.removeEventListener("abort", onAbort);
+          // A process out of reach may still hold the pipes. What it writes now is read and dropped, because closing
+          // this end would kill it on its next write. The pipes no longer keep this process alive.
+          for (const stream of [child.stdout, child.stderr]) {
+            stream?.off("data", append);
+            stream?.on("data", () => undefined).on("error", () => undefined);
+            (stream as { unref?: () => void } | null)?.unref?.();
+          }
           resolveRun({ exitCode, output, timedOut, started });
         };
         const onAbort = (): void => {
           void killProcessTree(child, { detached: isPosix, graceMs: 1_000 });
         };
         const timer = setTimeout(() => {
-          timedOut = true;
-          void killProcessTree(child, { detached: isPosix, graceMs: 1_500 });
+          // A stalled event loop runs this before it has heard of an exit that already happened. An immediate runs
+          // after that news is in, so a command that had ended is not reported as timed out.
+          setImmediate(() => {
+            if (settled || child.exitCode !== null || child.signalCode !== null) return;
+            timedOut = true;
+            void killProcessTree(child, { detached: isPosix, graceMs: 1_500 });
+          });
         }, timeoutMs);
         timer.unref?.();
         spec.signal?.addEventListener("abort", onAbort, { once: true });
@@ -2527,9 +2543,22 @@ export class NodeWorkspaceTxnManager implements WorkspaceTxnManager {
           started = false;
           finish(null);
         });
-        child.on("close", (code) => {
-          finish(code);
+        // The command's own exit decides the result. To wait for the pipes to close is to wait for all that it started.
+        child.on("exit", (code) => {
+          clearTimeout(timer);
+          // What it left in its process group is killed now, before the copy's files are checked: it could still write
+          // to them. It is not asked first, as that would let it run once more.
+          if (isPosix && child.pid !== undefined) {
+            try {
+              process.kill(-child.pid, "SIGKILL");
+            } catch {
+              // Nothing was left.
+            }
+          }
+          // The immediate lets output still in a pipe be read first, after a stall too.
+          drainTimer = setTimeout(() => setImmediate(finish, code), HARBOR_DRAIN_GRACE_MS);
         });
+        child.on("close", (code) => finish(code));
       });
 
       // 5. Post-run SHA-256 tamper verification on EVERY baseline test file inside H.

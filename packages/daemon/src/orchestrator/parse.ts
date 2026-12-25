@@ -16,9 +16,24 @@ import type {
   OrchestratorWaveDecision,
   OrchestratorWorkspaceAccess,
   PlannedDispatch,
+  VerdictReading,
   VerificationVerdict,
 } from "./types.js";
 import type { HarborVerificationSummary, TaintTag } from "./txnTypes.js";
+
+/**
+ * Strict JSON Schema for the Lead's reading of a check that did not state its verdict. The objection comes first: a
+ * reader that has to name it before the verdict overlooks fewer.
+ */
+export const ORCHESTRATOR_VERDICT_READING_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["objection", "verdict"],
+  properties: {
+    objection: { type: "string" },
+    verdict: { type: "string", enum: ["verified", "issues-found", "contradicted", "none"] },
+  },
+} as const;
 
 /** Strict JSON Schema for the Lead's judgment of which claims agree or conflict. */
 export const ORCHESTRATOR_CLAIM_JUDGMENT_JSON_SCHEMA = {
@@ -500,6 +515,13 @@ export function containsJsonAnswer(text: string): boolean {
  * Reads the Lead's claim judgment, keeping only pairs of known claims from different artifacts. A pair listed as
  * both agreeing and conflicting counts as conflicting. Returns null when the reply is not a judgment.
  */
+/** The Lead's reading of a check, or null if the reply is not one. */
+export function parseVerdictReading(text: string): VerdictReading | null {
+  const verdict = tryParseJsonObject(text)?.["verdict"];
+  if (typeof verdict !== "string") return null;
+  return verdict.trim().toLowerCase() === "none" ? "none" : normalizeParsedVerdict(verdict);
+}
+
 export function parseClaimJudgment(
   text: string,
   claims: ReadonlyArray<{ claimId: string; artifactId: string }>,
@@ -1670,6 +1692,8 @@ export function buildBlackboardArtifact(params: {
   taintTags?: readonly TaintTag[];
   isolationTier?: ProviderIsolationTier;
   hostEscapeDetected?: boolean;
+  /** What the Lead read in a check that did not state its verdict. */
+  verdictReading?: VerdictReading | null;
   createdAt: string;
 }): OrchestratorArtifact {
   const content = stripThinkBlocks(params.rawText);
@@ -1868,7 +1892,14 @@ export function buildBlackboardArtifact(params: {
   const certainty = params.certainty ?? null;
   const parsedConf = tier1?.confidence ?? extractConfidence(content);
   const confidence = params.salvagedPartial ? "low" : certainty?.shouldVerify === true ? "low" : parsedConf;
-  const verdictMeta = classifyVerificationVerdict(content, Boolean(params.verifyArtifactId));
+  const wording = classifyVerificationVerdict(content, Boolean(params.verifyArtifactId));
+  const reading = wording.fallback ? (params.verdictReading ?? null) : null;
+  const verdictMeta =
+    reading === null
+      ? wording
+      : reading === "none"
+        ? { verdict: "issues-found" as const, fallback: true, ambiguous: true }
+        : { verdict: reading, fallback: false, ambiguous: false };
   const verdict = verdictMeta.verdict;
   const criterionResults = tryExtractVerdictCriterionResults(content);
   const rubricScore =

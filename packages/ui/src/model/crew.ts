@@ -2264,9 +2264,11 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
       for (const d of orderDispatchesByBlueprint(wave.dispatches, run.blueprint.executors)) {
         totalDispatchCount += 1;
         if (d.retried) retriedCount += 1;
-        const dState = orchestratorDispatchAgentState(d.status);
+        // A run that was cut off, as by closing Ancilla, keeps its agents as they were, so that it can be resumed. None is at work.
+        const cutOff = isConcluded && (d.status === "queued" || d.status === "running");
+        const dState = cutOff ? "skipped" : orchestratorDispatchAgentState(d.status);
         const isDispatchLive = LIVE_STATES.has(dState);
-        const dStart = dState === "scheduled" ? null : (isoMs(d.startedAt) ?? wStart);
+        const dStart = d.status === "queued" ? null : (isoMs(d.startedAt) ?? wStart);
         const dEnd = isDispatchLive ? null : (isoMs(d.endedAt) ?? wEnd ?? endEpoch);
         const dDur = typeof d.durationMs === "number" && Number.isFinite(d.durationMs)
           ? Math.max(0, d.durationMs)
@@ -2316,8 +2318,8 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
             wave: wave.wave,
             waveKind: wave.kind,
             mode: d.mode,
-            wireState: d.status,
-            activity: d.activity,
+            wireState: cutOff ? "stopped" : d.status,
+            activity: cutOff ? null : d.activity,
             preview: d.preview,
             verdict: art?.verdict ?? null,
             confidence: art?.confidence ?? null,
@@ -2326,7 +2328,7 @@ function orchestratorRunView(run: OrchestratorRunView, ctx: RunContext): RunVM {
             isolationTier: d.isolationTier ?? art?.isolationTier ?? null,
             harborStatus: art?.harbor?.status ?? null,
           },
-          sig: `${d.status}|${dStart ?? ""}|${dEnd ?? ""}|${d.toolCalls}|${dUsage?.inputTokens ?? 0}|${dUsage?.outputTokens ?? 0}|${d.activity ?? ""}|${d.preview ?? ""}|${art?.verdict ?? ""}|${filesMod.length}`,
+          sig: `${d.status}|${dState}|${dStart ?? ""}|${dEnd ?? ""}|${d.toolCalls}|${dUsage?.inputTokens ?? 0}|${dUsage?.outputTokens ?? 0}|${d.activity ?? ""}|${d.preview ?? ""}|${art?.verdict ?? ""}|${filesMod.length}`,
         });
       }
     }

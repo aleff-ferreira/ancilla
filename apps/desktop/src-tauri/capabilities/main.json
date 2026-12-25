@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-window",
-  "description": "Lets the UI served by the local Ancilla server control its window, update the app, open outside links and save reports to files selected in a native Save As dialog.",
+  "description": "Lets the UI served by the local Ancilla server control its window and companion HUD, read how long the user has been idle, update the app, add it to the Linux application menu, open outside links and save reports to files selected in a native Save As dialog.",
   "windows": ["main", "companion-hud"],
   "remote": {
     "urls": ["http://127.0.0.1:*", "http://localhost:*"]
@@ -17,6 +17,13 @@
     "core:window:allow-destroy",
     "allow-close-hides-window",
     "allow-keep-window-for-update",
+    "allow-toggle-companion-hud",
+    "allow-open-main-workspace",
+    "allow-set-voice-call-active",
+    "allow-desktop-activity-snapshot",
+    "allow-linux-installation-status",
+    "allow-install-linux-launcher",
+    "allow-relaunch-installed-linux",
     "core:app:default",
     "core:resources:allow-close",
     "updater:default",

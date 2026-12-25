@@ -131,7 +131,7 @@ function untouched(req: AssistantRequest, sub: string): AssistantReply {
   if (req.method === "GET" && sub === "/user-model") return { status: 200, body: { blocks: [] } };
   if (req.method === "GET" && sub === "/briefings") return { status: 200, body: { briefings: [] } };
   if (req.method === "GET" && sub === "/skills") return { status: 200, body: { skills: [] } };
-  if (req.method === "GET" && sub === "/focus") return { status: 200, body: { focus: { idleSeconds: 60, isFullscreen: false, inCallOrDnd: false, appCategory: "general" }, coi: 0.35 } };
+  if (sub === "/focus") return { status: 200, body: { focus: { idleSeconds: 60, isFullscreen: false, inCallOrDnd: false, appCategory: "general" }, coi: 0.35 } };
   if (req.method === "GET" && sub === "/export") return { status: 200, body: { format: "ancilla.assistant.export", version: 1, items: [], goals: [], avatars: [], profile: DEFAULT_PROFILE, notes: ["The assistant has not been used yet."] }, download: "ancilla-assistant-empty.json" };
   if (req.method === "POST" && sub === "/preview") return { status: 200, body: { text: "", tokens: 0, wouldAdd: false, noEvidence: false, omitted: [], memories: [] } };
   if (req.method === "GET" && /^\/threads\/[^/]+\/context$/.test(sub)) return { status: 200, body: { context: null } };
@@ -377,10 +377,12 @@ export async function handleAssistant(access: AssistantAccess, req: AssistantReq
     }
   }
   const reading = req.method === "GET" || sub === "/preview";
-  const service = access.get(!reading);
+  // The companion HUD posts how idle the user is every 30 s. That is no use of the assistant, so it creates none.
+  const sample = req.method === "POST" && sub === "/focus";
+  const service = access.get(!reading && !sample);
   if (!service) {
     const why = access.unavailable();
-    if (why !== null || !reading) return { status: 503, body: { error: `The assistant is not available: ${why ?? "it did not start"}.`, kind: "assistant_unavailable" } };
+    if (why !== null || !(reading || sample)) return { status: 503, body: { error: `The assistant is not available: ${why ?? "it did not start"}.`, kind: "assistant_unavailable" } };
     return untouched(req, sub);
   }
   const store = service.store;
