@@ -55,6 +55,10 @@ export function shallowEqual<T>(a: T, b: T): boolean {
   }
   return true;
 }
+/**
+ * Draws the component again when the selector's answer has changed. A selector that builds its answer, an object or an array,
+ * never gives the same one twice: without `shallowEqual`, every change of the store draws the component and all that is under it.
+ */
 export function useApp<T>(selector: (state: AppState) => T, equal: (a: T, b: T) => boolean = Object.is): T {
   const { store } = useController();
   const activeSelectorRef = useRef<(state: AppState) => T>(selector);

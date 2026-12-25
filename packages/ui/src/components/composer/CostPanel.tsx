@@ -1,4 +1,5 @@
 import { Popover } from "radix-ui";
+import { useMemo } from "react";
 import { useApp } from "../../app/context.js";
 import { modelDisplayName } from "../../model/format.js";
 import { sessionLocalFlag } from "../../model/plan.js";
@@ -12,19 +13,18 @@ const POP_OFFSET_PX = 6;
 const POP_SURFACE_STYLE = "pop ancilla-surface-glass z-[var(--z-dropdown)] max-h-[var(--radix-popover-content-available-height)] w-[min(340px,calc(100dvw-24px))] overflow-y-auto rounded-xl text-fg shadow-pop outline-none";
 const TRIGGER_CLASS = "inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-transparent px-1.5 text-2xs text-subtle tabular-nums transition-[background-color,border-color,color,box-shadow,transform] duration-150 ease-out hover:border-line/70 hover:bg-hover hover:text-fg hover:shadow-[var(--rim-top)] active:scale-[0.985] data-[state=open]:border-line data-[state=open]:bg-hover data-[state=open]:text-fg data-[state=open]:shadow-[var(--rim-top)]";
 
-function useThreadCostSnapshot(sessionId: string) {
-  return useApp(
-    (state) => {
-      const activeSession = state.threads[sessionId];
-      if (!activeSession?.fold) return null;
-      const providerId = state.sessions[sessionId]?.providerId;
-      const local = sessionLocalFlag(state, sessionId);
-      const metrics = sessionUsage(activeSession.fold, state.models, activeSession.truncated, { providerId, local });
-      const caption = usageCostLabel(metrics);
-      return caption !== null && metrics.cost && metrics.cost > 0 ? { caption, hint: costTip(metrics, providerId) } : null;
-    },
-    (prev, next) => prev?.caption === next?.caption && prev?.hint === next?.hint,
+/** What the thread has used so far. It is counted again when the thread or the prices change, not on every change of the store. */
+function useThreadUsage(sessionId: string) {
+  const threadFold = useApp((s) => s.threads[sessionId]?.fold ?? null);
+  const isTruncated = useApp((s) => s.threads[sessionId]?.truncated ?? false);
+  const providerId = useApp((s) => s.sessions[sessionId]?.providerId);
+  const localFlag = useApp((s) => sessionLocalFlag(s, sessionId));
+  const catalog = useApp((s) => s.models);
+  const threadUsage = useMemo(
+    () => (threadFold ? sessionUsage(threadFold, catalog, isTruncated, { providerId, local: localFlag }) : null),
+    [threadFold, catalog, isTruncated, providerId, localFlag],
   );
+  return { threadUsage, providerId, localFlag, catalog };
 }
 
 function CostTriggerButton({ caption, hint }: { caption: string; hint: string }) {
@@ -50,29 +50,21 @@ function CostPopoverPortal({ sessionId }: { sessionId: string }) {
 }
 
 export function CostMeter({ sessionId }: { sessionId: string }) {
-  const cost = useThreadCostSnapshot(sessionId);
-  if (!cost) return null;
+  const { threadUsage, providerId } = useThreadUsage(sessionId);
+  const caption = threadUsage ? usageCostLabel(threadUsage) : null;
+  if (!threadUsage?.cost || threadUsage.cost <= 0 || caption === null) return null;
 
   return (
     <Popover.Root>
-      <CostTriggerButton caption={cost.caption} hint={cost.hint} />
+      <CostTriggerButton caption={caption} hint={costTip(threadUsage, providerId)} />
       <CostPopoverPortal sessionId={sessionId} />
     </Popover.Root>
   );
 }
 
 function CostPanel({ sessionId }: { sessionId: string }) {
-  const isTruncated = useApp((s) => s.threads[sessionId]?.truncated ?? false);
-  const providerId = useApp((s) => s.sessions[sessionId]?.providerId);
-  const localFlag = useApp((s) => sessionLocalFlag(s, sessionId));
+  const { threadUsage, providerId, localFlag, catalog } = useThreadUsage(sessionId);
   const isLocalEndpoint = localFlag === true;
-  const catalog = useApp((s) => s.models);
-  const threadUsage = useApp((state) => {
-    const threadFold = state.threads[sessionId]?.fold;
-    return threadFold
-      ? sessionUsage(threadFold, state.models, isTruncated, { providerId, local: localFlag })
-      : null;
-  });
 
   if (!threadUsage) return null;
 

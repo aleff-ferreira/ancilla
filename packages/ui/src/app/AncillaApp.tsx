@@ -34,7 +34,7 @@ import { windowTitleCount } from "../model/crew.js";
 import { startPlanSync } from "../model/plan.js";
 import { zoomStepFromKey, type ZoomStep } from "../model/zoom-shortcut.js";
 import { setPageZoom } from "../rendering/index.js";
-import { ControllerProvider, useApp, useController } from "./context.js";
+import { ControllerProvider, shallowEqual, useApp, useController } from "./context.js";
 import { FrameProvider, FrameStrip, WindowControls, type WindowFrame } from "./frame.js";
 import { crewShortcut, windowTitle } from "./crew-shortcuts.js";
 import { LightGovernor } from "./LightGovernor.js";
@@ -336,18 +336,23 @@ function PlanSync(): null {
   return SYNC_HEADLESS_RESULT;
 }
 
+/**
+ * The sidebar and the page beside it. What this selects draws all of it again, so it takes the one preference it needs: the
+ * preferences as a whole change every few seconds while a thread is being read.
+ */
 function Shell(): ReactElement {
-  const { boot, env, prefs, providers, skipMuseOnboarding, linuxSetup } = useApp((s) => ({
-    boot: s.boot,
-    env: s.env,
-    prefs: s.prefs,
-    providers: s.providers,
-    skipMuseOnboarding: s.skipMuseOnboarding,
-    linuxSetup: s.linuxSetup,
-  }));
+  const { boot, env, isCollapsed, providers, skipMuseOnboarding, linuxInstallState } = useApp(
+    (s) => ({
+      boot: s.boot,
+      env: s.env,
+      isCollapsed: s.prefs.sidebarCollapsed,
+      providers: s.providers,
+      skipMuseOnboarding: s.skipMuseOnboarding,
+      linuxInstallState: s.linuxSetup?.installation?.status,
+    }),
+    shallowEqual,
+  );
 
-  const isCollapsed = prefs.sidebarCollapsed;
-  const linuxInstallState = linuxSetup?.installation?.status;
   const hasAlternativeAI = Boolean(
     skipMuseOnboarding ||
       providers?.some(
@@ -398,11 +403,14 @@ function Shell(): ReactElement {
 }
 
 function Main(): ReactElement | null {
-  const { route: wanted, sessionsLoaded, showWelcome } = useApp((s) => ({
-    route: s.route,
-    sessionsLoaded: s.sessionsLoaded,
-    showWelcome: s.projects.length === 0 && Object.keys(s.sessions).length === 0 && s.threadProvider.providerId === "muse" && !s.threadProvider.accountId && s.env?.museFound !== false,
-  }));
+  const { route: wanted, sessionsLoaded, showWelcome } = useApp(
+    (s) => ({
+      route: s.route,
+      sessionsLoaded: s.sessionsLoaded,
+      showWelcome: s.projects.length === 0 && Object.keys(s.sessions).length === 0 && s.threadProvider.providerId === "muse" && !s.threadProvider.accountId && s.env?.museFound !== false,
+    }),
+    shallowEqual,
+  );
 
   const route = useTravel(wanted);
 

@@ -3721,7 +3721,11 @@ export function sidebarCrewSummary(fold: ThreadFold | null, _live: LiveView | nu
   };
 }
 
-function foldIsLive(state: AppState, thread: ThreadState | undefined, session?: SessionSummary): boolean {
+/** The parts of the state that say what runs and what waits for the user. Whoever remembers an answer compares these. */
+export const ACTIVITY_PARTS = ["sessions", "threads", "projects", "providers", "threadProvider", "models", "connection", "route", "crew"] as const;
+export type ActivityState = Pick<AppState, (typeof ACTIVITY_PARTS)[number]>;
+
+function foldIsLive(state: ActivityState, thread: ThreadState | undefined, session?: SessionSummary): boolean {
   return thread !== undefined
     && (thread.load === "ready" || thread.fold.order.length > 0)
     && !thread.stale
@@ -3733,7 +3737,7 @@ function foldIsLive(state: AppState, thread: ThreadState | undefined, session?: 
     && session?.live?.viewHealth?.status !== "unavailable";
 }
 
-export function windowTitleCount(state: AppState): number {
+export function windowTitleCount(state: ActivityState): number {
   let pendingSum = 0;
   for (const session of Object.values(state.sessions)) {
     const currentThread = state.threads[session.sessionId];
@@ -3754,7 +3758,7 @@ function startOfDay(now: number): number {
 
 const UNTRACKED_NOTE = "Open a thread to load its agent activity. Disconnected threads show their last known state.";
 
-export function activityView(state: AppState, now: number): ActivityVM {
+export function activityView(state: ActivityState, now: number): ActivityVM {
   const needsYou: ActivityItemVM[] = [];
   const working: ActivityItemVM[] = [];
   const finishedToday: ActivityItemVM[] = [];

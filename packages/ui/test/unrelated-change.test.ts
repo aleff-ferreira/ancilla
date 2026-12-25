@@ -1,9 +1,13 @@
 // First, so that React finds the page when it is loaded.
-import { element, focus, host, press, settled, words } from "./fixtures/live-page.js";
+import { drawnBy, element, focus, host, press, settled, words } from "./fixtures/live-page.js";
 import assert from "node:assert/strict";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
+import { fileURLToPath } from "node:url";
 import { createElement, type ReactElement } from "react";
 import { createRoot, type Container, type Root } from "react-dom/client";
+import ts from "typescript";
 import { AncillaApp } from "../src/app/AncillaApp.js";
 import { ControllerProvider } from "../src/app/context.js";
 import type { AncillaClient } from "../src/client.js";
@@ -11,20 +15,22 @@ import { AssistantChatPanel } from "../src/components/assistant/AssistantChatPan
 import { DesktopPanel } from "../src/components/assistant/DesktopPanel.js";
 import { PersonaPanel } from "../src/components/assistant/PersonaPanel.js";
 import { Samples } from "../src/components/assistant/companion/edit.js";
+import { badgeCounter } from "../src/components/crew/ActivityBadge.js";
 import { CrewDockCard } from "../src/components/crew/CrewCard.js";
 import { StalledNotice } from "../src/components/requests/Requests.js";
 import { ThreadView } from "../src/components/thread/ThreadView.js";
 import { TooltipProvider } from "../src/components/ui/overlays.js";
 import { VoicePanel } from "../src/components/voice/VoicePanel.js";
 import { AncillaController, type Platform } from "../src/model/controller.js";
-import { crewView } from "../src/model/crew.js";
+import { ACTIVITY_PARTS, crewView } from "../src/model/crew.js";
 import { applyEvents } from "../src/model/fold.js";
 import type { AppState } from "../src/model/store.js";
 import type { AssistantProfileView, ViewEvent, WorkflowChild } from "../src/types.js";
 import { NOW, T0, appState, approvalEvents, at, fold, runEvents, session, taskEvents, thread } from "./crew-fixtures.js";
 
 /**
- * What is on a page keeps up by itself, with the store and with the clock. It must not take the whole window to be drawn again.
+ * A change of the store draws the components that show what has changed, and no others. The whole window used to be drawn on
+ * every change, and some of what it showed was up to date only because of that. Now each part has to see to it by itself.
  */
 
 const MINUTE = 60_000;
@@ -108,6 +114,102 @@ const atWork = (events: ViewEvent[] = [goal(20), ...runEvents(), ...taskEvents()
   route: { kind: "thread", sessionId: "s1" },
   sessions: { s1: session("s1", "Design the sync"), s2: session("s2", "Fix the build", { live: null }) },
   threads: { s1: thread(fold([started, ...events])) },
+});
+
+describe("A change of the store that the page does not show", () => {
+  const PAGES: Record<string, { state: Partial<AppState>; says: RegExp }> = {
+    "Home": { state: { sessions: { s2: session("s2", "Fix the build", { live: null, scope: "general" }) } }, says: /Start a thread in/ },
+    "a thread at work": { state: atWork(), says: /Muse wants to run a shell command.*Sync offline notes/ },
+    "Settings": { state: { route: { kind: "settings" } }, says: /Most settings leave running threads alone/ },
+    "Usage": { state: { route: { kind: "usage" } }, says: /Thread activity/ },
+    "the assistant's page": { state: { route: { kind: "assistant" } }, says: /Opening the assistant/ },
+  };
+  for (const [page, { state, says }] of Object.entries(PAGES)) {
+    it(`draws nothing on ${page}`, async () => {
+      const controller = await openApp(state);
+      // Some pages are fetched when they are first opened.
+      for (let n = 0; n < 500 && !says.test(words()); n += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.match(words(), says);
+      assert.deepEqual(await drawnBy(() => change(controller, { unrelated: 1 })), []);
+    });
+  }
+
+  it("draws nothing beside the open Crew panel either", async () => {
+    const controller = await openApp(atWork());
+    controller.toggleCrewPanel(true);
+    await settled();
+    assert.match(words(), /Stop run.*Timeline/);
+    assert.deepEqual(await drawnBy(() => change(controller, { unrelated: 1 })), []);
+  });
+
+  it("leaves the page alone when it notes how far the user has read, which it does every few seconds in a thread at work", async () => {
+    const controller = await openApp(atWork());
+    const drawn = await drawnBy(() => controller.markSeen("s1", true));
+    assert.ok(controller.store.get().prefs.lastSeen["s1"], "it has been noted");
+    assert.deepEqual(drawn.filter((name) => ["Shell", "Main", "ThreadView", "Transcript"].includes(name)), []);
+  });
+
+  it("is told from one that it does show: another page, or the sidebar folded away", async () => {
+    const controller = await openApp(atWork());
+    const away = await drawnBy(() => controller.navigate({ kind: "home" }));
+    assert.ok(away.includes("Main") && away.includes("NewThread") && !away.includes("Shell"), away.join(", "));
+    const folded = await drawnBy(() => controller.toggleSidebar());
+    assert.ok(folded.includes("Shell"), folded.join(", "));
+  });
+
+  it("does not have the Activity badge count again", () => {
+    let counted = 0;
+    const counts = badgeCounter(() => ({ count: (counted += 1), needs: 0 }));
+    const state = appState(atWork());
+    for (const [key, value] of Object.entries(state)) {
+      counts(state);
+      const before = counted;
+      counts({ ...state, [key]: Array.isArray(value) ? [...value] : value && typeof value === "object" ? { ...value } : `not ${String(value)}` });
+      assert.strictEqual(counted > before, (ACTIVITY_PARTS as readonly string[]).includes(key), key);
+    }
+  });
+
+  it("is not mistaken for another because a selector builds its answer anew each time", () => {
+    /** What a selector answers with: its one expression, or everything that it returns. */
+    const answers = (selector: ts.Node): ts.Node[] => {
+      if (!ts.isArrowFunction(selector) && !ts.isFunctionExpression(selector)) return [];
+      if (!ts.isBlock(selector.body)) return [selector.body];
+      const returned: ts.Node[] = [];
+      const visit = (node: ts.Node): void => {
+        if (ts.isReturnStatement(node) && node.expression) returned.push(node.expression);
+        else if (!ts.isFunctionLike(node)) ts.forEachChild(node, visit);
+      };
+      visit(selector.body);
+      return returned;
+    };
+    const buildsAnew = (node: ts.Node): boolean => {
+      if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node)) return buildsAnew(node.expression);
+      if (ts.isConditionalExpression(node)) return buildsAnew(node.whenTrue) || buildsAnew(node.whenFalse);
+      if (ts.isBinaryExpression(node)) return buildsAnew(node.left) || buildsAnew(node.right);
+      if (ts.isCallExpression(node)) return /^(Object|Array)\.\w+$|\.(map|filter|flatMap|slice|concat|toSorted)$/.test(node.expression.getText());
+      return ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node) || ts.isNewExpression(node);
+    };
+
+    let sources = dirname(fileURLToPath(import.meta.url));
+    while (!existsSync(join(sources, "packages/ui/src"))) sources = dirname(sources);
+    sources = join(sources, "packages/ui/src");
+    let selectors = 0;
+    const uncompared: string[] = [];
+    for (const name of readdirSync(sources, { recursive: true, encoding: "utf8" })) {
+      if (!/\.tsx?$/.test(name)) continue;
+      const source = ts.createSourceFile(name, readFileSync(join(sources, name), "utf8"), ts.ScriptTarget.Latest, true);
+      const visit = (node: ts.Node): void => {
+        if (ts.isCallExpression(node) && node.expression.getText() === "useApp") {
+          selectors += 1;
+          if (node.arguments.length === 1 && answers(node.arguments[0]!).some(buildsAnew)) uncompared.push(`${name}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1}`);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+    }
+    assert.ok(selectors > 300, `the selectors are found (${selectors})`);
+    assert.deepEqual(uncompared, [], "pass shallowEqual to useApp here, or select each part by itself");
+  });
 });
 
 describe("What the page shows", () => {

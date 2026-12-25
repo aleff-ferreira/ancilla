@@ -1,6 +1,6 @@
+import { useState } from "react";
 import { shallowEqual, useApp, useController } from "../../app/context.js";
-import { activityView, windowTitleCount } from "../../model/crew.js";
-import type { AppState } from "../../model/store.js";
+import { ACTIVITY_PARTS, activityView, windowTitleCount, type ActivityState } from "../../model/crew.js";
 import { PulseIcon } from "../ui/icons.js";
 import { Tip } from "../ui/overlays.js";
 import { IconButton, MOD, cn } from "../ui/primitives.js";
@@ -10,13 +10,28 @@ export interface ActivityBadgeVM {
   readonly needs: number;
 }
 
-export function activityBadge(state: AppState, now: number): ActivityBadgeVM {
+export function activityBadge(state: ActivityState, now: number): ActivityBadgeVM {
   const attentionCount = windowTitleCount(state);
   const runningList = activityView(state, now).working;
   const totalWaiting = attentionCount + runningList.length;
   return {
     count: totalWaiting,
     needs: attentionCount,
+  };
+}
+
+/**
+ * Selects the badge's counts. The store asks for them on every change, and counting goes through every agent of every open
+ * thread, so this counts again only when a part that the counts are made of has changed. Time alone does not change them.
+ */
+export function badgeCounter(count: typeof activityBadge = activityBadge): (state: ActivityState) => ActivityBadgeVM {
+  let seen: ActivityState | null = null;
+  let badge: ActivityBadgeVM = { count: 0, needs: 0 };
+  return (state) => {
+    const before = seen;
+    seen = state;
+    if (!before || ACTIVITY_PARTS.some((part) => before[part] !== state[part])) badge = count(state, Date.now());
+    return badge;
   };
 }
 
@@ -54,7 +69,8 @@ function ShoulderNotificationIndicator({ count, urgent }: { count: number; urgen
 export function ActivityButton() {
   const appController = useController();
   const drawerActive = useApp((st) => st.crew.activityOpen);
-  const badgeStats = useApp((st) => activityBadge(st, Date.now()), shallowEqual);
+  const [counts] = useState(() => badgeCounter());
+  const badgeStats = useApp(counts, shallowEqual);
 
   const onButtonPress = () => {
     appController.setActivityOpen(!drawerActive);
