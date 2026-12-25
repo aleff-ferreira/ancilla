@@ -328,6 +328,8 @@ export interface AppState {
   readonly hostError: string | null;
   readonly hostErrorProviderId?: ProviderId | null;
   readonly draftHandoff: { key: string; text: string; attachments?: OutgoingAttachment[]; previews?: EchoAttachment[] } | null;
+  /** What the user last sent to a thread from here, numbered. The thread's view goes to its end for it. */
+  readonly sent: { readonly sessionId: string; readonly nth: number } | null;
   readonly updates: UpdateState | null;
   readonly skills: Record<string, SkillsState>;
   readonly picker: ComposerPicker | null;
@@ -486,6 +488,7 @@ export function initialState(prefs: Prefs): AppState {
     fileTreeOpen: {},
     crew: emptyCrewState(),
     draftHandoff: null,
+    sent: null,
     updates: null,
     skills: {},
     picker: null,

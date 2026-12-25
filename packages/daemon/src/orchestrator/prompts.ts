@@ -1272,6 +1272,7 @@ export function buildExecutorTaskPrompt(params: {
       `1. Check every material claim, assumption, edge case, calculation, or code change in Candidate Artifact ${verifyArtifact.artifactId}.`,
       `2. Actively search for counterexamples, silent failures, factual inaccuracies, security/logic bugs, or untested paths${mode === "workspace-write" ? ". Run it: the project's tests, or a short script for the cases that matter" : mode !== "pure-inference" ? " (use read tools if workspace-relevant)" : ""}.`,
       `3. Emit either a fenced JSON verdict block \`{"verdict":"verified"|"issues-found"|"contradicted","rationale":"...","keyFindings":[...],"counterexamples":[...],"confidence":"high"|"medium"|"low",${criteriaExample}}\` or an explicit \`Verdict: verified\` / \`Verdict: issues-found\` / \`Verdict: contradicted\` line backed by exact evidence.`,
+      ...(verifyModifiedFiles.length > 0 && mode !== "pure-inference" ? [`4. ${VERDICT_ON_FILES}`] : []),
       ...certaintyWarning,
       ...harborEvidence,
       ...(verifyModifiedFiles.length > 0 ? [``, `Modified Files: ${verifyModifiedFiles.join(", ")}`] : []),
@@ -1468,7 +1469,17 @@ const WORK_IN_A_COPY =
 /** For an agent that checks such work. */
 const CHECK_OF_A_COPY =
   "The author worked in a copy of the project, and you see the files that came out of it. The copy's commits, hashes, paths and scratch files are not here, and that is no fault. Judge the files and what they do.";
-const CHECK_IN_A_COPY = "You have a copy of your own to try them in; nothing that you change there reaches the project.";
+const CHECK_IN_A_COPY =
+  "You have a copy of your own to try them in; nothing that you change there reaches the project. If it is a git repository, its last commit holds the team's changes: `git show` has them, and `git status` is clean. In the user's project they are uncommitted, so report nothing about commits, hashes or the state of git.";
+
+/** For the author of the final answer, who gets reports from agents that saw commits which the user does not have. */
+const CHANGES_FROM_COPIES =
+  "What was applied of these changes is in the files of the user's project, and nothing has been committed. The agents worked in copies of the project that are gone by now. Commits, hashes, branches, folders and a state of git that they report belong to those copies: leave them out of the answer, along with advice that rests on them.";
+
+/** Where a checker says what is wrong in a report on work that is right. */
+export const REPORT_CORRECTIONS = "Corrections to the report";
+/** Without this, a run whose work was right ended with open objections to sentences that nobody would get to read. */
+const VERDICT_ON_FILES = `Your verdict is about the files and what they do, measured by the request. \`issues-found\` means that something in them has to change: say what. If they are right and only the report on them is wrong or leaves something out, the verdict is \`verified\`, and you say so under the heading "${REPORT_CORRECTIONS}": the final answer follows it. Without corrections, leave the heading out.`;
 
 /**
  * What an agent that works in a copy has to know of the project's submodules, if there are any. The answer names those
@@ -1825,6 +1836,11 @@ export function buildClaimJudgePrompt(
   ].join("\n");
 }
 
+/** Whether this is a check that found the work right, but not all that its report says. */
+export function correctsReport(artifact: Pick<OrchestratorArtifact, "verifiedArtifactId" | "content">): boolean {
+  return artifact.verifiedArtifactId !== null && artifact.content.toLowerCase().includes(REPORT_CORRECTIONS.toLowerCase());
+}
+
 /**
  * Builds the Orchestrator Lead's final emergent synthesis prompt integrating all Blackboard
  * artifacts, cross-model verification outcomes, workspace edits, and visual outputs.
@@ -1842,6 +1858,8 @@ export function buildSynthesisPrompt(params: {
   hypotheses?: readonly OrchestratorHypothesis[];
   artifactWeights?: ReadonlyArray<{ artifactId: string; callsign: string; weight: number; reasons: readonly string[] }>;
   claimPool?: ClaimPoolSummary | null;
+  /** Agents that changed files did so in copies of the project. */
+  inCopies?: boolean;
 }): string {
   const {
     blueprint,
@@ -1982,6 +2000,7 @@ export function buildSynthesisPrompt(params: {
 
   if (allFiles.length > 0) {
     sections.push(``, `## WORKSPACE FILES MODIFIED BY EXECUTORS`, allFiles.map((f) => `- \`${f}\``).join("\n"));
+    if (params.inCopies) sections.push(``, CHANGES_FROM_COPIES);
   }
   if (allMedia.length > 0) {
     sections.push(
@@ -2000,6 +2019,9 @@ export function buildSynthesisPrompt(params: {
     `2. **Weigh Privately Held / Unshared Evidence**: From \`PRIVATELY HELD / UNSHARED EVIDENCE TO INTEGRATE\`, include every item marked \`verified\`, with its source locators. An item marked \`unverified\` or \`contested\` is one agent's claim that nothing has confirmed: include it only if the Blackboard evidence supports it, and say it is unconfirmed; leave it out if you judge it wrong.`,
     `3. **Arbitrate Fault Lines Explicitly**: For every item in \`RESOLVED & OPEN FAULT LINES\`, state the empirical resolution (weighted by tool/Harbor proof and cross-family corroboration) or clearly surface any remaining uncertainty.`,
     `4. **Preserve Concrete Proof & Optional Provenance Footer**: Cite exact file paths, inspected images/data, test results, or visual media verbatim. Optionally end with a compact 1–2 line \`### Ensemble Synergy Summary\` provenance footer noting verified contributions and any 0-artifact selected executor.`,
+    ...(effectiveBoard.some(correctsReport)
+      ? [`5. **Follow the Corrections**: Where a check has a section "${REPORT_CORRECTIONS}", say it as the check does, and do not repeat what the report got wrong.`]
+      : []),
     `Do NOT invoke any tools during this synthesis turn; write the final Markdown answer directly.`,
   );
 

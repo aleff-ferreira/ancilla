@@ -43,6 +43,7 @@ import {
   buildSettleVersionsPrompt,
   GIT_HISTORY_WORDS,
   buildSynthesisPrompt,
+  correctsReport,
   extractSalientExcerpts,
   describeSubmodules,
   WAVE_RETRY_NUDGE,
@@ -7581,6 +7582,8 @@ export async function runOrchestratorEngine(
           return false;
         }
         const authoritative = activePrimaryArtifacts[activePrimaryArtifacts.length - 1]!;
+        // A report that a check had to correct is not the answer as it stands.
+        if (tm.getActiveArtifacts().some((a) => a.verifiedArtifactId === authoritative.artifactId && correctsReport(a))) return false;
         const bypassCoherence = evaluateSynthesisCoherence({
           synthesisText: authoritative.content.trim(),
           claimPool: synthClaimPool,
@@ -7700,6 +7703,7 @@ export async function runOrchestratorEngine(
           hypotheses: view.hypotheses,
           artifactWeights,
           claimPool: synthClaimPool,
+          inCopies: worksInCopies(),
         });
 
         const synthAbort = new AbortController();

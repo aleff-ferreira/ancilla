@@ -378,7 +378,8 @@ async function writeNewOrExistingProjectFile(root: string, displayRoot: string, 
   return { path: rel, size: bytes.length };
 }
 
-export type CheckExecResult = { exitCode: number | null; output: string; timedOut: boolean };
+/** `exitCode` is null when the check was killed, by the signal in `killedBy`, or did not run at all. */
+export type CheckExecResult = { exitCode: number | null; output: string; timedOut: boolean; killedBy?: NodeJS.Signals | null };
 export type CheckExecFn = (program: string, args: string[], cwd: string, signal: AbortSignal, timeoutMs: number) => Promise<CheckExecResult>;
 
 const SENSITIVE_CHECK_ENV_RE =
@@ -457,7 +458,7 @@ const defaultCheckExec: CheckExecFn = (program, args, cwd, signal, timeoutMs) =>
     timer.unref?.();
     const onAbort = (): void => stopChild();
     signal.addEventListener("abort", onAbort, { once: true });
-    const finish = (exitCode: number | null, extraError?: string): void => {
+    const finish = (exitCode: number | null, extraError?: string, killedBy?: NodeJS.Signals | null): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -467,10 +468,10 @@ const defaultCheckExec: CheckExecFn = (program, args, cwd, signal, timeoutMs) =>
       }
       signal.removeEventListener("abort", onAbort);
       const text = extraError && out.trim() === "" ? extraError : out;
-      resolveExec({ exitCode, output: text, timedOut });
+      resolveExec({ exitCode, output: text, timedOut, killedBy });
     };
     child.on("error", (err) => finish(null, err.message));
-    child.on("close", (code) => finish(code));
+    child.on("close", (code, killedBy) => finish(code, undefined, killedBy));
   });
 
 const CHECK_SHELL_CHAIN_RE = /[;&|`\r\n]|\$\(/;
@@ -1701,9 +1702,10 @@ async function runWriteStepTool(
         });
         const res = await execCheck(checked.program, checked.args, realRoot, signal, checkTimeoutMs);
         const label = [checked.program, ...checked.args].join(" ").slice(0, 120);
-        const statusLabel = res.timedOut ? "timed out" : `exit ${res.exitCode ?? "error"}`;
+        const statusLabel = res.timedOut ? "timed out" : res.killedBy ? `killed by ${res.killedBy}` : `exit ${res.exitCode ?? "error"}`;
         checksRun.push(`${label} (${statusLabel})`);
-        isError = res.timedOut || (res.exitCode !== null && res.exitCode !== 0);
+        // Only an exit with 0 is a pass: a check without an exit code did not run to its end.
+        isError = res.timedOut || res.exitCode !== 0;
         const body = res.output.trim() || "(no output)";
         result = `[${statusLabel}] ${label}\n${body}`;
       }
