@@ -653,7 +653,7 @@ export interface OrchestratorRunnerHost {
     modelId: string;
     usage: TokenUsage;
     durationMs: number;
-    kind: "plan" | "synthesize" | "judge-claims" | "executor";
+    kind: OrchestratorControlRequest["kind"] | "executor";
   }): void;
   fetchImpl?: typeof fetch;
   clock?: TurnClock;
@@ -2053,8 +2053,8 @@ export class MultiProviderOrchestratorRunner {
   }
 
   async callOrchestrator(req: OrchestratorControlRequest): Promise<OrchestratorControlResponse> {
-    // Planning and claim judgments are short structured turns: schema-enforced and without long reasoning.
-    const isStructured = req.kind === "plan" || req.kind === "judge-claims";
+    // All but the final answer are short structured turns: schema-enforced and without long reasoning.
+    const isStructured = req.kind !== "synthesize";
     const controlJsonSchema =
       isStructured && req.expectJsonSchema
         ? (req.jsonSchema ??
